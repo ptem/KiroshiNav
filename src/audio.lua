@@ -1,4 +1,5 @@
 local World = require("world")
+local Perf = require("perf")
 
 local Audio = {}
 
@@ -378,6 +379,7 @@ local function samplePathAtDist(pts, arcDist)
 end
 
 local function castStaticDist(queries, ax, ay, az, bx, by, bz)
+    if Perf.enabled then Perf.curRayAudio = Perf.curRayAudio + 1 end
     local ok, hit, trace = pcall(function()
         return queries:SyncRaycastByCollisionGroup(
             Vector4.new(ax, ay, az, 1.0),

@@ -1,5 +1,6 @@
 local World = require("world")
 local Config = require("config")
+local Perf = require("perf")
 
 local Render = {}
 
@@ -42,6 +43,7 @@ local function drawWorldLine(list, view, a, b, col, thickness)
     if not (x1 and x2) then return end
     if not (ok1 or ok2) then return end
     ImGui.ImDrawListAddLine(list, x1, y1, x2, y2, col, thickness)
+    if Perf.enabled then Perf.curDrawOps = Perf.curDrawOps + 1 end
 end
 
 local function drawShadowText(list, x, y, text, col, shadowAlpha, fontSize)
@@ -57,6 +59,7 @@ local function drawShadowText(list, x, y, text, col, shadowAlpha, fontSize)
         ImGui.ImDrawListAddText(list, x, y - 1, sCol, text)
         ImGui.ImDrawListAddText(list, x, y, col, text)
     end
+    if Perf.enabled then Perf.curDrawOps = Perf.curDrawOps + 4 end
 end
 
 -- CET's ImGui.GetFontSize may be nil; CalcTextSize lineHeight matches g.FontSize.
@@ -96,6 +99,7 @@ local function drawCornerBrackets(list, x0, y0, x1, y1, len, thick, col)
     ImGui.ImDrawListAddLine(list, x0, y1, x0, y1 - len, col, thick)
     ImGui.ImDrawListAddLine(list, x1, y1, x1 - len, y1, col, thick)
     ImGui.ImDrawListAddLine(list, x1, y1, x1, y1 - len, col, thick)
+    if Perf.enabled then Perf.curDrawOps = Perf.curDrawOps + 8 end
 end
 
 Render.clamp = clamp
@@ -379,6 +383,8 @@ local function drawMiteredStrip(list, poly, rgb, widthAtVertexFn, alphaAtVertexF
     collapseSwallowtails(poly, lx, ly)
     collapseSwallowtails(poly, rx, ry)
 
+    local track = Perf.enabled
+    local emitted = 0
     for i = 1, n - 1 do
         local a = (colA[i] + colA[i + 1]) * 0.5
         if a > 0.004 and (hws[i] > 0.05 or hws[i + 1] > 0.05) then
@@ -393,16 +399,22 @@ local function drawMiteredStrip(list, poly, rgb, widthAtVertexFn, alphaAtVertexF
                 elseif sameR then
                     ImGui.ImDrawListAddTriangleFilled(list,
                         lx[i], ly[i], rx[i], ry[i], lx[i + 1], ly[i + 1], col)
+                    if track then emitted = emitted + 1 end
                 elseif sameL then
                     ImGui.ImDrawListAddTriangleFilled(list,
                         lx[i], ly[i], rx[i], ry[i], rx[i + 1], ry[i + 1], col)
+                    if track then emitted = emitted + 1 end
                 else
                     ImGui.ImDrawListAddQuadFilled(list,
                         lx[i], ly[i], rx[i], ry[i],
                         rx[i + 1], ry[i + 1], lx[i + 1], ly[i + 1], col)
+                    if track then emitted = emitted + 1 end
                 end
             end
         end
+    end
+    if track and emitted > 0 then
+        Perf.curDrawOps = Perf.curDrawOps + emitted
     end
 end
 
@@ -423,6 +435,8 @@ local function drawFilamentPoly(list, poly, rgb, widthAtVertexFn, alphaAtVertexF
         return
     end
 
+    local track = Perf.enabled
+    local emitted = 0
     for i = 1, n - 1 do
         local p1, p2 = poly[i], poly[i + 1]
         local a = (alphaAtVertexFn(p1) + alphaAtVertexFn(p2)) * 0.5
@@ -431,8 +445,12 @@ local function drawFilamentPoly(list, poly, rgb, widthAtVertexFn, alphaAtVertexF
             local col = abgr(rgb, a)
             if col ~= 0 then
                 ImGui.ImDrawListAddLine(list, p1.x, p1.y, p2.x, p2.y, col, w)
+                if track then emitted = emitted + 1 end
             end
         end
+    end
+    if track and emitted > 0 then
+        Perf.curDrawOps = Perf.curDrawOps + emitted
     end
 end
 

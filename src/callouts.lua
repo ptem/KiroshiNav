@@ -1,6 +1,7 @@
 local Config = require("config")
 local World = require("world")
 local Render = require("render")
+local Perf = require("perf")
 
 local Callouts = {}
 
@@ -97,6 +98,7 @@ local function drawElevationChevron(list, cx, cy, size, goingUp, col, shadowCol)
     ImGui.ImDrawListAddLine(list, cx + 1, yTip + 1, cx + w + 1, yBase + 1, shadowCol, 2.4)
     ImGui.ImDrawListAddLine(list, cx - w, yBase, cx, yTip, col, 1.6)
     ImGui.ImDrawListAddLine(list, cx, yTip, cx + w, yBase, col, 1.6)
+    if Perf.enabled then Perf.curDrawOps = Perf.curDrawOps + 4 end
 end
 
 local function appendArcUV(pts, cx, cy, R, ang0, ang1, segs, skipFirst)
@@ -298,6 +300,8 @@ local function fillPolygonSolid(list, sPts, rgb, baseAlpha, gradTopBoost)
     local step = 2.0
     local y = minY + step * 0.5
 
+    local track = Perf.enabled
+    local emitted = 0
     while y < maxY do
         local count = 0
         local j = m
@@ -334,12 +338,16 @@ local function fillPolygonSolid(list, sPts, rgb, baseAlpha, gradTopBoost)
                             else
                                 ImGui.ImDrawListAddLine(list, x0, y, x1, y, col, y1 - y0)
                             end
+                            if track then emitted = emitted + 1 end
                         end
                     end
                 end
             end
         end
         y = y + step
+    end
+    if track and emitted > 0 then
+        Perf.curDrawOps = Perf.curDrawOps + emitted
     end
 end
 
@@ -416,6 +424,7 @@ local function strokeClosedPolyMitered(list, sPts, col, width, outwardOnly)
             inner[i].x, inner[i].y, outer[i].x, outer[i].y,
             outer[j].x, outer[j].y, inner[j].x, inner[j].y, col)
     end
+    if Perf.enabled then Perf.curDrawOps = Perf.curDrawOps + m end
 end
 
 local function strokeClosedNeon(list, sPts, rgb, coreRgb, effAlpha, coreW, bloomScale)
@@ -558,9 +567,12 @@ local function drawGroundChevron(list, view, geom, style)
     if not (okFT or okFL or okFR or okBT or okBL or okBR) then return end
 
     local fillCol = abgr(brighten(rgb, 0.08), alpha * 0.56)
+    local track = Perf.enabled
+    local emitted = 0
     if fillCol ~= 0 then
         ImGui.ImDrawListAddQuadFilled(list, xFT, yFT, xFL, yFL, xBL, yBL, xBT, yBT, fillCol)
         ImGui.ImDrawListAddQuadFilled(list, xFT, yFT, xFR, yFR, xBR, yBR, xBT, yBT, fillCol)
+        if track then emitted = emitted + 2 end
     end
 
     local distScale = clamp(22.0 / math.max(6.0, dFT), 0.72, 1.55)
@@ -570,16 +582,22 @@ local function drawGroundChevron(list, view, geom, style)
     if bloomCol ~= 0 then
         ImGui.ImDrawListAddLine(list, xFL, yFL, xFT, yFT, bloomCol, 4.6 * distScale)
         ImGui.ImDrawListAddLine(list, xFT, yFT, xFR, yFR, bloomCol, 4.6 * distScale)
+        if track then emitted = emitted + 2 end
     end
     if ridgeCol ~= 0 then
         ImGui.ImDrawListAddLine(list, xFL, yFL, xFT, yFT, ridgeCol, 2.0 * distScale)
         ImGui.ImDrawListAddLine(list, xFT, yFT, xFR, yFR, ridgeCol, 2.0 * distScale)
+        if track then emitted = emitted + 2 end
     end
     if tailCol ~= 0 then
         ImGui.ImDrawListAddLine(list, xBL, yBL, xBT, yBT, tailCol, 1.2 * distScale)
         ImGui.ImDrawListAddLine(list, xBT, yBT, xBR, yBR, tailCol, 1.2 * distScale)
         ImGui.ImDrawListAddLine(list, xFL, yFL, xBL, yBL, tailCol, 1.2 * distScale)
         ImGui.ImDrawListAddLine(list, xFR, yFR, xBR, yBR, tailCol, 1.2 * distScale)
+        if track then emitted = emitted + 4 end
+    end
+    if track and emitted > 0 then
+        Perf.curDrawOps = Perf.curDrawOps + emitted
     end
 end
 
@@ -990,6 +1008,8 @@ local function drawSoftRimWash(list, cx, washY, maxRx, maxRy, rgb, effAlpha, hal
         end
     end
 
+    local track = Perf.enabled
+    local emitted = 0
     for iy = 0, ny - 1 do
         local y0, y1 = ys[iy], ys[iy + 1]
         local rowTop, rowBot = cols[iy], cols[iy + 1]
@@ -1001,8 +1021,12 @@ local function drawSoftRimWash(list, cx, washY, maxRx, maxRy, rgb, effAlpha, hal
                     xs[ix], y0, xs[ix + 1], y1,
                     rowTop[ix], rowTop[ix + 1], rowBot[ix + 1], rowBot[ix]
                 )
+                if track then emitted = emitted + 1 end
             end
         end
+    end
+    if track and emitted > 0 then
+        Perf.curDrawOps = Perf.curDrawOps + emitted
     end
 end
 
@@ -1274,6 +1298,8 @@ function Callouts.drawUTurnIndicator(list, view, opts)
         drawSoftRimWash(list, cx, washY, 480.0 * uiScale, 145.0 * uiScale, rgb, glowAlpha, halfDir)
     end
 
+    local track = Perf.enabled
+    local emitted = 0
     if showRim then
         local curveSign = (fracY < 0.50) and 1.0 or -1.0
         local rimCols = getRimCols(uiScale, curveSign)
@@ -1294,6 +1320,7 @@ function Callouts.drawUTurnIndicator(list, view, opts)
                     else
                         ImGui.ImDrawListAddRectFilled(list, x0, prevY, x1, curY, prevL, 0.0)
                     end
+                    if track then emitted = emitted + 1 end
                 end
                 prevY, prevL, prevR, prevAct = curY, colL, colR, act
             end
@@ -1307,7 +1334,11 @@ function Callouts.drawUTurnIndicator(list, view, opts)
         if act then
             local y = cy + s[3]
             ImGui.ImDrawListAddRectFilled(list, cx + s[1], y, cx + s[2], y + 1, col, 0.0)
+            if track then emitted = emitted + 1 end
         end
+    end
+    if track and emitted > 0 then
+        Perf.curDrawOps = Perf.curDrawOps + emitted
     end
 end
 

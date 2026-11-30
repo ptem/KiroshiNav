@@ -3,6 +3,7 @@ local Route = require("route")
 local Audio = require("audio")
 local Profiles = require("profiles")
 local Previews = require("previews")
+local Perf = require("perf")
 
 local UI = {}
 
@@ -1550,6 +1551,79 @@ local function drawAudioTab(ctx, cfg, DEF)
     return changed
 end
 
+local function drawPerfRow(label, st, extra)
+    if not st or st.n == 0 then
+        ImGui.TextColored(0.55, 0.62, 0.68, 1.0, string.format("%-12s   --     --     --     --     --%s", label, extra or ""))
+        return
+    end
+    ImGui.Text(string.format("%-12s %6.3f %6.3f %6.3f %6.3f %6.3f%s",
+        label, st.mean, st.p50, st.p95, st.p99, st.max, extra or ""))
+end
+
+local function drawPerfTelemetry()
+    ImGui.Separator()
+    local pBtn = ImGui.SmallButton or ImGui.Button
+    local pv, pc = ImGui.Checkbox("Profiler##kn_perf_en", Perf.enabled)
+    if pc then Perf.setEnabled(pv) end
+    tip("Session-only runtime profiler (zero overhead when off). Bind 'Record KiroshiNav Perf Trace' in CET to record with overlay closed.")
+
+    ImGui.SameLine()
+    if pBtn("Reset##kn_perf_rst") then
+        Perf.reset()
+    end
+    tip("Clear rolling profiler ring buffers.")
+
+    local rec = Perf.getRecordingState()
+    ImGui.SameLine()
+    local recLabel = rec.active
+        and string.format("Stop CSV (%.1fs)##kn_perf_rec", rec.elapsed)
+        or "Record 30s CSV##kn_perf_rec"
+    if pBtn(recLabel) then
+        Perf.toggleRecording(30.0)
+    end
+    tip("Capture up to 30 seconds of per-frame timings, raycasts, draw calls, and GC deltas to KiroshiNav_perf.csv.")
+
+    if rec.lastStatus then
+        if rec.active then
+            ImGui.TextColored(1.0, 0.82, 0.36, 1.0, string.format("REC %d frames (%.1f / %.0fs) -> %s",
+                rec.frames, rec.elapsed, rec.maxSec, rec.path))
+        else
+            ImGui.TextColored(0.56, 0.88, 0.72, 1.0, rec.lastStatus)
+        end
+    end
+
+    if not Perf.enabled then return end
+
+    local snap = Perf.getSummary(false)
+    local st = snap.stats
+    local resTxt = snap.clockResUs > 0.0 and string.format("%.2f us", snap.clockResUs) or "n/a"
+    ImGui.TextColored(0.62, 0.78, 0.92, 1.0, string.format("Clock: %s (%s) | Frames: %d | Mem: %.0f KB (GC: %d)",
+        snap.clockSource, resTxt, snap.totalFrames, snap.memKB, snap.totalGcDrops))
+    if snap.clockResUs >= 500.0 then
+        ImGui.TextColored(1.0, 0.72, 0.32, 1.0, "Note: coarse timer (~1ms); use mean across many frames for sub-ms phases.")
+    end
+
+    ImGui.TextColored(0.72, 0.82, 0.90, 1.0, "Phase          mean    p50    p95    p99    max (ms)")
+    drawPerfRow("Mod frame",  st.frameMod)
+    drawPerfRow("  Steady",   st.steadyMod, st.steadyMod.n > 0 and string.format(" (n=%d)", st.steadyMod.n) or "")
+    drawPerfRow("  Pulse",    st.pulseMod,  st.pulseMod.n > 0 and string.format(" (n=%d)", st.pulseMod.n) or "")
+    drawPerfRow("onUpdate",   st.update)
+    drawPerfRow("  ctx",      st.ctx)
+    drawPerfRow("  audio",    st.audio)
+    drawPerfRow("  progress", st.progress)
+    drawPerfRow("  occ tick", st.occMs,     st.occRays.n > 0 and string.format(" (n=%d, %.0f/%.0f ray)", snap.totalOccTicks, st.occRays.mean, st.occRays.max) or "")
+    drawPerfRow("  route hit", st.routeHitMs, st.routeHitMs.n > 0 and string.format(" (n=%d)", snap.totalRouteTicks - snap.totalRebuilds) or "")
+    drawPerfRow("  rebuild",  st.rebuildMs, st.rebuildRay.n > 0 and string.format(" (n=%d, %.0f/%.0f ray)", snap.totalRebuilds, st.rebuildRay.mean, st.rebuildRay.max) or "")
+    drawPerfRow("onDraw HUD", st.drawMod)
+    drawPerfRow("  view+msk", st.view)
+    drawPerfRow("  beam",     st.beam)
+    drawPerfRow("  callouts", st.callouts)
+    drawPerfRow("UI.draw",    st.ui)
+
+    ImGui.Text(string.format("Draws (beam/call): %.0f/%.0f avg, %.0f/%.0f max | Alloc: %.1f KB/f (p95 %.1f)",
+        st.drawBeam.mean, st.drawCall.mean, st.drawBeam.max, st.drawCall.max, st.gcKB.mean, st.gcKB.p95))
+end
+
 function UI.draw(ctx)
     local cfg = ctx.cfg
     local state = ctx.state
@@ -1615,6 +1689,7 @@ function UI.draw(ctx)
                     ImGui.TextColored(0.62, 0.78, 0.92, 1.0, string.format("Audio Env: %s (%s)", rEnv.label, rEnv.bus))
                 end
             end
+            drawPerfTelemetry()
         end
 
         if ImGui.BeginPopupModal and ImGui.EndPopup and ImGui.CloseCurrentPopup then

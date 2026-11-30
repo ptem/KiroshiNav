@@ -1,4 +1,5 @@
 local Config = require("config")
+local Perf = require("perf")
 
 local World = {}
 
@@ -88,6 +89,7 @@ end
 local function castDownwardGround(x, y, fromZ, toZ, minNormalZ, queries)
     local from = Vector4.new(x, y, fromZ, 1.0)
     local to = Vector4.new(x, y, toZ, 1.0)
+    if Perf.enabled then Perf.curRayGround = Perf.curRayGround + 1 end
     local ok, hit, trace = pcall(function()
         return queries:SyncRaycastByCollisionGroup(from, to, "Static", false, false)
     end)
@@ -198,6 +200,7 @@ function World.isOccluded(camOrigin, target, queries, dynOpts)
         1.0
     )
     local fromStatic = Vector4.new(camOrigin.x, camOrigin.y, camOrigin.z, 1.0)
+    if Perf.enabled then Perf.curRayOccS = Perf.curRayOccS + 1 end
     local okS, hitS = pcall(function()
         return queries:SyncRaycastByCollisionGroup(fromStatic, to, "Static", false, false)
     end)
@@ -213,12 +216,14 @@ function World.isOccluded(camOrigin, target, queries, dynOpts)
             local fromDyn = (tStart > 0.01)
                 and Vector4.new(camOrigin.x + ux * tStart, camOrigin.y + uy * tStart, camOrigin.z + uz * tStart, 1.0)
                 or fromStatic
+            if Perf.enabled then Perf.curRayOccV = Perf.curRayOccV + 1 end
             local okV, hitV = pcall(function()
                 return queries:SyncRaycastByCollisionGroup(fromDyn, to, "Vehicle", false, false)
             end)
             if okV and hitV == true then
                 return true
             end
+            if Perf.enabled then Perf.curRayOccD = Perf.curRayOccD + 1 end
             local okD, hitD = pcall(function()
                 return queries:SyncRaycastByCollisionGroup(fromDyn, to, "Dynamic", false, false)
             end)
@@ -243,6 +248,7 @@ function World.hasClearLOS(a, b, queries)
 
     local from = Vector4.new(a.x, a.y, a.z, 1.0)
     local to = Vector4.new(b.x, b.y, b.z, 1.0)
+    if Perf.enabled then Perf.curRayLos = Perf.curRayLos + 1 end
     local ok, hit = pcall(function()
         return queries:SyncRaycastByCollisionGroup(from, to, "Static", false, false)
     end)

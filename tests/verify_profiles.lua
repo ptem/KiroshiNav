@@ -721,4 +721,83 @@ World.resetImmersiveCyberwareCache()
 _G.TweakDB = nil
 _G.NewObject = nil
 
-print(string.format("\nAll verification checks passed (%d AudioXL voices simulated; UI draw pass OK)", emittedVoices))
+-- Test Perf profiler: clock resolution, ring buffer percentiles, ray/draw counters, UI draw, and CSV recording.
+local Perf = require("perf")
+assert(Perf.enabled == false, "Perf must default to disabled")
+local clkSrc, clkRes = Perf.getClockInfo()
+assert(type(clkSrc) == "string" and clkSrc ~= "none", "Perf failed to initialize a clock: " .. tostring(clkSrc))
+assert(type(clkRes) == "number" and clkRes >= 0.0, "Perf clock resolution must be non-negative")
+
+Perf.reset()
+Perf.setEnabled(true)
+local recCsvPath = "test_perf_trace.csv"
+assert(Perf.startRecording(10.0, recCsvPath) == true, "Perf.startRecording failed")
+for f = 1, 20 do
+    Perf.beginUpdate(0.016)
+    Perf.curRayGround = (f == 1) and 40 or 0
+    Perf.curRayOccS = (f % 2 == 0) and 25 or 0
+    Perf.curRayOccV = (f % 2 == 0) and 10 or 0
+    Perf.curRayOccD = (f % 2 == 0) and 10 or 0
+    Perf.endUpdate(0.02, 0.01, 0.01, (f % 5 == 0) and 0.40 or 0.0, (f % 2 == 0) and 0.35 or 0.0, {
+        isDriving = true,
+        visible = true,
+        pulseActive = (f > 10),
+        pulseWaves = (f > 10) and 2 or 0,
+        routeTick = (f == 1 or f % 5 == 0),
+        routeRebuilt = (f == 1),
+        occRan = (f % 2 == 0),
+        samples = 140,
+    })
+    Perf.beginDraw()
+    Perf.markOverlayStart(false)
+    Perf.endDraw(0.02, 0.18, 0.04, 150, 32, false)
+end
+local okStop, stopMsg = Perf.stopRecording()
+assert(okStop == true, "Perf.stopRecording failed: " .. tostring(stopMsg))
+
+local pSnap = Perf.getSummary(true)
+assert(pSnap.totalFrames == 20, "Expected 20 recorded perf frames, got " .. tostring(pSnap.totalFrames))
+assert(pSnap.totalOccTicks == 10, "Expected 10 occ ticks, got " .. tostring(pSnap.totalOccTicks))
+assert(pSnap.totalRebuilds == 1, "Expected 1 route rebuild, got " .. tostring(pSnap.totalRebuilds))
+assert(pSnap.stats.occRays.mean == 45.0, "Expected mean 45 occ rays, got " .. tostring(pSnap.stats.occRays.mean))
+assert(pSnap.stats.rebuildRay.mean == 40.0, "Expected 40 rebuild rays, got " .. tostring(pSnap.stats.rebuildRay.mean))
+assert(pSnap.stats.drawBeam.mean == 150.0, "Expected 150 beam draws, got " .. tostring(pSnap.stats.drawBeam.mean))
+assert(pSnap.stats.steadyMod.n == 10 and pSnap.stats.pulseMod.n == 10, "Expected 10 steady and 10 pulse frames")
+
+local csvFile = assert(io.open(recCsvPath, "r"), "Perf CSV file was not written")
+local csvLines = {}
+for line in csvFile:lines() do csvLines[#csvLines + 1] = line end
+csvFile:close()
+assert(#csvLines == 22, "Expected 1 meta + 1 header + 20 data rows in CSV, got " .. tostring(#csvLines))
+assert(csvLines[1]:sub(1, 8) == "# clock=", "Missing CSV meta header")
+assert(csvLines[2]:find("frame_mod_ms", 1, true) ~= nil, "Missing frame_mod_ms header")
+
+-- Verify UI.draw renders with Profiler enabled (smoke test Telemetry + Perf UI path)
+local UI = require("ui")
+UI.draw({
+    cfg = smokeCfg,
+    onResetAll = function() return smokeCfg end,
+    profileStore = Profiles.loadStore("test_profiles_perf.json"),
+    state = {
+        visible = true, reason = "ok", isDriving = true, speed = 22.0, moveSpeed = 22.0,
+        horizon = 130.0, activeManeuver = turnM, wrongWay = false, uTurnDir = "left",
+    },
+    currentRoute = { kind = "poi", state = "waypoint", totalDist = 250.0, samples = mockSamples },
+    routeRebuilds = 1,
+    lastError = nil,
+    runtimeSec = 10.0,
+    configPath = "test_cfg_perf.json",
+    profilesPath = "test_profiles_perf.json",
+    triggerPulse = function() return true end,
+})
+
+-- Verify draw op counting works in Render + Callouts when enabled and stays zero when disabled.
+Perf.curDrawOps = 0
+Callouts.drawDestinationRing({}, mockView, destM.pos, { radius = 2.0, zOffset = 0.08, rgb = { 96, 220, 245 }, alpha = 0.85, timeSec = 1.2 })
+assert(Perf.curDrawOps > 0, "Expected Perf.curDrawOps > 0 during draw when Perf.enabled")
+Perf.setEnabled(false)
+Perf.curDrawOps = 0
+Callouts.drawDestinationRing({}, mockView, destM.pos, { radius = 2.0, zOffset = 0.08, rgb = { 96, 220, 245 }, alpha = 0.85, timeSec = 1.2 })
+assert(Perf.curDrawOps == 0, "Expected Perf.curDrawOps == 0 when Perf.enabled is false")
+
+print(string.format("\nAll verification checks passed (%d AudioXL voices simulated; UI draw + Perf CSV OK; clock=%s %.2fus)", emittedVoices, clkSrc, clkRes))

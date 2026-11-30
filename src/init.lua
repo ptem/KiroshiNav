@@ -6,6 +6,7 @@ local Callouts = require("callouts")
 local Audio = require("audio")
 local Profiles = require("profiles")
 local UI = require("ui")
+local Perf = require("perf")
 
 local CONFIG_PATH = "config.json"
 local PROFILES_PATH = "profiles.json"
@@ -34,6 +35,7 @@ local calloutDrawOpts = {}
 local ringDrawOpts = {}
 local uTurnDrawOpts = {}
 local audioCtx = {}
+local perfFlags = {}
 
 local HARD_HIDE_REASONS = {
     init = true,
@@ -617,8 +619,19 @@ registerInput("kiroshi_nav_toggle", "Toggle KiroshiNav On/Off", function(isDown)
     end
 end)
 
+registerInput("kiroshi_nav_perf_record", "Record KiroshiNav Perf Trace (30s)", function(isDown)
+    if isDown then
+        Perf.toggleRecording(30.0)
+    end
+end)
+
 registerForEvent("onUpdate", function(dt)
     if not dt or dt <= 0 or dt > 0.5 then dt = 0.016 end
+    local prof = Perf.enabled
+    local t0, ctxMs, audioMs, progressMs, routeMs, occMs = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+    local routeTick, routeRebuilt, occRan = false, false, false
+    if prof then Perf.beginUpdate(dt) end
+
     runtimeSec = runtimeSec + dt
     radarLensTimer = radarLensTimer + dt
 
@@ -636,9 +649,15 @@ registerForEvent("onUpdate", function(dt)
     end
 
     -- Always update AudioXL voices (including UI auditions).
+    if prof then t0 = Perf.nowSec() end
     Audio.update(dt, state.playerPos, cfg)
+    if prof then audioMs = audioMs + (Perf.nowSec() - t0) * 1000.0 end
 
-    if not updateContext() then
+    if prof then t0 = Perf.nowSec() end
+    local ctxOk = updateContext()
+    if prof then ctxMs = (Perf.nowSec() - t0) * 1000.0 end
+
+    if not ctxOk then
         state.prevPlayerPos = nil
         state.isMoving = false
         state.wrongWay = false
@@ -651,10 +670,14 @@ registerForEvent("onUpdate", function(dt)
                 routeTimer = routeTimer + dt
                 if routeTimer >= 0.15 then
                     routeTimer = 0.0
+                    routeTick = true
+                    if prof then t0 = Perf.nowSec() end
                     local synced, _, rebuilt, err = Route.sync(cfg, state.playerPos, true, currentRoute)
+                    if prof then routeMs = (Perf.nowSec() - t0) * 1000.0 end
                     lastError = err
                     currentRoute = synced
                     if rebuilt then
+                        routeRebuilt = true
                         routeRebuilds = routeRebuilds + 1
                         occlusionMap = {}
                         occTimer = 0.05
@@ -673,6 +696,17 @@ registerForEvent("onUpdate", function(dt)
         else
             state.visAlpha = math.max(0.0, state.visAlpha - dt / 0.18)
             state.uTurnAlpha = math.max(0.0, state.uTurnAlpha - dt / 0.14)
+        end
+        if prof then
+            perfFlags.isDriving = state.isDriving
+            perfFlags.visible = false
+            perfFlags.pulseActive = pulse.active
+            perfFlags.pulseWaves = #pulse.waves
+            perfFlags.routeTick = routeTick
+            perfFlags.routeRebuilt = routeRebuilt
+            perfFlags.occRan = false
+            perfFlags.samples = (currentRoute and currentRoute.samples) and #currentRoute.samples or 0
+            Perf.endUpdate(ctxMs, audioMs, progressMs, routeMs, occMs, perfFlags)
         end
         return
     end
@@ -782,16 +816,21 @@ registerForEvent("onUpdate", function(dt)
     state.horizon = computeHorizon()
 
     if currentRoute then
+        if prof then t0 = Perf.nowSec() end
         Route.updatePlayerProgress(currentRoute, state.playerPos)
+        if prof then progressMs = progressMs + (Perf.nowSec() - t0) * 1000.0 end
     end
 
     routeTimer = routeTimer + dt
     if routeTimer >= 0.15 then
         routeTimer = 0.0
+        routeTick = true
+        if prof then t0 = Perf.nowSec() end
         local synced, changeEvent, rebuilt, err = Route.sync(cfg, state.playerPos, state.isDriving, currentRoute)
         lastError = err
         currentRoute = synced
         if rebuilt then
+            routeRebuilt = true
             routeRebuilds = routeRebuilds + 1
             occlusionMap = {}
             occTimer = 0.05
@@ -817,11 +856,14 @@ registerForEvent("onUpdate", function(dt)
             Audio.resetRouteMemory()
             resetPulsedAnchors()
         end
+        if prof then routeMs = (Perf.nowSec() - t0) * 1000.0 end
     end
 
+    if prof then t0 = Perf.nowSec() end
     local overspeedH = computeOverspeedHorizon(state.horizon)
     state.activeManeuver, state.chainedManeuver = selectUpcomingManeuver(currentRoute, state.horizon, overspeedH)
     state.turnUrgency = computeTurnUrgency(state.activeManeuver)
+    if prof then progressMs = progressMs + (Perf.nowSec() - t0) * 1000.0 end
 
     -- Mount pulse: waits for climb-in (and ignition if hideWhenVehicleOff) plus a 0.15s delay unless rolling.
     if state.mountPulsePending then
@@ -898,6 +940,7 @@ registerForEvent("onUpdate", function(dt)
 
     -- Pass dest maneuver separately so a close final corner does not block arrival audio.
     if state.visible and currentRoute and not state.wrongWay then
+        if prof then t0 = Perf.nowSec() end
         audioCtx.maneuver = state.activeManeuver
         audioCtx.destManeuver = currentRoute.maneuvers and currentRoute.maneuvers[#currentRoute.maneuvers] or nil
         audioCtx.routeSamples = currentRoute.samples
@@ -909,9 +952,11 @@ registerForEvent("onUpdate", function(dt)
         audioCtx.pulseReach = nil
         audioCtx.urgency = state.turnUrgency
         Audio.checkManeuver(audioCtx)
+        if prof then audioMs = audioMs + (Perf.nowSec() - t0) * 1000.0 end
     end
 
     -- Wrong-way detection (with reverse, hairpin, recalc-grace, and receding checks).
+    if prof then t0 = Perf.nowSec() end
     local uTurnEnabled = isUTurnEnabled()
     local manualPulseActive = pulse.active and (pulse.lastReason == "hotkey" or pulse.lastReason == "button" or pulse.lastReason == "scanner")
     local routeSettled = (runtimeSec - (state.lastRouteChangeAt or -10.0)) >= 1.0
@@ -1006,20 +1051,40 @@ registerForEvent("onUpdate", function(dt)
         state.uTurnChimed = false
         state.uTurnAlpha = 0.0
     end
+    if prof then progressMs = progressMs + (Perf.nowSec() - t0) * 1000.0 end
 
     occTimer = occTimer + dt
     local occStep = cfg.occlusionDynamic and 0.025 or 0.045
     if occTimer >= occStep then
         occTimer = 0.0
         if currentRoute then
+            occRan = true
+            if prof then t0 = Perf.nowSec() end
             local view = World.captureView()
             occlusionMap = World.computeRouteOcclusion(view, currentRoute, state, pulse, cfg)
+            if prof then occMs = (Perf.nowSec() - t0) * 1000.0 end
         end
+    end
+
+    if prof then
+        perfFlags.isDriving = state.isDriving
+        perfFlags.visible = state.visible
+        perfFlags.pulseActive = pulse.active
+        perfFlags.pulseWaves = #pulse.waves
+        perfFlags.routeTick = routeTick
+        perfFlags.routeRebuilt = routeRebuilt
+        perfFlags.occRan = occRan
+        perfFlags.samples = (currentRoute and currentRoute.samples) and #currentRoute.samples or 0
+        Perf.endUpdate(ctxMs, audioMs, progressMs, routeMs, occMs, perfFlags)
     end
 end)
 
 registerForEvent("onDraw", function()
-    if overlayOpen and cfg.showWindow then
+    local prof = Perf.enabled
+    local uiOpen = overlayOpen and cfg.showWindow
+    if prof then Perf.beginDraw() end
+
+    if uiOpen then
         UI.draw({
             cfg = cfg,
             onResetAll = resetAllDefaults,
@@ -1034,13 +1099,21 @@ registerForEvent("onDraw", function()
             triggerPulse = triggerPulse,
         })
     end
+    if prof then Perf.markOverlayStart(uiOpen) end
 
     if state.visAlpha <= 0.005 or not currentRoute or not currentRoute.samples or #currentRoute.samples < 2 then
+        if prof then Perf.endDraw(0.0, 0.0, 0.0, 0, 0, uiOpen) end
         return
     end
 
+    local t0, viewMs, beamMs, calloutMs = 0.0, 0.0, 0.0, 0.0
+    local drawBeam, drawCall = 0, 0
+    if prof then t0 = Perf.nowSec() end
     local view = World.captureView()
-    if not view then return end
+    if not view then
+        if prof then Perf.endDraw((Perf.nowSec() - t0) * 1000.0, 0.0, 0.0, 0, 0, uiOpen) end
+        return
+    end
 
     local profile = state.isDriving and cfg.driving or cfg.walking
     local rgb = Route.colorForState(currentRoute.state, cfg)
@@ -1093,6 +1166,8 @@ registerForEvent("onDraw", function()
         end
 
         local pulseMaskFn = pulse.active and Render.makeLayerPulseMasks(pulse.waves, profile, 0.5, currentRoute, state.isDriving) or nil
+        if prof then viewMs = (Perf.nowSec() - t0) * 1000.0 end
+
         if steadyMaskFn or pulseMaskFn then
             beamDrawOpts.rgb = rgb
             beamDrawOpts.zOffset = zOff
@@ -1106,9 +1181,15 @@ registerForEvent("onDraw", function()
             beamDrawOpts.alphaMult = visAlpha
             beamDrawOpts.playerPos = state.playerPos
             beamDrawOpts.speed = state.isDriving and state.smoothSpeed or 0.0
+            if prof then Perf.curDrawOps = 0; t0 = Perf.nowSec() end
             Render.drawSplineBeam(list, view, currentRoute.samples, beamDrawOpts)
+            if prof then
+                beamMs = (Perf.nowSec() - t0) * 1000.0
+                drawBeam = Perf.curDrawOps
+            end
         end
 
+        if prof then Perf.curDrawOps = 0; t0 = Perf.nowSec() end
         if m then
             local calloutPulse = (pulseMaskFn and pulseMaskFn.callout) and (pulseMaskFn.callout(m) or 0.0) or 0.0
             calloutDrawOpts.rgb = rgb
@@ -1180,6 +1261,13 @@ registerForEvent("onDraw", function()
             uTurnDrawOpts.cfg = cfg
             Callouts.drawUTurnIndicator(list, view, uTurnDrawOpts)
         end
+        if prof then
+            calloutMs = (Perf.nowSec() - t0) * 1000.0
+            drawCall = Perf.curDrawOps
+        end
     end
     ImGui.End()
+    if prof then Perf.endDraw(viewMs, beamMs, calloutMs, drawBeam, drawCall, uiOpen) end
 end)
+
+return { perf = Perf }
