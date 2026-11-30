@@ -364,7 +364,7 @@ function Config.effectiveNearOffset(profile, isDriving, speed)
     return eff
 end
 
--- Resolves U-turn screen position in integer pixels; negative/nil uses defaults, (0..1) converts legacy fractions.
+-- Resolves U-turn screen position in integer pixels; negative/nil uses defaults.
 function Config.resolveUTurnPos(cfg, w, h)
     local sw = math.max(1, math.floor((w or 1920) + 0.5))
     local sh = math.max(1, math.floor((h or 1080) + 0.5))
@@ -374,23 +374,8 @@ function Config.resolveUTurnPos(cfg, w, h)
     local rx = cfg and cfg.uTurnPosX or -1
     local ry = cfg and cfg.uTurnPosY or -1
 
-    local px
-    if rx < 0 then
-        px = defX
-    elseif rx > 0.0 and rx < 1.0 then
-        px = math.floor(rx * sw + 0.5)
-    else
-        px = math.floor(rx + 0.5)
-    end
-
-    local py
-    if ry < 0 then
-        py = defY
-    elseif ry > 0.0 and ry < 1.0 then
-        py = math.floor(ry * sh + 0.5)
-    else
-        py = math.floor(ry + 0.5)
-    end
+    local px = (rx < 0) and defX or math.floor(rx + 0.5)
+    local py = (ry < 0) and defY or math.floor(ry + 0.5)
 
     if px < 0 then px = 0 elseif px > sw then px = sw end
     if py < 0 then py = 0 elseif py > sh then py = sh end
@@ -407,12 +392,6 @@ function Config.load(path)
     local ok, decoded = pcall(json.decode, raw)
     if ok and type(decoded) == "table" then
         Config.mergeTyped(cfg, decoded)
-        if cfg.driving and cfg.driving.calloutStyle == "simple" then
-            cfg.driving.calloutStyle = "ground"
-        end
-        if cfg.walking and cfg.walking.calloutStyle == "simple" then
-            cfg.walking.calloutStyle = "ground"
-        end
     else
         spdlog.warning("[KiroshiNav] Failed to parse config.json; using defaults.")
     end

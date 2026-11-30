@@ -58,9 +58,6 @@ local function sanitizeScopeData(scope, raw)
     if type(raw) == "table" then
         mergeTyped(tpl, raw)
     end
-    if tpl.calloutStyle == "simple" then
-        tpl.calloutStyle = "ground"
-    end
     return tpl
 end
 

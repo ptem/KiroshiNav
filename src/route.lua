@@ -24,7 +24,7 @@ function Route.categoryLabel(cat)
     return CATEGORY_LABELS[cat] or tostring(cat or "Other")
 end
 
-local LEGACY_STATE_TO_CAT = {
+local WIDGET_STATE_TO_CAT = {
     Quest = "quest",
     Story = "quest",
     QuestUntracked = "quest",
@@ -135,7 +135,7 @@ local function resolveMappinCategory(mappin, fallbackState, kind)
     end
 
     if rawWidgetState ~= "" then
-        local mapped = LEGACY_STATE_TO_CAT[rawWidgetState]
+        local mapped = WIDGET_STATE_TO_CAT[rawWidgetState]
         if mapped and mapped ~= "other" then
             return mapped, rawVariant, rawWidgetState
         end
@@ -146,7 +146,7 @@ local function resolveMappinCategory(mappin, fallbackState, kind)
     end
 
     if fallbackState and fallbackState ~= "" and fallbackState ~= "None" then
-        local mapped = LEGACY_STATE_TO_CAT[fallbackState]
+        local mapped = WIDGET_STATE_TO_CAT[fallbackState]
         if mapped and mapped ~= "other" then
             return mapped, rawVariant, rawWidgetState
         end
@@ -164,7 +164,7 @@ function Route.colorForState(stateName, cfg)
     if not cfg.followMinimapColor then
         return cfg.customColor
     end
-    local cat = LEGACY_STATE_TO_CAT[stateName] or stateName
+    local cat = WIDGET_STATE_TO_CAT[stateName] or stateName
     local palette = cfg.markerColors or Config.DEFAULTS.markerColors
     local col = palette and palette[cat]
     if col then return col end
