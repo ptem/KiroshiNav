@@ -896,7 +896,7 @@ local function drawGeneralTab(cfg, DEF)
 
     ImGui.Separator()
     if sectionHeader("Auto-Hide Contexts:", "gen_hide", cfg, DEF, {
-        "hideInCombat", "hideInAds", "hideInDialogue", "hideIndoors", "hideInAutodrive", "hideAsPassenger", "hideOnMetro", "hideWhenVehicleOff"
+        "hideInCombat", "hideInAds", "hideInDialogue", "hideIndoors", "hideInAutodrive", "hideAsPassenger", "hideOnMetro", "hideWhenVehicleOff", "hideWithoutRadarLens"
     }, "Reset all auto-hide checkboxes.") then changed = true end
 
     v, c = ImGui.Checkbox("Combat", cfg.hideInCombat); if c then cfg.hideInCombat = v; changed = true end
@@ -922,6 +922,9 @@ local function drawGeneralTab(cfg, DEF)
     ImGui.SameLine()
     v, c = ImGui.Checkbox("Vehicle Off (EVS)", cfg.hideWhenVehicleOff); if c then cfg.hideWhenVehicleOff = v; changed = true end
     tip("Hide driving navigation and defer mount pulse until vehicle power/ignition turns on (compatible with Enhanced Vehicle System; auto-releases if moving).", DEF.hideWhenVehicleOff)
+    ImGui.SameLine()
+    v, c = ImGui.Checkbox("No Radar Lens (IC)", cfg.hideWithoutRadarLens); if c then cfg.hideWithoutRadarLens = v; changed = true end
+    tip("Hide navigation when Immersive Cyberware is installed and the Kiroshi Radar lens is not equipped (respects Immersive Cyberware's Radar setting).", DEF.hideWithoutRadarLens)
 
     ImGui.Separator()
     if sectionHeader("Wrong-Way Indicator:", "gen_uturn", cfg, DEF, {

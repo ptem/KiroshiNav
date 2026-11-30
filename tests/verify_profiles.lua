@@ -662,4 +662,63 @@ Audio.checkManeuver({
 })
 assert(#spawnedVoices > 0, "Audio.checkManeuver did not emit arrival voices")
 
+-- Test Immersive Cyberware Radar lens gating branches.
+local mockRadarRecord = nil
+local mockRadarStatVal = 0.0
+local mockIcSettingRadar = true
+local mockIsReplacer = false
+local mockPlayer = {
+    GetEntityID = function() return 42 end,
+    IsReplacer = function() return mockIsReplacer end,
+}
+_G.IsDefined = function(x) return x ~= nil end
+_G.TweakDB = {
+    GetRecord = function(_, id)
+        if id == "BaseStats.RadarEquipped" then return mockRadarRecord end
+        return nil
+    end,
+}
+_G.NewObject = function(cls)
+    if cls == "ImmersiveCyberware.Settings.ICSettings" then
+        return { radar = mockIcSettingRadar }
+    end
+    return nil
+end
+Game.GetStatsSystem = function()
+    return {
+        GetStatValue = function(_, eid, stat)
+            assert(eid == 42 and stat == "RADAR_STAT_ENUM", "Unexpected GetStatValue args")
+            return mockRadarStatVal
+        end,
+    }
+end
+
+World.resetImmersiveCyberwareCache()
+mockRadarRecord = nil
+assert(World.isImmersiveCyberwareInstalled() == false, "Should report IC not installed")
+assert(World.hasRadarLens(mockPlayer) == true, "Should allow nav when IC not installed")
+
+World.resetImmersiveCyberwareCache()
+mockRadarRecord = { StatType = function() return "RADAR_STAT_ENUM" end }
+mockRadarStatVal = 0.0
+mockIcSettingRadar = true
+mockIsReplacer = false
+assert(World.isImmersiveCyberwareInstalled() == true, "Should detect IC installed")
+assert(World.hasRadarLens(mockPlayer) == false, "Should block nav when Radar lens unequipped")
+
+mockRadarStatVal = 1.0
+assert(World.hasRadarLens(mockPlayer) == true, "Should allow nav when Radar lens equipped")
+
+mockRadarStatVal = 0.0
+mockIcSettingRadar = false
+assert(World.hasRadarLens(mockPlayer) == true, "Should allow nav when IC Radar setting is off")
+
+mockIcSettingRadar = true
+mockIsReplacer = true
+assert(World.hasRadarLens(mockPlayer) == true, "Should allow nav during replacer sequence")
+
+World.resetImmersiveCyberwareCache()
+_G.TweakDB = nil
+_G.NewObject = nil
+
 print(string.format("\nAll verification checks passed (%d AudioXL voices simulated; UI draw pass OK)", emittedVoices))

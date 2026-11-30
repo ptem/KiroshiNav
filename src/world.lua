@@ -523,4 +523,96 @@ function World.getDaylightFactor(isDriving)
     return factor
 end
 
+local icChecked = false
+local icInstalled = false
+local icRadarStat = nil
+
+function World.resetImmersiveCyberwareCache()
+    icChecked = false
+    icInstalled = false
+    icRadarStat = nil
+end
+
+-- Detects Immersive Cyberware via its TweakXL BaseStats.RadarEquipped record.
+function World.isImmersiveCyberwareInstalled()
+    if icChecked then return icInstalled end
+    if not TweakDB or not TweakDB.GetRecord then return false end
+
+    local okRec, rec = pcall(function()
+        return TweakDB:GetRecord("BaseStats.RadarEquipped")
+    end)
+    if not okRec then return false end
+
+    icChecked = true
+    if rec == nil then
+        icInstalled = false
+        return false
+    end
+
+    local okStat, statEnum = pcall(function()
+        if rec.StatType then
+            local st = rec:StatType()
+            if st ~= nil then return st end
+        end
+        if gamedataStatType and gamedataStatType.RadarEquipped ~= nil then
+            return gamedataStatType.RadarEquipped
+        end
+        if Enum and Enum.new then
+            return Enum.new("gamedataStatType", "RadarEquipped")
+        end
+        return nil
+    end)
+
+    if okStat and statEnum ~= nil then
+        icInstalled = true
+        icRadarStat = statEnum
+    else
+        icInstalled = false
+    end
+    return icInstalled
+end
+
+-- Returns true when navigation is allowed under Immersive Cyberware's Radar lens rule:
+-- mod absent, IC's Radar toggle off, replacer sequence (e.g. Johnny), or RadarEquipped > 0.
+function World.hasRadarLens(player)
+    if not World.isImmersiveCyberwareInstalled() or icRadarStat == nil then
+        return true
+    end
+    if not player then
+        local okP, p = pcall(function() return Game.GetPlayer() end)
+        player = okP and p or nil
+    end
+    if not IsDefined(player) then return true end
+
+    local okRep, isRep = pcall(function()
+        return player.IsReplacer and player:IsReplacer() or false
+    end)
+    if okRep and isRep == true then
+        return true
+    end
+
+    if NewObject then
+        local okCfg, radarReq = pcall(function()
+            local ic = NewObject("ImmersiveCyberware.Settings.ICSettings")
+            if ic and type(ic.radar) == "boolean" then
+                return ic.radar
+            end
+            return true
+        end)
+        if okCfg and radarReq == false then
+            return true
+        end
+    end
+
+    local okVal, val = pcall(function()
+        local stats = Game.GetStatsSystem()
+        if not IsDefined(stats) then return nil end
+        return stats:GetStatValue(player:GetEntityID(), icRadarStat)
+    end)
+    if not okVal or type(val) ~= "number" then
+        return true
+    end
+    return val > 0.0
+end
+
 return World

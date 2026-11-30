@@ -24,6 +24,7 @@ local runtimeSec = 0.0
 local routeTimer = 0.0
 local occTimer = 0.0
 local daylightTimer = 0.5
+local radarLensTimer = 0.25
 local currentRoute = nil
 local routeRebuilds = 0
 local occlusionMap = {}
@@ -47,6 +48,7 @@ local state = {
     visible = false,
     visAlpha = 0.0,
     reason = "init",
+    hasRadarLens = true,
     isDriving = false,
     prevIsDriving = false,
     mountInitialized = false,
@@ -137,7 +139,7 @@ local function getOverlayFlags()
 end
 
 local function triggerPulse(reason, isManual, visualOnly)
-    if not cfg.enabled then return false end
+    if not cfg.enabled or state.reason == "no_radar_lens" then return false end
     local isIntermittent = (reason == "intermittent")
 
     if isIntermittent then
@@ -309,6 +311,7 @@ local function updateContext()
     if defs then
         local ui = Game.GetBlackboardSystem():Get(defs.UI_System)
         if IsDefined(ui) and ui:GetBool(defs.UI_System.IsInMenu) then
+            radarLensTimer = 0.25
             state.visible = false
             state.reason = "menu"
             return false
@@ -327,6 +330,20 @@ local function updateContext()
         state.visible = false
         state.reason = "braindance"
         return false
+    end
+
+    if cfg.hideWithoutRadarLens then
+        if radarLensTimer >= 0.25 then
+            radarLensTimer = 0.0
+            state.hasRadarLens = World.hasRadarLens(player)
+        end
+        if not state.hasRadarLens then
+            state.visible = false
+            state.reason = "no_radar_lens"
+            return false
+        end
+    else
+        state.hasRadarLens = true
     end
 
     -- Resolve mounted state before ADS/mode checks so first-frame mount/dismount does not use stale isDriving,
@@ -582,6 +599,7 @@ end)
 
 registerForEvent("onOverlayClose", function()
     overlayOpen = false
+    radarLensTimer = 0.25
     UI.onOverlayClose()
     Config.save(CONFIG_PATH, cfg)
 end)
@@ -602,6 +620,7 @@ end)
 registerForEvent("onUpdate", function(dt)
     if not dt or dt <= 0 or dt > 0.5 then dt = 0.016 end
     runtimeSec = runtimeSec + dt
+    radarLensTimer = radarLensTimer + dt
 
     if #pulse.waves > 0 then
         for i = #pulse.waves, 1, -1 do
