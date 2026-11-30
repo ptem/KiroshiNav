@@ -1,5 +1,5 @@
 -- Zero-overhead toggleable runtime profiler for KiroshiNav.
--- Uses high-resolution FFI monotonic timers when available, falling back to os.clock().
+-- Uses standard Lua os.clock() timing with zero external dependencies.
 -- When Perf.enabled is false, callers skip timing and counter updates with a single boolean check.
 
 local Perf = {}
@@ -18,66 +18,13 @@ Perf.curRayOccD = 0
 Perf.curRayLos = 0
 Perf.curRayAudio = 0
 
--- High-resolution clock initialization (reused cdata buffers; zero per-call allocations).
+-- Clock initialization using standard Lua os.clock().
 local clockSource = "none"
 local clockResUs = 0.0
 local clockProbed = false
 local nowSecFn = nil
 
 local function initClock()
-    local okFfi, ffi = pcall(require, "ffi")
-    if okFfi and ffi then
-        if ffi.os == "Windows" then
-            pcall(ffi.cdef, [[
-                int QueryPerformanceCounter(int64_t *lpPerformanceCount);
-                int QueryPerformanceFrequency(int64_t *lpFrequency);
-            ]])
-            local okQpc, fn = pcall(function()
-                local freq = ffi.new("int64_t[1]")
-                local base = ffi.new("int64_t[1]")
-                local cur = ffi.new("int64_t[1]")
-                if ffi.C.QueryPerformanceFrequency(freq) == 0 then return nil end
-                local freqNum = tonumber(freq[0])
-                if not freqNum or freqNum <= 0 then return nil end
-                if ffi.C.QueryPerformanceCounter(base) == 0 then return nil end
-                local invFreq = 1.0 / freqNum
-                local baseVal = base[0]
-                return function()
-                    ffi.C.QueryPerformanceCounter(cur)
-                    return tonumber(cur[0] - baseVal) * invFreq
-                end
-            end)
-            if okQpc and fn then
-                nowSecFn = fn
-                clockSource = "ffi.QPC"
-                return
-            end
-        elseif ffi.os == "Linux" or ffi.os == "OSX" then
-            pcall(ffi.cdef, [[
-                typedef struct { long tv_sec; long tv_nsec; } kiroshinav_timespec;
-                int clock_gettime(int clk_id, kiroshinav_timespec *tp);
-            ]])
-            local clkId = (ffi.os == "Linux") and 1 or 6 -- CLOCK_MONOTONIC
-            local okMono, fn = pcall(function()
-                local tsBase = ffi.new("kiroshinav_timespec[1]")
-                local tsCur = ffi.new("kiroshinav_timespec[1]")
-                if ffi.C.clock_gettime(clkId, tsBase) ~= 0 then return nil end
-                local baseSec = tonumber(tsBase[0].tv_sec)
-                local baseNsec = tonumber(tsBase[0].tv_nsec)
-                return function()
-                    ffi.C.clock_gettime(clkId, tsCur)
-                    return (tonumber(tsCur[0].tv_sec) - baseSec)
-                        + (tonumber(tsCur[0].tv_nsec) - baseNsec) * 1e-9
-                end
-            end)
-            if okMono and fn then
-                nowSecFn = fn
-                clockSource = "ffi.clock_gettime"
-                return
-            end
-        end
-    end
-
     if os and os.clock then
         local okClk, t0 = pcall(os.clock)
         if okClk and type(t0) == "number" then

@@ -193,6 +193,35 @@ local function makeCfg(drivingPreset, walkingPreset)
     return cfg
 end
 
+local benchNowSec = os.clock
+local benchClockLabel = "os.clock"
+do
+    local okFfi, ffi = pcall(require, "ffi")
+    if okFfi and ffi and (ffi.os == "Linux" or ffi.os == "OSX") then
+        pcall(ffi.cdef, [[
+            typedef struct { long tv_sec; long tv_nsec; } kiroshinav_bench_ts;
+            int clock_gettime(int clk_id, kiroshinav_bench_ts *tp);
+        ]])
+        local clkId = (ffi.os == "Linux") and 1 or 6
+        local okMono, fn = pcall(function()
+            local tsBase = ffi.new("kiroshinav_bench_ts[1]")
+            local tsCur = ffi.new("kiroshinav_bench_ts[1]")
+            if ffi.C.clock_gettime(clkId, tsBase) ~= 0 then return nil end
+            local baseSec = tonumber(tsBase[0].tv_sec)
+            local baseNsec = tonumber(tsBase[0].tv_nsec)
+            return function()
+                ffi.C.clock_gettime(clkId, tsCur)
+                return (tonumber(tsCur[0].tv_sec) - baseSec)
+                    + (tonumber(tsCur[0].tv_nsec) - baseNsec) * 1e-9
+            end
+        end)
+        if okMono and fn then
+            benchNowSec = fn
+            benchClockLabel = "ffi.clock_gettime"
+        end
+    end
+end
+
 local function bench(label, iters, fn)
     -- Warmup for LuaJIT compilation
     local warm = math.min(60, math.max(10, math.floor(iters * 0.1)))
@@ -205,11 +234,11 @@ local function bench(label, iters, fn)
 
     mockDrawOps = 0
     mockRayCalls.Static, mockRayCalls.Vehicle, mockRayCalls.Dynamic = 0, 0, 0
-    local t0 = Perf.nowSec()
+    local t0 = benchNowSec()
     for _ = 1, iters do
         fn()
     end
-    local dtSec = Perf.nowSec() - t0
+    local dtSec = benchNowSec() - t0
     local memAfter = collectgarbage("count")
     collectgarbage("restart")
 
@@ -231,7 +260,8 @@ end
 
 local clkSrc, clkRes = Perf.getClockInfo()
 print("=== KiroshiNav Offline LuaJIT 2.1 Microbenchmark ===")
-print(string.format("Clock: %s (res=%.3f us) | LuaJIT: %s", clkSrc, clkRes, jit and jit.version or "interpreted"))
+print(string.format("Bench clock: %s | Perf clock: %s (res=%.3f us) | LuaJIT: %s",
+    benchClockLabel, clkSrc, clkRes, jit and jit.version or "interpreted"))
 print("Note: Measures pure Lua + mock C++ overhead only; real CP2077 PhysX/ImGui times require in-game Perf CSV.\n")
 
 if wantJitV and jit then
