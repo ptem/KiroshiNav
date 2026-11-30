@@ -5,34 +5,109 @@ local World = {}
 
 World.NEAR_PLANE = 0.25
 
-local function v3(v)
-    return { x = v.x, y = v.y, z = v.z }
+local math_sqrt = math.sqrt
+local math_abs = math.abs
+local math_max = math.max
+local math_min = math.min
+local math_tan = math.tan
+local math_rad = math.rad
+
+-- Static pcall wrappers (avoids per-call FNEW closure allocations and LuaJIT trace aborts).
+local function callSyncRaycast(queries, from, to, group)
+    return queries:SyncRaycastByCollisionGroup(from, to, group, false, false)
 end
 
-function World.captureView()
-    local ok, view = pcall(function()
-        local cs = Game.GetCameraSystem()
-        if not IsDefined(cs) then return nil end
-        local t = Transform.new()
-        if not cs:GetActiveCameraWorldTransform(t) then return nil end
-        local w, h = GetDisplayResolution()
-        if not w or w <= 0 or not h or h <= 0 then return nil end
-        local fov = cs:GetActiveCameraFOV()
-        if not fov or fov <= 1 then return nil end
-        local aspect = cs:GetAspectRatio()
-        if not aspect or aspect <= 0 then aspect = w / h end
-        return {
-            origin = v3(t:GetPosition()),
-            right = v3(cs:GetActiveCameraRight()),
-            up = v3(cs:GetActiveCameraUp()),
-            forward = v3(cs:GetActiveCameraForward()),
-            fov = fov,
-            aspect = aspect,
-            tanHalfFov = math.tan(math.rad(fov) * 0.5),
-            w = w,
-            h = h,
-        }
-    end)
+local function readTraceNormalZ(trace)
+    return trace.normal and trace.normal.z or nil
+end
+
+local function getPlayerSafe()
+    return Game.GetPlayer()
+end
+
+local function checkIndoorsInner(player)
+    if IsEntityInInteriorArea then
+        return IsEntityInInteriorArea(player)
+    elseif Game and Game.IsEntityInInteriorArea then
+        return Game.IsEntityInInteriorArea(player)
+    end
+    return false
+end
+
+local function readGameHourInner()
+    local ts = Game.GetTimeSystem()
+    if not IsDefined(ts) then return nil end
+    local gt = ts:GetGameTime()
+    if not gt then return nil end
+    return gt:Hours() + (gt:Minutes() / 60.0)
+end
+
+local function setV3(dst, src)
+    dst.x = src.x
+    dst.y = src.y
+    dst.z = src.z
+    return dst
+end
+
+local function captureViewInner(out)
+    local cs = Game.GetCameraSystem()
+    if not IsDefined(cs) then return nil end
+    local t = Transform.new()
+    if not cs:GetActiveCameraWorldTransform(t) then return nil end
+    local w, h = GetDisplayResolution()
+    if not w or w <= 0 or not h or h <= 0 then return nil end
+    local fov = cs:GetActiveCameraFOV()
+    if not fov or fov <= 1 then return nil end
+    local aspect = cs:GetAspectRatio()
+    if not aspect or aspect <= 0 then aspect = w / h end
+
+    local pos = t:GetPosition()
+    local r = cs:GetActiveCameraRight()
+    local u = cs:GetActiveCameraUp()
+    local f = cs:GetActiveCameraForward()
+
+    if out then
+        setV3(out.origin, pos)
+        setV3(out.right, r)
+        setV3(out.up, u)
+        setV3(out.forward, f)
+        out.fov = fov
+        out.aspect = aspect
+        out.tanHalfFov = math_tan(math_rad(fov) * 0.5)
+        out.w = w
+        out.h = h
+        return out
+    end
+
+    return {
+        origin = { x = pos.x, y = pos.y, z = pos.z },
+        right = { x = r.x, y = r.y, z = r.z },
+        up = { x = u.x, y = u.y, z = u.z },
+        forward = { x = f.x, y = f.y, z = f.z },
+        fov = fov,
+        aspect = aspect,
+        tanHalfFov = math_tan(math_rad(fov) * 0.5),
+        w = w,
+        h = h,
+    }
+end
+
+function World.newViewBuffer()
+    return {
+        origin = { x = 0.0, y = 0.0, z = 0.0 },
+        right = { x = 1.0, y = 0.0, z = 0.0 },
+        up = { x = 0.0, y = 0.0, z = 1.0 },
+        forward = { x = 0.0, y = 1.0, z = 0.0 },
+        fov = 80.0,
+        aspect = 16.0 / 9.0,
+        tanHalfFov = math_tan(math_rad(80.0) * 0.5),
+        w = 1920,
+        h = 1080,
+    }
+end
+
+function World.captureView(out)
+    local ok, view = pcall(captureViewInner, out)
     if not ok then return nil end
     return view
 end
@@ -52,7 +127,7 @@ function World.project(view, p)
     local ny = uy / (s * depth)
     local sx = (view.ox or 0.0) + (nx + 1.0) * 0.5 * view.w
     local sy = (view.oy or 0.0) + (1.0 - ny) * 0.5 * view.h
-    local onScreen = math.abs(nx) <= 1.25 and math.abs(ny) <= 1.25
+    local onScreen = math_abs(nx) <= 1.25 and math_abs(ny) <= 1.25
     return sx, sy, depth, onScreen
 end
 
@@ -90,9 +165,7 @@ local function castDownwardGround(x, y, fromZ, toZ, minNormalZ, queries)
     local from = Vector4.new(x, y, fromZ, 1.0)
     local to = Vector4.new(x, y, toZ, 1.0)
     if Perf.enabled then Perf.curRayGround = Perf.curRayGround + 1 end
-    local ok, hit, trace = pcall(function()
-        return queries:SyncRaycastByCollisionGroup(from, to, "Static", false, false)
-    end)
+    local ok, hit, trace = pcall(callSyncRaycast, queries, from, to, "Static")
     if not (ok and hit and trace and trace.position) then
         return nil, false
     end
@@ -105,9 +178,7 @@ local function castDownwardGround(x, y, fromZ, toZ, minNormalZ, queries)
         return nil, true
     end
     -- Reject steep walls, railings, and poles.
-    local okN, nz = pcall(function()
-        return trace.normal and trace.normal.z or nil
-    end)
+    local okN, nz = pcall(readTraceNormalZ, trace)
     if okN and type(nz) == "number" and nz == nz and nz < minNormalZ then
         return nil, false
     end
@@ -127,19 +198,19 @@ function World.snapGroundPoint(x, y, refZ, anchorZ, maxRise, maxDrop, queries, m
     local rise = maxRise or 1.25
     local drop = maxDrop or 1.80
     local driftLimit = maxDrift or 3.2
-    local hasAnchor = (anchorZ ~= nil) and (math.abs(anchorZ - refZ) <= driftLimit)
+    local hasAnchor = (anchorZ ~= nil) and (math_abs(anchorZ - refZ) <= driftLimit)
     local seedZ = hasAnchor and anchorZ or refZ
 
     local fromA = seedZ + 1.35
-    local toA = seedZ - math.max(2.6, drop + 0.6)
+    local toA = seedZ - math_max(2.6, drop + 0.6)
     local hzA, insideA = castDownwardGround(x, y, fromA, toA, 0.50, queries)
     if hzA and hzA <= (seedZ + rise) and hzA >= (seedZ - drop) then
         if hasAnchor and driftLimit <= 4.0 then
-            local errA = math.abs(hzA - refZ)
-            local recoverThresh = math.min(driftLimit * 0.65, 1.25)
+            local errA = math_abs(hzA - refZ)
+            local recoverThresh = math_min(driftLimit * 0.65, 1.25)
             if errA > recoverThresh then
                 local hzRef = castDownwardGround(x, y, refZ + 1.15, refZ - 1.40, 0.55, queries)
-                if hzRef and (math.abs(hzRef - refZ) + 0.45) < errA then
+                if hzRef and (math_abs(hzRef - refZ) + 0.45) < errA then
                     return hzRef, true
                 end
             end
@@ -149,7 +220,7 @@ function World.snapGroundPoint(x, y, refZ, anchorZ, maxRise, maxDrop, queries, m
 
     -- Stage B: hill-crest recovery when seedZ was buried >1.35m underground.
     if (not hzA) and (insideA or not hasAnchor) then
-        local upSpan = hasAnchor and math.max(2.4, rise + 0.6) or 3.6
+        local upSpan = hasAnchor and math_max(2.4, rise + 0.6) or 3.6
         local fromB = seedZ + upSpan
         local toB = seedZ - 0.5
         local hzB = castDownwardGround(x, y, fromB, toB, 0.58, queries)
@@ -174,36 +245,27 @@ local function computeSelfClearT(camOrigin, dirX, dirY, dirZ, center, radius)
     if disc <= 0.0 then
         return 0.0
     end
-    local tExit = -b + math.sqrt(disc) + 0.25
+    local tExit = -b + math_sqrt(disc) + 0.25
     return tExit > 0.0 and tExit or 0.0
 end
 
--- Static LOS from camOrigin (pulled back up to 0.20m to avoid pavement self-hit),
--- plus optional Vehicle/Dynamic checks starting outside V's exclusion sphere.
-function World.isOccluded(camOrigin, target, queries, dynOpts)
-    local dx = target.x - camOrigin.x
-    local dy = target.y - camOrigin.y
-    local dz = target.z - camOrigin.z
-    local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-    if dist < 0.65 then return false end
+local function isOccludedXYZ(camOrigin, tx, ty, tz, queries, dynOpts, fromStaticCached)
+    local cx, cy, cz = camOrigin.x, camOrigin.y, camOrigin.z
+    local dx = tx - cx
+    local dy = ty - cy
+    local dz = tz - cz
+    local dist2 = dx * dx + dy * dy + dz * dz
+    if dist2 < 0.4225 then return false end -- 0.65^2
+    local dist = math_sqrt(dist2)
 
-    queries = queries or Game.GetSpatialQueriesSystem()
-    if not IsDefined(queries) then return false end
-
-    local pullback = math.min(0.20, dist * 0.14)
+    local pullback = dist * 0.14
+    if pullback > 0.20 then pullback = 0.20 end
     local endDist = dist - pullback
     local stopFrac = endDist / dist
-    local to = Vector4.new(
-        camOrigin.x + dx * stopFrac,
-        camOrigin.y + dy * stopFrac,
-        camOrigin.z + dz * stopFrac,
-        1.0
-    )
-    local fromStatic = Vector4.new(camOrigin.x, camOrigin.y, camOrigin.z, 1.0)
+    local to = Vector4.new(cx + dx * stopFrac, cy + dy * stopFrac, cz + dz * stopFrac, 1.0)
+    local fromStatic = fromStaticCached or Vector4.new(cx, cy, cz, 1.0)
     if Perf.enabled then Perf.curRayOccS = Perf.curRayOccS + 1 end
-    local okS, hitS = pcall(function()
-        return queries:SyncRaycastByCollisionGroup(fromStatic, to, "Static", false, false)
-    end)
+    local okS, hitS = pcall(callSyncRaycast, queries, fromStatic, to, "Static")
     if okS and hitS == true then
         return true
     end
@@ -214,19 +276,15 @@ function World.isOccluded(camOrigin, target, queries, dynOpts)
         local tStart = computeSelfClearT(camOrigin, ux, uy, uz, dynOpts.selfCenter, dynOpts.selfRadius)
         if tStart < (endDist - 0.15) then
             local fromDyn = (tStart > 0.01)
-                and Vector4.new(camOrigin.x + ux * tStart, camOrigin.y + uy * tStart, camOrigin.z + uz * tStart, 1.0)
+                and Vector4.new(cx + ux * tStart, cy + uy * tStart, cz + uz * tStart, 1.0)
                 or fromStatic
             if Perf.enabled then Perf.curRayOccV = Perf.curRayOccV + 1 end
-            local okV, hitV = pcall(function()
-                return queries:SyncRaycastByCollisionGroup(fromDyn, to, "Vehicle", false, false)
-            end)
+            local okV, hitV = pcall(callSyncRaycast, queries, fromDyn, to, "Vehicle")
             if okV and hitV == true then
                 return true
             end
             if Perf.enabled then Perf.curRayOccD = Perf.curRayOccD + 1 end
-            local okD, hitD = pcall(function()
-                return queries:SyncRaycastByCollisionGroup(fromDyn, to, "Dynamic", false, false)
-            end)
+            local okD, hitD = pcall(callSyncRaycast, queries, fromDyn, to, "Dynamic")
             if okD and hitD == true then
                 return true
             end
@@ -236,12 +294,19 @@ function World.isOccluded(camOrigin, target, queries, dynOpts)
     return false
 end
 
+-- Static LOS from camOrigin (pulled back up to 0.20m to avoid pavement self-hit),
+-- plus optional Vehicle/Dynamic checks starting outside V's exclusion sphere.
+function World.isOccluded(camOrigin, target, queries, dynOpts)
+    queries = queries or Game.GetSpatialQueriesSystem()
+    if not IsDefined(queries) then return false end
+    return isOccludedXYZ(camOrigin, target.x, target.y, target.z, queries, dynOpts)
+end
+
 function World.hasClearLOS(a, b, queries)
     local dx = b.x - a.x
     local dy = b.y - a.y
     local dz = b.z - a.z
-    local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-    if dist < 0.4 then return true end
+    if (dx * dx + dy * dy + dz * dz) < 0.16 then return true end -- 0.4^2
 
     queries = queries or Game.GetSpatialQueriesSystem()
     if not IsDefined(queries) then return true end
@@ -249,27 +314,85 @@ function World.hasClearLOS(a, b, queries)
     local from = Vector4.new(a.x, a.y, a.z, 1.0)
     local to = Vector4.new(b.x, b.y, b.z, 1.0)
     if Perf.enabled then Perf.curRayLos = Perf.curRayLos + 1 end
-    local ok, hit = pcall(function()
-        return queries:SyncRaycastByCollisionGroup(from, to, "Static", false, false)
-    end)
+    local ok, hit = pcall(callSyncRaycast, queries, from, to, "Static")
     return not (ok and hit == true)
 end
 
--- Per-sample route occlusion with bisected edge fractions (occMap.edges) and dilated arc intervals (occMap.intervals).
+-- Reused occlusion scratch buffers (zero per-tick table allocations).
+local occMapBuf = {}
+local occEdgesBuf = {}
+local occIntervalsBuf = {}
+local occMergedBuf = {}
+local occIvPool = {}
+local occSelfCenter = { x = 0.0, y = 0.0, z = 0.0 }
+local occDynOpts = { enabled = true, maxDist = 90.0, selfCenter = occSelfCenter, selfRadius = 3.25 }
+local lastOccMaxIdx = 0
+
+local function clearOccBuffers()
+    for i = 1, lastOccMaxIdx do
+        occMapBuf[i] = nil
+        occEdgesBuf[i] = nil
+    end
+    lastOccMaxIdx = 0
+    occMapBuf.edges = occEdgesBuf
+    occMapBuf.intervals = nil
+end
+
+local function isSampleNearFrustum(view, x, y, z, limitXScale, limitYScale)
+    local dx = x - view.origin.x
+    local dy = y - view.origin.y
+    local dz = z - view.origin.z
+    local depth = dx * view.forward.x + dy * view.forward.y + dz * view.forward.z
+    if depth <= -1.5 then
+        return false
+    end
+    if depth > 0.25 then
+        local rx = dx * view.right.x + dy * view.right.y + dz * view.right.z
+        if math_abs(rx) > depth * limitXScale then
+            return false
+        end
+        local uy = dx * view.up.x + dy * view.up.y + dz * view.up.z
+        if math_abs(uy) > depth * limitYScale then
+            return false
+        end
+    end
+    return true
+end
+
+local function refineOccEdge(viewOrigin, samples, idxA, occA, lift, queries, dynOpts, steps, fromStatic)
+    local a, b = samples[idxA], samples[idxA + 1]
+    if not a or not b then return end
+    local ax, ay, az = a.x, a.y, a.z + lift
+    local dx, dy, dz = b.x - a.x, b.y - a.y, b.z - a.z
+    local lo, hi = 0.0, 1.0
+    for _ = 1, steps do
+        local mid = (lo + hi) * 0.5
+        local occMid = isOccludedXYZ(viewOrigin, ax + dx * mid, ay + dy * mid, az + dz * mid, queries, dynOpts, fromStatic)
+        if occMid == occA then
+            lo = mid
+        else
+            hi = mid
+        end
+    end
+    occEdgesBuf[idxA] = (lo + hi) * 0.5
+end
+
+-- Per-sample route occlusion with frustum culling, hidden-beam narrowing,
+-- bisected edge fractions (occMap.edges), and dilated arc intervals (occMap.intervals).
 function World.computeRouteOcclusion(view, route, state, pulse, cfg)
-    local occMap = {}
+    clearOccBuffers()
     if cfg.occlusionMode == "off" or not view or not route or not route.samples then
-        return occMap
+        return occMapBuf
     end
     local queries = Game.GetSpatialQueriesSystem()
     if not IsDefined(queries) then
-        return occMap
+        return occMapBuf
     end
 
     local samples = route.samples
     local n = #samples
     if n < 2 then
-        return occMap
+        return occMapBuf
     end
 
     local isDriving = state.isDriving
@@ -279,57 +402,49 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     local stride = isDriving and 2 or 1
 
     local maxFar = Config.maxFarFade(prof, isDriving)
-    local maxCheckS = math.max(state.horizon or 0.0, maxFar) + 30.0
+    local minCheckS = -2.0
+    local maxCheckS = math_max(state.horizon or 0.0, maxFar) + 30.0
     if pulse and pulse.active then
-        maxCheckS = math.max(maxCheckS, (pulse.reach or 0.0) + 5.0)
+        maxCheckS = math_max(maxCheckS, (pulse.reach or 0.0) + 5.0)
+    elseif not Config.hasVisibleSteady(prof, isDriving) then
+        -- Beam is hidden at rest: only check around the active callout/ring, or skip entirely.
+        local m = state.activeManeuver
+        if not m then
+            return occMapBuf
+        end
+        local padBefore = isDriving and 26.0 or 8.0
+        local padAfter = isDriving and 16.0 or 6.0
+        local endS = (state.chainedManeuver and state.chainedManeuver.s) or m.s
+        minCheckS = math_max(-2.0, m.s - padBefore)
+        maxCheckS = math_min(maxCheckS, endS + padAfter)
     end
 
     local dynOpts = nil
     if cfg.occlusionDynamic == true then
-        local selfCenter = nil
         if state and state.playerPos then
             local fx = (state.forward2D and state.forward2D.x) or 0.0
             local fy = (state.forward2D and state.forward2D.y) or 0.0
             local fwdBias = isDriving and 0.35 or 0.0
-            selfCenter = {
-                x = state.playerPos.x + fx * fwdBias,
-                y = state.playerPos.y + fy * fwdBias,
-                z = state.playerPos.z + (isDriving and 0.75 or 0.90),
-            }
+            occSelfCenter.x = state.playerPos.x + fx * fwdBias
+            occSelfCenter.y = state.playerPos.y + fy * fwdBias
+            occSelfCenter.z = state.playerPos.z + (isDriving and 0.75 or 0.90)
+            occDynOpts.selfCenter = occSelfCenter
+        else
+            occDynOpts.selfCenter = nil
         end
-        dynOpts = {
-            enabled = true,
-            maxDist = isDriving and 90.0 or 32.0,
-            selfCenter = selfCenter,
-            selfRadius = isDriving and 3.25 or 0.85,
-        }
+        occDynOpts.maxDist = isDriving and 90.0 or 32.0
+        occDynOpts.selfRadius = isDriving and 3.25 or 0.85
+        dynOpts = occDynOpts
     end
 
-    local function checkSample(idx)
-        local s = samples[idx]
-        return World.isOccluded(view.origin, { x = s.x, y = s.y, z = s.z + lift }, queries, dynOpts)
-    end
-
-    local edges = {}
-    local function refineEdge(idxA, occA)
-        local a, b = samples[idxA], samples[idxA + 1]
-        if not a or not b then return end
-        local lo, hi = 0.0, 1.0
-        for _ = 1, 4 do
-            local mid = (lo + hi) * 0.5
-            local occMid = World.isOccluded(view.origin, {
-                x = a.x + (b.x - a.x) * mid,
-                y = a.y + (b.y - a.y) * mid,
-                z = a.z + (b.z - a.z) * mid + lift,
-            }, queries, dynOpts)
-            if occMid == occA then
-                lo = mid
-            else
-                hi = mid
-            end
-        end
-        edges[idxA] = (lo + hi) * 0.5
-    end
+    local occFade = cfg.occlusionFade == nil and 0.65 or cfg.occlusionFade
+    local bisectSteps = (occFade < 0.10) and 4 or ((occFade < 0.25) and 3 or 2)
+    local tanHalf = view.tanHalfFov or 0.84
+    local aspect = view.aspect or 1.7777
+    local limitXScale = tanHalf * aspect * 1.65
+    local limitYScale = tanHalf * 1.55
+    local camOrigin = view.origin
+    local fromStatic = Vector4.new(camOrigin.x, camOrigin.y, camOrigin.z, 1.0)
 
     local firstIdx = nil
     local lastIdx = nil
@@ -338,125 +453,158 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
 
     for i = 1, n, stride do
         local s = samples[i]
-        if s.s >= -2.0 then
+        if s.s >= minCheckS then
             if s.s > maxCheckS then break end
-            if not firstIdx then firstIdx = i end
-            lastIdx = i
-            local occ = checkSample(i)
-            occMap[i] = occ
+            if isSampleNearFrustum(view, s.x, s.y, s.z + lift, limitXScale, limitYScale) then
+                if not firstIdx then firstIdx = i end
+                lastIdx = i
+                local occ = isOccludedXYZ(camOrigin, s.x, s.y, s.z + lift, queries, dynOpts, fromStatic)
+                occMapBuf[i] = occ
 
-            if prevIdx ~= nil then
-                if stride == 1 then
-                    if occ ~= prevOcc then
-                        refineEdge(prevIdx, prevOcc)
-                    end
-                else
-                    -- Stride 2: only check midpoint and bisect when endpoints disagree.
-                    local midIdx = prevIdx + 1
-                    if occ == prevOcc then
-                        occMap[midIdx] = occ
-                    else
-                        local midOcc = checkSample(midIdx)
-                        occMap[midIdx] = midOcc
-                        if midOcc ~= prevOcc then
-                            refineEdge(prevIdx, prevOcc)
+                if prevIdx ~= nil then
+                    if stride == 1 then
+                        if occ ~= prevOcc then
+                            refineOccEdge(camOrigin, samples, prevIdx, prevOcc, lift, queries, dynOpts, bisectSteps, fromStatic)
                         end
-                        if occ ~= midOcc then
-                            refineEdge(midIdx, midOcc)
+                    else
+                        -- Stride 2: only check midpoint and bisect when endpoints disagree.
+                        local midIdx = prevIdx + 1
+                        if occ == prevOcc then
+                            occMapBuf[midIdx] = occ
+                        else
+                            local ms = samples[midIdx]
+                            local midOcc = isOccludedXYZ(camOrigin, ms.x, ms.y, ms.z + lift, queries, dynOpts, fromStatic)
+                            occMapBuf[midIdx] = midOcc
+                            if midOcc ~= prevOcc then
+                                refineOccEdge(camOrigin, samples, prevIdx, prevOcc, lift, queries, dynOpts, bisectSteps, fromStatic)
+                            end
+                            if occ ~= midOcc then
+                                refineOccEdge(camOrigin, samples, midIdx, midOcc, lift, queries, dynOpts, bisectSteps, fromStatic)
+                            end
                         end
                     end
                 end
+                prevIdx = i
+                prevOcc = occ
+            else
+                prevIdx = nil
+                prevOcc = nil
             end
-            prevIdx = i
-            prevOcc = occ
         end
     end
 
     -- Cover final sample if stride 2 stopped at n - 1.
     if stride == 2 and prevIdx == n - 1 and samples[n].s <= maxCheckS then
-        local lastOcc = checkSample(n)
-        occMap[n] = lastOcc
-        lastIdx = n
-        if lastOcc ~= prevOcc then
-            refineEdge(n - 1, prevOcc)
+        local sn = samples[n]
+        if isSampleNearFrustum(view, sn.x, sn.y, sn.z + lift, limitXScale, limitYScale) then
+            local lastOcc = isOccludedXYZ(camOrigin, sn.x, sn.y, sn.z + lift, queries, dynOpts, fromStatic)
+            occMapBuf[n] = lastOcc
+            lastIdx = n
+            if lastOcc ~= prevOcc then
+                refineOccEdge(camOrigin, samples, n - 1, prevOcc, lift, queries, dynOpts, bisectSteps, fromStatic)
+            end
         end
     end
 
+    if lastIdx and lastIdx > lastOccMaxIdx then
+        lastOccMaxIdx = lastIdx
+    end
+
     -- Occluded arc-length intervals dilated by occlusionMargin.
-    local margin = math.max(0.0, cfg.occlusionMargin or 0.0)
-    local merged = nil
+    local margin = math_max(0.0, cfg.occlusionMargin or 0.0)
+    local mergedCount = 0
     if firstIdx and lastIdx and lastIdx > firstIdx then
-        local intervals = {}
+        local ivCount = 0
         local openStart = nil
-        if occMap[firstIdx] == true then
+        if occMapBuf[firstIdx] == true then
             openStart = samples[firstIdx].s - margin - 1.0
         end
         for i = firstIdx, lastIdx - 1 do
-            local o0 = occMap[i] == true
-            local o1 = occMap[i + 1] == true
+            local o0 = occMapBuf[i] == true
+            local o1 = occMapBuf[i + 1] == true
             if o0 ~= o1 then
-                local t = edges[i] or 0.5
+                local t = occEdgesBuf[i] or 0.5
                 local sEdge = samples[i].s + (samples[i + 1].s - samples[i].s) * t
                 if not o0 and o1 then
                     openStart = sEdge
                 elseif o0 and not o1 and openStart ~= nil then
-                    intervals[#intervals + 1] = { openStart - margin, sEdge + margin }
+                    ivCount = ivCount + 1
+                    local pair = occIvPool[ivCount]
+                    if not pair then
+                        pair = { 0.0, 0.0 }
+                        occIvPool[ivCount] = pair
+                    end
+                    pair[1] = openStart - margin
+                    pair[2] = sEdge + margin
+                    occIntervalsBuf[ivCount] = pair
                     openStart = nil
                 end
             end
         end
         if openStart ~= nil then
-            intervals[#intervals + 1] = { openStart - margin, samples[lastIdx].s + margin + 1.0 }
+            ivCount = ivCount + 1
+            local pair = occIvPool[ivCount]
+            if not pair then
+                pair = { 0.0, 0.0 }
+                occIvPool[ivCount] = pair
+            end
+            pair[1] = openStart - margin
+            pair[2] = samples[lastIdx].s + margin + 1.0
+            occIntervalsBuf[ivCount] = pair
         end
 
-        if #intervals > 0 then
-            merged = { intervals[1] }
-            for k = 2, #intervals do
-                local cur = intervals[k]
-                local top = merged[#merged]
+        if ivCount > 0 then
+            mergedCount = 1
+            occMergedBuf[1] = occIntervalsBuf[1]
+            for k = 2, ivCount do
+                local cur = occIntervalsBuf[k]
+                local top = occMergedBuf[mergedCount]
                 if cur[1] <= top[2] then
                     if cur[2] > top[2] then top[2] = cur[2] end
                 else
-                    merged[#merged + 1] = cur
+                    mergedCount = mergedCount + 1
+                    occMergedBuf[mergedCount] = cur
                 end
+            end
+            for k = mergedCount + 1, #occMergedBuf do
+                occMergedBuf[k] = nil
             end
 
             if margin > 0.005 then
                 -- Re-project dilated intervals onto sample flags and sub-segment edges.
-                edges = {}
+                for i = firstIdx, lastIdx do occEdgesBuf[i] = nil end
                 local mIdx = 1
-                local mCount = #merged
                 for i = firstIdx, lastIdx do
                     local si = samples[i].s
-                    while mIdx <= mCount and merged[mIdx][2] < si do
+                    while mIdx <= mergedCount and occMergedBuf[mIdx][2] < si do
                         mIdx = mIdx + 1
                     end
-                    occMap[i] = (mIdx <= mCount and si >= merged[mIdx][1] and si <= merged[mIdx][2])
+                    occMapBuf[i] = (mIdx <= mergedCount and si >= occMergedBuf[mIdx][1] and si <= occMergedBuf[mIdx][2])
                 end
 
                 mIdx = 1
                 for i = firstIdx, lastIdx - 1 do
-                    local o0 = occMap[i] == true
-                    local o1 = occMap[i + 1] == true
+                    local o0 = occMapBuf[i] == true
+                    local o1 = occMapBuf[i + 1] == true
                     if o0 ~= o1 then
                         local sa, sb = samples[i].s, samples[i + 1].s
                         local span = sb - sa
                         if span > 1e-4 then
-                            while mIdx <= mCount and merged[mIdx][2] < sa do
+                            while mIdx <= mergedCount and occMergedBuf[mIdx][2] < sa do
                                 mIdx = mIdx + 1
                             end
                             local bnd = nil
                             if not o0 and o1 then
-                                for k = mIdx, mCount do
-                                    if merged[k][1] >= sa - 1e-4 and merged[k][1] <= sb + 1e-4 then
-                                        bnd = merged[k][1]
+                                for k = mIdx, mergedCount do
+                                    if occMergedBuf[k][1] >= sa - 1e-4 and occMergedBuf[k][1] <= sb + 1e-4 then
+                                        bnd = occMergedBuf[k][1]
                                         break
                                     end
                                 end
                             else
-                                for k = mIdx, mCount do
-                                    if merged[k][2] >= sa - 1e-4 and merged[k][2] <= sb + 1e-4 then
-                                        bnd = merged[k][2]
+                                for k = mIdx, mergedCount do
+                                    if occMergedBuf[k][2] >= sa - 1e-4 and occMergedBuf[k][2] <= sb + 1e-4 then
+                                        bnd = occMergedBuf[k][2]
                                         break
                                     end
                                 end
@@ -464,9 +612,9 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
                             if bnd then
                                 local t = (bnd - sa) / span
                                 if t < 0.01 then t = 0.01 elseif t > 0.99 then t = 0.99 end
-                                edges[i] = t
+                                occEdgesBuf[i] = t
                             else
-                                edges[i] = 0.5
+                                occEdgesBuf[i] = 0.5
                             end
                         end
                     end
@@ -475,38 +623,25 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
         end
     end
 
-    occMap.edges = edges
-    occMap.intervals = merged
+    occMapBuf.edges = occEdgesBuf
+    occMapBuf.intervals = mergedCount > 0 and occMergedBuf or nil
 
-    return occMap
+    return occMapBuf
 end
 
 function World.isPlayerIndoors(player)
     if not player then
-        local okP, p = pcall(function() return Game.GetPlayer() end)
+        local okP, p = pcall(getPlayerSafe)
         player = okP and p or nil
     end
     if not IsDefined(player) then return false end
-    local okIn, inArea = pcall(function()
-        if IsEntityInInteriorArea then
-            return IsEntityInInteriorArea(player)
-        elseif Game and Game.IsEntityInInteriorArea then
-            return Game.IsEntityInInteriorArea(player)
-        end
-        return false
-    end)
+    local okIn, inArea = pcall(checkIndoorsInner, player)
     return okIn and inArea == true
 end
 
 -- Daylight factor in [0, 1] from the in-game clock, dampened indoors.
 function World.getDaylightFactor(isDriving)
-    local ok, hour = pcall(function()
-        local ts = Game.GetTimeSystem()
-        if not IsDefined(ts) then return nil end
-        local gt = ts:GetGameTime()
-        if not gt then return nil end
-        return gt:Hours() + (gt:Minutes() / 60.0)
-    end)
+    local ok, hour = pcall(readGameHourInner)
     if not ok or type(hour) ~= "number" then
         return 0.0
     end

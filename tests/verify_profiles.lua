@@ -795,6 +795,64 @@ UI.draw({
 Perf.curDrawOps = 0
 Callouts.drawDestinationRing({}, mockView, destM.pos, { radius = 2.0, zOffset = 0.08, rgb = { 96, 220, 245 }, alpha = 0.85, timeSec = 1.2 })
 assert(Perf.curDrawOps > 0, "Expected Perf.curDrawOps > 0 during draw when Perf.enabled")
+
+-- Verify Config.hasVisibleSteady and Render.drawSplineBeam zero-work / active paths.
+local defCfg = Config.deepCopy(Config.DEFAULTS)
+assert(Config.hasVisibleSteady(defCfg.driving, true) == false, "Default driving must be hidden at rest")
+assert(Config.hasVisibleSteady(defCfg.walking, false) == false, "Default walking must be hidden at rest")
+local steadyCfg = Config.deepCopy(Config.DEFAULTS)
+steadyCfg.driving.coreLuminosity = 0.8
+assert(Config.hasVisibleSteady(steadyCfg.driving, true) == true, "Visible core must report hasVisibleSteady == true")
+
+local Render = require("render")
+Perf.curDrawOps = 0
+Render.drawSplineBeam({}, mockView, mockSamples, {
+    rgb = { 96, 220, 245 }, zOffset = 0.09,
+    steadyMaskFn = Render.makeLayerSteadyMasks(defCfg.driving, 40.0, true),
+    pulseMaskFn = nil, occlusionMap = {}, cfg = defCfg, profile = defCfg.driving,
+    isDriving = true, lumBoost = 1.0, alphaMult = 1.0, playerPos = { x = 0, y = 0, z = 0 }, speed = 0.0,
+})
+assert(Perf.curDrawOps == 0, "Hidden-at-rest driving beam must emit 0 draw ops")
+
+Perf.curDrawOps = 0
+Render.drawSplineBeam({}, mockView, mockSamples, {
+    rgb = { 96, 220, 245 }, zOffset = 0.09,
+    steadyMaskFn = Render.makeLayerSteadyMasks(steadyCfg.driving, 40.0, true),
+    pulseMaskFn = nil, occlusionMap = {}, cfg = steadyCfg, profile = steadyCfg.driving,
+    isDriving = true, lumBoost = 1.0, alphaMult = 1.0, playerPos = { x = 0, y = 0, z = 0 }, speed = 0.0,
+})
+assert(Perf.curDrawOps > 0, "Visible steady beam must emit draw ops")
+
+-- Verify World.computeRouteOcclusion skips hidden-at-rest beams and culls behind-camera samples.
+_G.Vector4 = { new = function(x, y, z, w) return { x = x, y = y, z = z, w = w } end }
+_G.IsDefined = function(x) return x ~= nil end
+local occRayCount = 0
+Game.GetSpatialQueriesSystem = function()
+    return {
+        SyncRaycastByCollisionGroup = function()
+            occRayCount = occRayCount + 1
+            return false, nil
+        end,
+    }
+end
+local occRoute = { samples = mockSamples }
+occRayCount = 0
+World.computeRouteOcclusion(mockView, occRoute, { isDriving = true, horizon = 80.0, activeManeuver = nil }, { active = false }, defCfg)
+assert(occRayCount == 0, "Hidden-at-rest beam with no maneuver must fire 0 occ rays, got " .. tostring(occRayCount))
+
+local backView = {
+    origin = { x = 0, y = -2, z = 1.6 },
+    forward = { x = 0, y = -1, z = 0 },
+    right = { x = -1, y = 0, z = 0 },
+    up = { x = 0, y = 0, z = 1 },
+    tanHalfFov = math.tan(math.rad(80.0) * 0.5),
+    aspect = 16 / 9,
+    w = 1920, h = 1080,
+}
+occRayCount = 0
+World.computeRouteOcclusion(backView, occRoute, { isDriving = true, horizon = 80.0 }, { active = true, reach = 120.0 }, steadyCfg)
+assert(occRayCount == 0, "Behind-camera samples must fire 0 occ rays, got " .. tostring(occRayCount))
+
 Perf.setEnabled(false)
 Perf.curDrawOps = 0
 Callouts.drawDestinationRing({}, mockView, destM.pos, { radius = 2.0, zOffset = 0.08, rgb = { 96, 220, 245 }, alpha = 0.85, timeSec = 1.2 })

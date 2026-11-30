@@ -825,6 +825,7 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
     local maxRise = isDriving and 1.25 or 0.75
     local maxDrop = isDriving and 1.65 or 1.05
     local maxDrift = isDriving and 3.2 or 1.8
+    local initialSnapMax = isDriving and 165.0 or 80.0
     local samples = {}
     local cumS = 0.0
     local prevSnappedZ = nil
@@ -834,7 +835,12 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
         if i > 1 then
             cumS = cumS + dist3D(dense[i - 1], q)
         end
-        local snappedZ, didHit = World.snapGroundPoint(q.x, q.y, q.z, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
+        local snappedZ, didHit
+        if cumS <= initialSnapMax then
+            snappedZ, didHit = World.snapGroundPoint(q.x, q.y, q.z, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
+        else
+            snappedZ, didHit = q.z, false
+        end
         if didHit then
             prevSnappedZ = snappedZ
         else

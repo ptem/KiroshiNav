@@ -36,6 +36,13 @@ local ringDrawOpts = {}
 local uTurnDrawOpts = {}
 local audioCtx = {}
 local perfFlags = {}
+local uiDrawCtx = {}
+local occViewBuf = World.newViewBuffer()
+local drawViewBuf = World.newViewBuffer()
+local playerPosBuf = { x = 0.0, y = 0.0, z = 0.0 }
+local prevPlayerPosBuf = { x = 0.0, y = 0.0, z = 0.0 }
+local cachedOverlayFlags = nil
+local metroRideTag = nil
 
 local HARD_HIDE_REASONS = {
     init = true,
@@ -132,12 +139,23 @@ local defs = nil
 local enumCache = {}
 
 local function getOverlayFlags()
+    if cachedOverlayFlags ~= nil then return cachedOverlayFlags end
     local f = 0
     for _, name in ipairs(OVERLAY_FLAGS_NAMES) do
         local v = ImGuiWindowFlags[name]
         if v then f = f + v end
     end
+    cachedOverlayFlags = f
     return f
+end
+
+local function ringOccMult(idx)
+    if cfg.occlusionMode == "off" or not idx then return 1.0 end
+    if occlusionMap[idx] == true then
+        if cfg.occlusionMode == "hide" then return 0.0 end
+        return math.max((cfg.ghostAlpha or 0.10) * 1.4, 0.25)
+    end
+    return 1.0
 end
 
 local function triggerPulse(reason, isManual, visualOnly)
@@ -209,9 +227,14 @@ local function triggerPulse(reason, isManual, visualOnly)
     if #pulse.waves > 6 then
         table.remove(pulse.waves, 1)
     end
+    local wasPulseActive = pulse.active
     pulse.active = true
     pulse.reach = reach
     pulse.lastReason = reason or "manual"
+    if (not wasPulseActive) and not Config.hasVisibleSteady(prof, state.isDriving) then
+        -- Refresh full-horizon occlusion immediately when waking a hidden-at-rest beam.
+        occTimer = 0.05
+    end
 
     -- Trigger spatial audio with pulse for upcoming turns (skipped for visual-only shifts).
     if (not visualOnly) and state.visible and state.activeManeuver and not state.wrongWay then
@@ -250,40 +273,71 @@ local function initEnums()
     end
 end
 
+-- Static pcall helpers (avoids per-frame closure allocations in updateContext).
+local function callVehIsTurnedOn(vehicle)
+    if vehicle.IsTurnedOn then return vehicle:IsTurnedOn() end
+    return nil
+end
+
+local function callVehPSIsOn(vehicle)
+    local ps = vehicle.GetVehiclePS and vehicle:GetVehiclePS() or nil
+    if IsDefined(ps) and ps.GetState then
+        local st = ps:GetState()
+        if enumCache.vehicleStateOn ~= nil then
+            return EnumInt(st) == enumCache.vehicleStateOn
+        end
+        return tostring(st):find("On", 1, true) ~= nil
+    end
+    return nil
+end
+
+local function callVehRPM(vehicle)
+    local bb = vehicle:GetBlackboard()
+    return IsDefined(bb) and bb:GetFloat(defs.Vehicle.RPMValue) or nil
+end
+
+local function callHasMetroTag(player)
+    if not metroRideTag then metroRideTag = CName.new("MetroRide") end
+    return StatusEffectSystem.ObjectHasStatusEffectWithTag(player, metroRideTag)
+end
+
+local function callIsDriver(player)
+    return VehicleComponent.IsDriver(player)
+end
+
+local function callIsAutodrive()
+    local bb = Game.GetBlackboardSystem():Get(defs.UI_AutodriveData)
+    return IsDefined(bb) and bb:GetBool(defs.UI_AutodriveData.AutoDriveEnabled)
+end
+
+local function callVehSpeed(vehicle)
+    return math.abs(vehicle:GetCurrentSpeed())
+end
+
+local function callVehForward(vehicle)
+    return vehicle:GetWorldForward()
+end
+
+local function callCamForward()
+    return Game.GetCameraSystem():GetActiveCameraForward()
+end
+
 -- Probes VehicleObject / VehiclePS / Vehicle blackboard for ignition power; defaults to true if unavailable.
 local function isVehiclePoweredOn(vehicle)
     if not IsDefined(vehicle) then return false end
 
-    local okOn, turnedOn = pcall(function()
-        if vehicle.IsTurnedOn then
-            return vehicle:IsTurnedOn()
-        end
-        return nil
-    end)
+    local okOn, turnedOn = pcall(callVehIsTurnedOn, vehicle)
     if okOn and type(turnedOn) == "boolean" then
         return turnedOn
     end
 
-    local okSt, isOn = pcall(function()
-        local ps = vehicle.GetVehiclePS and vehicle:GetVehiclePS() or nil
-        if IsDefined(ps) and ps.GetState then
-            local st = ps:GetState()
-            if enumCache.vehicleStateOn ~= nil then
-                return EnumInt(st) == enumCache.vehicleStateOn
-            end
-            return tostring(st):find("On", 1, true) ~= nil
-        end
-        return nil
-    end)
+    local okSt, isOn = pcall(callVehPSIsOn, vehicle)
     if okSt and type(isOn) == "boolean" then
         return isOn
     end
 
     if defs and defs.Vehicle and defs.Vehicle.RPMValue then
-        local okRpm, rpm = pcall(function()
-            local bb = vehicle:GetBlackboard()
-            return IsDefined(bb) and bb:GetFloat(defs.Vehicle.RPMValue) or nil
-        end)
+        local okRpm, rpm = pcall(callVehRPM, vehicle)
         if okRpm and type(rpm) == "number" then
             return rpm > 50.0
         end
@@ -302,7 +356,8 @@ local function updateContext()
     end
 
     local pPos = player:GetWorldPosition()
-    state.playerPos = { x = pPos.x, y = pPos.y, z = pPos.z }
+    playerPosBuf.x, playerPosBuf.y, playerPosBuf.z = pPos.x, pPos.y, pPos.z
+    state.playerPos = playerPosBuf
 
     if not cfg.enabled then
         state.visible = false
@@ -421,9 +476,7 @@ local function updateContext()
     end
 
     if cfg.hideOnMetro then
-        local okMetro, onMetro = pcall(function()
-            return StatusEffectSystem.ObjectHasStatusEffectWithTag(player, CName.new("MetroRide"))
-        end)
+        local okMetro, onMetro = pcall(callHasMetroTag, player)
         if okMetro and onMetro then
             state.visible = false
             state.reason = "metro"
@@ -433,9 +486,7 @@ local function updateContext()
 
     if mounted then
         if cfg.hideAsPassenger then
-            local okDrv, isDriver = pcall(function()
-                return VehicleComponent.IsDriver(player)
-            end)
+            local okDrv, isDriver = pcall(callIsDriver, player)
             if okDrv and not isDriver then
                 state.visible = false
                 state.reason = "passenger"
@@ -444,10 +495,7 @@ local function updateContext()
         end
 
         if cfg.hideInAutodrive and defs and defs.UI_AutodriveData then
-            local okAd, isAd = pcall(function()
-                local bb = Game.GetBlackboardSystem():Get(defs.UI_AutodriveData)
-                return IsDefined(bb) and bb:GetBool(defs.UI_AutodriveData.AutoDriveEnabled)
-            end)
+            local okAd, isAd = pcall(callIsAutodrive)
             if okAd and isAd then
                 state.visible = false
                 state.reason = "autodrive"
@@ -455,11 +503,11 @@ local function updateContext()
             end
         end
 
-        local okSpd, spd = pcall(function() return math.abs(vehicle:GetCurrentSpeed()) end)
+        local okSpd, spd = pcall(callVehSpeed, vehicle)
         state.speed = (okSpd and spd) or 0.0
-        local okFwd, vf = pcall(function() return vehicle:GetWorldForward() end)
+        local okFwd, vf = pcall(callVehForward, vehicle)
         if okFwd and vf then
-            state.forward2D = { x = vf.x, y = vf.y }
+            state.forward2D.x, state.forward2D.y = vf.x, vf.y
         end
         if not cfg.driving.enabled then
             state.visible = false
@@ -496,9 +544,9 @@ local function updateContext()
             state.reason = "indoors"
             return false
         end
-        local okCam, cf = pcall(function() return Game.GetCameraSystem():GetActiveCameraForward() end)
+        local okCam, cf = pcall(callCamForward)
         if okCam and cf then
-            state.forward2D = { x = cf.x, y = cf.y }
+            state.forward2D.x, state.forward2D.y = cf.x, cf.y
         end
         if not cfg.walking.enabled then
             state.visible = false
@@ -761,14 +809,14 @@ registerForEvent("onUpdate", function(dt)
                 local prevDot = state.moveDir2D.x * nx + state.moveDir2D.y * ny
                 if prevDot < -0.5 then
                     -- Antiparallel reversal: snap directly instead of blending through zero.
-                    state.moveDir2D = { x = nx, y = ny }
+                    state.moveDir2D.x, state.moveDir2D.y = nx, ny
                 else
                     local dirAlpha = 1.0 - math.exp(-dt * 18.0)
                     local mx = state.moveDir2D.x * (1.0 - dirAlpha) + nx * dirAlpha
                     local my = state.moveDir2D.y * (1.0 - dirAlpha) + ny * dirAlpha
                     local mLen = math.sqrt(mx * mx + my * my)
                     if mLen > 1e-4 then
-                        state.moveDir2D = { x = mx / mLen, y = my / mLen }
+                        state.moveDir2D.x, state.moveDir2D.y = mx / mLen, my / mLen
                     end
                 end
             end
@@ -790,7 +838,10 @@ registerForEvent("onUpdate", function(dt)
         state.destClosingSpeed = 0.0
     end
     if state.playerPos then
-        state.prevPlayerPos = { x = state.playerPos.x, y = state.playerPos.y, z = state.playerPos.z }
+        prevPlayerPosBuf.x = state.playerPos.x
+        prevPlayerPosBuf.y = state.playerPos.y
+        prevPlayerPosBuf.z = state.playerPos.z
+        state.prevPlayerPos = prevPlayerPosBuf
     end
     if state.isDriving then
         local sAlpha = 1.0 - math.exp(-dt * 5.0)
@@ -1060,7 +1111,7 @@ registerForEvent("onUpdate", function(dt)
         if currentRoute then
             occRan = true
             if prof then t0 = Perf.nowSec() end
-            local view = World.captureView()
+            local view = World.captureView(occViewBuf)
             occlusionMap = World.computeRouteOcclusion(view, currentRoute, state, pulse, cfg)
             if prof then occMs = (Perf.nowSec() - t0) * 1000.0 end
         end
@@ -1085,19 +1136,18 @@ registerForEvent("onDraw", function()
     if prof then Perf.beginDraw() end
 
     if uiOpen then
-        UI.draw({
-            cfg = cfg,
-            onResetAll = resetAllDefaults,
-            profileStore = profileStore,
-            state = state,
-            currentRoute = currentRoute,
-            routeRebuilds = routeRebuilds,
-            lastError = lastError,
-            runtimeSec = runtimeSec,
-            configPath = CONFIG_PATH,
-            profilesPath = PROFILES_PATH,
-            triggerPulse = triggerPulse,
-        })
+        uiDrawCtx.cfg = cfg
+        uiDrawCtx.onResetAll = resetAllDefaults
+        uiDrawCtx.profileStore = profileStore
+        uiDrawCtx.state = state
+        uiDrawCtx.currentRoute = currentRoute
+        uiDrawCtx.routeRebuilds = routeRebuilds
+        uiDrawCtx.lastError = lastError
+        uiDrawCtx.runtimeSec = runtimeSec
+        uiDrawCtx.configPath = CONFIG_PATH
+        uiDrawCtx.profilesPath = PROFILES_PATH
+        uiDrawCtx.triggerPulse = triggerPulse
+        UI.draw(uiDrawCtx)
     end
     if prof then Perf.markOverlayStart(uiOpen) end
 
@@ -1109,7 +1159,7 @@ registerForEvent("onDraw", function()
     local t0, viewMs, beamMs, calloutMs = 0.0, 0.0, 0.0, 0.0
     local drawBeam, drawCall = 0, 0
     if prof then t0 = Perf.nowSec() end
-    local view = World.captureView()
+    local view = World.captureView(drawViewBuf)
     if not view then
         if prof then Perf.endDraw((Perf.nowSec() - t0) * 1000.0, 0.0, 0.0, 0, 0, uiOpen) end
         return
@@ -1122,21 +1172,13 @@ registerForEvent("onDraw", function()
     local lumBoost = 1.0 + (cfg.autoExposure and (state.daylightFactor * (cfg.daylightBoost or 0.28)) or 0.0)
     local urgency = state.turnUrgency or 0.0
 
-    local function ringOccMult(idx)
-        if cfg.occlusionMode == "off" or not idx then return 1.0 end
-        if occlusionMap[idx] == true then
-            if cfg.occlusionMode == "hide" then return 0.0 end
-            return math.max((cfg.ghostAlpha or 0.10) * 1.4, 0.25)
-        end
-        return 1.0
-    end
-
     ImGui.SetNextWindowPos(0, 0, ImGuiCond.Always)
     ImGui.SetNextWindowSize(view.w, view.h, ImGuiCond.Always)
     if ImGui.Begin("##KiroshiNavOverlay", true, getOverlayFlags()) then
         local list = ImGui.GetWindowDrawList()
 
         local m = state.activeManeuver
+        local steadyVisible = Config.hasVisibleSteady(profile, state.isDriving)
         local steadyMaskFn = nil
         local turnAlpha = 0.0
 
@@ -1152,7 +1194,7 @@ registerForEvent("onDraw", function()
             if not state.isDriving then
                 turnAlpha = turnAlpha * 0.80
             end
-            if profile.steadyScope == "turns" then
+            if steadyVisible and profile.steadyScope == "turns" then
                 if m.kind == "turn" then
                     steadyMaskFn = Render.makeTurnAlphaFn(m, profile.turnLeadIn, profile.turnLeadOut, distWeight)
                 elseif m.kind == "dest" or m.kind == "portal" then
@@ -1161,7 +1203,7 @@ registerForEvent("onDraw", function()
             end
         end
 
-        if profile.steadyScope ~= "turns" then
+        if steadyVisible and profile.steadyScope ~= "turns" then
             steadyMaskFn = Render.makeLayerSteadyMasks(profile, currentRoute.totalDist, state.isDriving)
         end
 

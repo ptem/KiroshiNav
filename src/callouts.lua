@@ -280,6 +280,9 @@ local function buildPortalChevronPoly(centerV, scale)
     }
 end
 
+local fillXsScratch = {}
+local miterInX, miterInY, miterOutX, miterOutY = {}, {}, {}, {}
+
 -- Scanline-fills concave or convex 2D polygons with 2.6px overlapping row spans (step 2.0px)
 -- to avoid ImGui's 0.5px AA edge inset and internal triangulation seams.
 local function fillPolygonSolid(list, sPts, rgb, baseAlpha, gradTopBoost)
@@ -296,7 +299,7 @@ local function fillPolygonSolid(list, sPts, rgb, baseAlpha, gradTopBoost)
     if spanY < 1.5 then return end
 
     local boost = gradTopBoost or 0.0
-    local xs = {}
+    local xs = fillXsScratch
     local step = 2.0
     local y = minY + step * 0.5
 
@@ -369,7 +372,6 @@ local function strokeClosedPolyMitered(list, sPts, col, width, outwardOnly)
 
     local outW = outwardOnly and width or (width * 0.5)
     local inW  = outwardOnly and 0.0   or (width * 0.5)
-    local inner, outer = {}, {}
     local nSign = (signedArea2D(sPts) >= 0.0) and 1.0 or -1.0
 
     for i = 1, m do
@@ -414,15 +416,17 @@ local function strokeClosedPolyMitered(list, sPts, col, width, outwardOnly)
             effIn = math.min(effIn, maxSafeBend)
         end
 
-        outer[i] = { x = curr.x + bx * effOut, y = curr.y + by * effOut }
-        inner[i] = { x = curr.x - bx * effIn,  y = curr.y - by * effIn }
+        miterOutX[i] = curr.x + bx * effOut
+        miterOutY[i] = curr.y + by * effOut
+        miterInX[i]  = curr.x - bx * effIn
+        miterInY[i]  = curr.y - by * effIn
     end
 
     for i = 1, m do
         local j = (i % m) + 1
         ImGui.ImDrawListAddQuadFilled(list,
-            inner[i].x, inner[i].y, outer[i].x, outer[i].y,
-            outer[j].x, outer[j].y, inner[j].x, inner[j].y, col)
+            miterInX[i], miterInY[i], miterOutX[i], miterOutY[i],
+            miterOutX[j], miterOutY[j], miterInX[j], miterInY[j], col)
     end
     if Perf.enabled then Perf.curDrawOps = Perf.curDrawOps + m end
 end
@@ -949,6 +953,20 @@ local function abgrKeepRgb(rgb, alpha01)
     return a * 0x1000000 + b * 0x10000 + g * 0x100 + r
 end
 
+local washXs, washYs = {}, {}
+local washCols, washWs = {}, {}
+for iy = 0, 8 do
+    washCols[iy] = {}
+    washWs[iy] = {}
+end
+
+local function evalWashWeight(ux, vy)
+    local r2 = ux * ux + vy * vy
+    if r2 >= 1.0 then return 0.0 end
+    local k = 1.0 - r2
+    return k * k
+end
+
 -- Per-vertex bilinear radial wash using a (1 - r^2)^2 kernel to avoid banding.
 local function drawSoftRimWash(list, cx, washY, maxRx, maxRy, rgb, effAlpha, halfDir)
     if effAlpha <= 0.005 or not ImGui.ImDrawListAddRectFilledMultiColor then return end
@@ -956,8 +974,8 @@ local function drawSoftRimWash(list, cx, washY, maxRx, maxRy, rgb, effAlpha, hal
     local peakA = effAlpha * 0.21
     if peakA <= 0.003 then return end
 
-    local nx = 16
-    local ny = (halfDir == 0) and 8 or 5
+    local nx = 14
+    local ny = (halfDir == 0) and 6 or 4
     local yStart, yEnd
     if halfDir == -1 then
         -- Bottom visor edge: y0 = washY - maxRy (top, vy=1) .. y1 = washY (bottom, vy=0)
@@ -972,24 +990,14 @@ local function drawSoftRimWash(list, cx, washY, maxRx, maxRy, rgb, effAlpha, hal
         yEnd   = washY + maxRy
     end
 
-    local function evalWeight(ux, vy)
-        local r2 = ux * ux + vy * vy
-        if r2 >= 1.0 then return 0.0 end
-        local k = 1.0 - r2
-        return k * k
-    end
-
     -- Integer-snapped grid vertices so adjacent MultiColor rects share pixel boundaries without AA seams.
-    local xs, ys = {}, {}
-    local cols = {}
-    local ws = {}
     for ix = 0, nx do
         local u = (ix / nx) * 2.0 - 1.0
-        xs[ix] = math.floor(cx + u * maxRx + 0.5)
+        washXs[ix] = math.floor(cx + u * maxRx + 0.5)
     end
     for iy = 0, ny do
         local t = iy / ny
-        ys[iy] = math.floor(yStart + (yEnd - yStart) * t + 0.5)
+        washYs[iy] = math.floor(yStart + (yEnd - yStart) * t + 0.5)
         local vy
         if halfDir == -1 then
             vy = 1.0 - t
@@ -998,27 +1006,27 @@ local function drawSoftRimWash(list, cx, washY, maxRx, maxRy, rgb, effAlpha, hal
         else
             vy = t * 2.0 - 1.0
         end
-        cols[iy] = {}
-        ws[iy] = {}
+        local colRow = washCols[iy]
+        local wRow = washWs[iy]
         for ix = 0, nx do
             local ux = (ix / nx) * 2.0 - 1.0
-            local w = evalWeight(ux, vy)
-            ws[iy][ix] = w
-            cols[iy][ix] = abgrKeepRgb(rgb, peakA * w)
+            local w = evalWashWeight(ux, vy)
+            wRow[ix] = w
+            colRow[ix] = abgrKeepRgb(rgb, peakA * w)
         end
     end
 
     local track = Perf.enabled
     local emitted = 0
     for iy = 0, ny - 1 do
-        local y0, y1 = ys[iy], ys[iy + 1]
-        local rowTop, rowBot = cols[iy], cols[iy + 1]
-        local wTop, wBot = ws[iy], ws[iy + 1]
+        local y0, y1 = washYs[iy], washYs[iy + 1]
+        local rowTop, rowBot = washCols[iy], washCols[iy + 1]
+        local wTop, wBot = washWs[iy], washWs[iy + 1]
         for ix = 0, nx - 1 do
             if wTop[ix] > 0.001 or wTop[ix + 1] > 0.001 or wBot[ix] > 0.001 or wBot[ix + 1] > 0.001 then
                 ImGui.ImDrawListAddRectFilledMultiColor(
                     list,
-                    xs[ix], y0, xs[ix + 1], y1,
+                    washXs[ix], y0, washXs[ix + 1], y1,
                     rowTop[ix], rowTop[ix + 1], rowBot[ix + 1], rowBot[ix]
                 )
                 if track then emitted = emitted + 1 end
@@ -1080,7 +1088,7 @@ local function sdDownTriangle2D(px, py, tx, yBase, hw, yTip)
     return d
 end
 
-local function packStrokeComposite(wS, wG, wC, effAlpha, rgb, coreRgb)
+local function packStrokeComposite(wS, wG, wC, effAlpha, r1, g1, b1, cr1, cg1, cb1)
     local aS = wS * effAlpha
     local aG = wG * effAlpha
     local aC = wC * effAlpha
@@ -1091,19 +1099,19 @@ local function packStrokeComposite(wS, wG, wC, effAlpha, rgb, coreRgb)
     local pa = aS
 
     local invG = 1.0 - aG
-    pr = rgb[1] * aG + pr * invG
-    pg = rgb[2] * aG + pg * invG
-    pb = rgb[3] * aG + pb * invG
+    pr = r1 * aG + pr * invG
+    pg = g1 * aG + pg * invG
+    pb = b1 * aG + pb * invG
     pa = aG + pa * invG
 
     local invC = 1.0 - aC
-    pr = coreRgb[1] * aC + pr * invC
-    pg = coreRgb[2] * aC + pg * invC
-    pb = coreRgb[3] * aC + pb * invC
+    pr = cr1 * aC + pr * invC
+    pg = cg1 * aC + pg * invC
+    pb = cb1 * aC + pb * invC
     pa = aC + pa * invC
 
     if pa <= 0.002 then
-        return abgrKeepRgb3(rgb[1], rgb[2], rgb[3], 0.0), false
+        return abgrKeepRgb3(r1, g1, b1, 0.0), false
     end
     return abgrKeepRgb3(pr / pa, pg / pa, pb / pa, pa), true
 end
@@ -1129,15 +1137,33 @@ local function getULoopSpans(uiScale)
     local yMin = math.floor(archCy - r - hw - pad)
     local yMax = math.ceil(tipY + pad)
 
+    -- Quantize weights to 24 levels and merge identical spans vertically (2D RLE)
+    -- to keep soft AA edges smooth while cutting ImDrawList calls by ~4-5x.
     local spans = {}
+    local activeByKey = {}
+    local nextActive = {}
     local glowSigma = 2.4 * uiScale
     local shadowBlur = 1.5 * uiScale
     local coreBlur = 0.65
+
+    local function emitSpan(x0, x1, y, rS, rG, rC)
+        local k = x0 .. ":" .. x1 .. ":" .. rS .. ":" .. rG .. ":" .. rC
+        local prev = activeByKey[k]
+        if prev and prev[4] == y then
+            prev[4] = y + 1
+            nextActive[k] = prev
+        else
+            local rec = { x0, x1, y, y + 1, rS, rG, rC }
+            spans[#spans + 1] = rec
+            nextActive[k] = rec
+        end
+    end
 
     for y = yMin, yMax - 1 do
         local py = y + 0.5
         local runStart, runEnd = nil, nil
         local rS, rG, rC = 0.0, 0.0, 0.0
+        for k in pairs(nextActive) do nextActive[k] = nil end
         for x = xMin, xMax - 1 do
             local px = x + 0.5
             local dLeft  = sdSegment2D(px, py, -r, leftBotY, -r, archCy) - hw
@@ -1155,33 +1181,36 @@ local function getULoopSpans(uiScale)
                 wC = 0.96 * (1.0 - smoothstep(-coreBlur, coreBlur, dCore))
             end
 
-            local qS = math.floor(wS * 255.0 + 0.5) / 255.0
-            local qG = math.floor(wG * 255.0 + 0.5) / 255.0
-            local qC = math.floor(wC * 255.0 + 0.5) / 255.0
+            local qS = math.floor(wS * 24.0 + 0.5) / 24.0
+            local qG = math.floor(wG * 24.0 + 0.5) / 24.0
+            local qC = math.floor(wC * 24.0 + 0.5) / 24.0
             if qS > 0.004 or qG > 0.004 or qC > 0.004 then
                 if runStart and qS == rS and qG == rG and qC == rC and x == runEnd then
                     runEnd = x + 1
                 else
                     if runStart then
-                        spans[#spans + 1] = { runStart, runEnd, y, rS, rG, rC }
+                        emitSpan(runStart, runEnd, y, rS, rG, rC)
                     end
                     runStart, runEnd = x, x + 1
                     rS, rG, rC = qS, qG, qC
                 end
             elseif runStart then
-                spans[#spans + 1] = { runStart, runEnd, y, rS, rG, rC }
+                emitSpan(runStart, runEnd, y, rS, rG, rC)
                 runStart = nil
             end
         end
         if runStart then
-            spans[#spans + 1] = { runStart, runEnd, y, rS, rG, rC }
+            emitSpan(runStart, runEnd, y, rS, rG, rC)
         end
+        activeByKey, nextActive = nextActive, activeByKey
     end
 
     uTurnCache.loopScale = scaleKey
     uTurnCache.loopSpans = spans
     return spans
 end
+
+local RIM_Y_OFFSETS = { -4.5, -2.2, -0.9, 0.0, 0.9, 2.2, 4.5 }
 
 local function getRimCols(uiScale, curveSign)
     local key = math.floor(uiScale * 200.0 + 0.5) * 4 + (curveSign > 0.0 and 1 or 2)
@@ -1194,7 +1223,7 @@ local function getRimCols(uiScale, curveSign)
     local baseY = 11.0 * uiScale * (-curveSign)
     local endY  = 24.0 * uiScale * curveSign
     local spanX = endX - gapX
-    local dx = 6
+    local dx = 14
     local glowSigma = 2.4 * uiScale
     local shadowBlur = 1.4 * uiScale
     local coreBlur = 0.70
@@ -1234,18 +1263,17 @@ local function getRimCols(uiScale, curveSign)
             local xMid = (x + xNext) * 0.5
             local uMid = clamp((xMid * side - gapX) / spanX, 0.0, 1.0)
             local yMid = baseY + (endY - baseY) * (uMid ^ 1.85)
-            local yTop = math.floor(yMid - 4.5 * uiScale)
-            local yBot = math.ceil(yMid + 4.5 * uiScale)
 
             local rows = {}
             local anyActive = false
-            for y = yTop, yBot do
+            for k = 1, #RIM_Y_OFFSETS do
+                local y = yMid + RIM_Y_OFFSETS[k] * uiScale
                 local lS, lG, lC = evalW(x, y)
                 local rS, rG, rC = evalW(xNext, y)
                 if lS > 0.002 or lG > 0.002 or lC > 0.002 or rS > 0.002 or rG > 0.002 or rC > 0.002 then
                     anyActive = true
                 end
-                rows[#rows + 1] = { y, lS, lG, lC, rS, rG, rC }
+                rows[k] = { y, lS, lG, lC, rS, rG, rC }
             end
             if anyActive then
                 cols[#cols + 1] = { x, xNext, rows }
@@ -1284,7 +1312,11 @@ function Callouts.drawUTurnIndicator(list, view, opts)
     local rawAlpha = alpha * breathe * lum * (1.0 + math.max(0.0, expMult - 1.0) * 0.35)
     local effAlpha = clamp(rawAlpha, 0.0, 1.0)
     local glowAlpha = clamp(rawAlpha, 0.0, 1.60)
-    local coreRgb = brighten(rgb, clamp(0.20 + math.max(0.0, expMult - 1.0) * 0.35 + math.max(0.0, lum - 1.0) * 0.45, 0.08, 0.68))
+    local r1, g1, b1 = rgb[1], rgb[2], rgb[3]
+    local brightF = clamp(0.20 + math.max(0.0, expMult - 1.0) * 0.35 + math.max(0.0, lum - 1.0) * 0.45, 0.08, 0.68)
+    local cr1 = r1 + (255 - r1) * brightF
+    local cg1 = g1 + (255 - g1) * brightF
+    local cb1 = b1 + (255 - b1) * brightF
 
     if showGlow then
         local washY, halfDir
@@ -1311,8 +1343,8 @@ function Callouts.drawUTurnIndicator(list, view, opts)
             for j = 1, #rows do
                 local r = rows[j]
                 local curY = cy + r[1]
-                local colL, actL = packStrokeComposite(r[2], r[3], r[4], effAlpha, rgb, coreRgb)
-                local colR, actR = packStrokeComposite(r[5], r[6], r[7], effAlpha, rgb, coreRgb)
+                local colL, actL = packStrokeComposite(r[2], r[3], r[4], effAlpha, r1, g1, b1, cr1, cg1, cb1)
+                local colR, actR = packStrokeComposite(r[5], r[6], r[7], effAlpha, r1, g1, b1, cr1, cg1, cb1)
                 local act = actL or actR
                 if j > 1 and (act or prevAct) then
                     if useMulti then
@@ -1330,10 +1362,9 @@ function Callouts.drawUTurnIndicator(list, view, opts)
     local loopSpans = getULoopSpans(uiScale)
     for i = 1, #loopSpans do
         local s = loopSpans[i]
-        local col, act = packStrokeComposite(s[4], s[5], s[6], effAlpha, rgb, coreRgb)
+        local col, act = packStrokeComposite(s[5], s[6], s[7], effAlpha, r1, g1, b1, cr1, cg1, cb1)
         if act then
-            local y = cy + s[3]
-            ImGui.ImDrawListAddRectFilled(list, cx + s[1], y, cx + s[2], y + 1, col, 0.0)
+            ImGui.ImDrawListAddRectFilled(list, cx + s[1], cy + s[3], cx + s[2], cy + s[4], col, 0.0)
             if track then emitted = emitted + 1 end
         end
     end

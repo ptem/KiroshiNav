@@ -378,15 +378,18 @@ local function samplePathAtDist(pts, arcDist)
     return pts[n]
 end
 
+local function callStaticRaycast(queries, from, to)
+    return queries:SyncRaycastByCollisionGroup(from, to, "Static", false, false)
+end
+
 local function castStaticDist(queries, ax, ay, az, bx, by, bz)
     if Perf.enabled then Perf.curRayAudio = Perf.curRayAudio + 1 end
-    local ok, hit, trace = pcall(function()
-        return queries:SyncRaycastByCollisionGroup(
-            Vector4.new(ax, ay, az, 1.0),
-            Vector4.new(bx, by, bz, 1.0),
-            "Static", false, false
-        )
-    end)
+    local ok, hit, trace = pcall(
+        callStaticRaycast,
+        queries,
+        Vector4.new(ax, ay, az, 1.0),
+        Vector4.new(bx, by, bz, 1.0)
+    )
     if not (ok and hit and trace and trace.position) then
         return nil
     end

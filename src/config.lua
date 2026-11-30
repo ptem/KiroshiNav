@@ -323,6 +323,25 @@ function Config.maxFarFade(profile, isDriving)
     return profile.farFade or defFar
 end
 
+-- Returns true when at least one steady-state beam layer has non-zero width and luminosity.
+function Config.hasVisibleSteady(profile, isDriving)
+    if not profile then return false end
+    local sepLum = (profile.separateLayerLuminosity == true)
+    local sharedSL = profile.steadyLuminosity == nil and (isDriving and 0.75 or 0.60) or profile.steadyLuminosity
+
+    local sCoreW = profile.coreWidth == nil and 1.0 or profile.coreWidth
+    local sCoreL = sepLum and (profile.coreLuminosity == nil and 0.90 or profile.coreLuminosity) or sharedSL
+    if sCoreW > 0.01 and sCoreL > 0.01 then return true end
+
+    local sShellW = profile.shellWidth == nil and 0.45 or profile.shellWidth
+    local sShellL = sepLum and (profile.shellLuminosity == nil and 0.50 or profile.shellLuminosity) or sharedSL
+    if sShellW > 0.01 and sShellL > 0.01 then return true end
+
+    local sRibW = profile.ribbonWidth == nil and (isDriving and 0.80 or 0.0) or profile.ribbonWidth
+    local sRibL = sepLum and (profile.ribbonLuminosity == nil and 0.65 or profile.ribbonLuminosity) or sharedSL
+    return sRibW > 0.01 and sRibL > 0.01
+end
+
 -- Effective beam start clearance (m) from V, adding speed scaling while driving.
 function Config.effectiveNearOffset(profile, isDriving, speed)
     if not profile then return 0.0 end
