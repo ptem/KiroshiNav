@@ -273,10 +273,101 @@ local function dist3D(a, b)
     return math.sqrt(dx * dx + dy * dy + dz * dz)
 end
 
+-- Static pcall helpers (avoids per-call FNEW closures across AudioXL voice polling and setup).
+local function callGetAudioXL()
+    return Game.GetScriptableSystemsContainer():Get("AudioXL.AudioXLLua")
+end
+
+local function callAxlHas(axl)
+    return axl:Has(SOUND_NAME)
+end
+
+local function callLoadManifest()
+    if AudioXLNative and AudioXLNative.LoadManifest then
+        AudioXLNative.LoadManifest(MANIFEST_REL)
+    end
+end
+
+local function callRegisterSoundEx()
+    if AudioXLNative and AudioXLNative.RegisterSoundEx then
+        AudioXLNative.RegisterSoundEx(
+            CName.new(SOUND_NAME),
+            CName.new("mod_sfx_occlusion"),
+            WAV_REL,
+            1.0, 0.0, 0.0,
+            true, 0.0, 0.0, 0.0, 0.0, 1.0, false
+        )
+    end
+end
+
+local function callGetPlayer()
+    return Game and Game.GetPlayer and Game.GetPlayer() or nil
+end
+
+local function callGetMountedVehicle(player)
+    return player:GetMountedVehicle()
+end
+
+local function callIsBike(veh)
+    return veh:IsA("vehicleBikeBaseObject")
+end
+
+local function callGetWorldPos(player)
+    return player:GetWorldPosition()
+end
+
+local function callGetSpatialQueries()
+    return Game and Game.GetSpatialQueriesSystem and Game.GetSpatialQueriesSystem() or nil
+end
+
+local function callPlayEmitterVoice(axl, emName, x, y, z, occlusionOn, busName, dynRev, lpHz, peakGain, fadeIn, vPitch)
+    if not axl:HasEmitter(emName) then
+        axl:CreateEmitter(emName, x, y, z)
+    else
+        axl:MoveEmitter(emName, x, y, z)
+    end
+    axl:SetEmitterSpatial(emName, true)
+    axl:SetEmitterOcclusion(emName, occlusionOn == true, 1200.0, 0.40, 0.08)
+    axl:SetEmitterReverb(emName, busName, dynRev)
+    axl:SetEmitterFilter(emName, lpHz, 70.0)
+    if axl.PlayVoice then
+        return axl:PlayVoice(SOUND_NAME, emName, peakGain, 0.0, fadeIn, vPitch, 0.0, 0.0, true, 0.0)
+    end
+    axl:PlayOn(emName, SOUND_NAME, peakGain, 0.0, fadeIn, vPitch, 0.0, 0.0, true, 0.0)
+    return true
+end
+
+local function callStopVoiceOrEmitter(av, axl, fo)
+    if av.voice and av.voice.Stop then
+        av.voice:Stop(fo)
+    elseif axl then
+        axl:StopOn(av.emName, SOUND_NAME, fo)
+    end
+end
+
+local function callSweepAllEmitters(axl, fo)
+    for i = 1, EMITTER_SLOTS do
+        local emName = EMITTER_PREFIX .. tostring(i)
+        if axl:HasEmitter(emName) then
+            axl:StopOn(emName, SOUND_NAME, fo)
+        end
+    end
+end
+
+local function callVoicePosition(voice)
+    return voice:Position()
+end
+
+local function callVoiceSetGain(voice, gain, dur)
+    voice:SetGain(gain, dur)
+end
+
+local function callVoiceSetPitch(voice, pitch)
+    voice:SetPitch(pitch, 0.0)
+end
+
 local function getAudioXL()
-    local ok, sys = pcall(function()
-        return Game.GetScriptableSystemsContainer():Get("AudioXL.AudioXLLua")
-    end)
+    local ok, sys = pcall(callGetAudioXL)
     if ok and sys then return sys end
     return nil
 end
@@ -295,27 +386,13 @@ function Audio.ensureTracerReady(forceRecheck)
         return false
     end
 
-    local okHas, hasSound = pcall(function() return axl:Has(SOUND_NAME) end)
+    local okHas, hasSound = pcall(callAxlHas, axl)
     if not (okHas and hasSound) then
-        pcall(function()
-            if AudioXLNative and AudioXLNative.LoadManifest then
-                AudioXLNative.LoadManifest(MANIFEST_REL)
-            end
-        end)
-        okHas, hasSound = pcall(function() return axl:Has(SOUND_NAME) end)
+        pcall(callLoadManifest)
+        okHas, hasSound = pcall(callAxlHas, axl)
         if not (okHas and hasSound) then
-            pcall(function()
-                if AudioXLNative and AudioXLNative.RegisterSoundEx then
-                    AudioXLNative.RegisterSoundEx(
-                        CName.new(SOUND_NAME),
-                        CName.new("mod_sfx_occlusion"),
-                        WAV_REL,
-                        1.0, 0.0, 0.0,
-                        true, 0.0, 0.0, 0.0, 0.0, 1.0, false
-                    )
-                end
-            end)
-            okHas, hasSound = pcall(function() return axl:Has(SOUND_NAME) end)
+            pcall(callRegisterSoundEx)
+            okHas, hasSound = pcall(callAxlHas, axl)
         end
     end
 
@@ -406,6 +483,9 @@ local function castStaticDist(queries, ax, ay, az, bx, by, bz)
     return d
 end
 
+local PROBE_WALL_DX = { 22.0, -22.0, 0.0, 0.0 }
+local PROBE_WALL_DY = { 0.0, 0.0, 22.0, -22.0 }
+
 -- Classifies the acoustic space around camPos using vehicle state and up to 5 Static rays.
 local function probeAcousticEnv(camPos)
     if not camPos then
@@ -416,17 +496,15 @@ local function probeAcousticEnv(camPos)
     local isDriving = false
     local inCarCabin = false
     local player = nil
-    local okP, p = pcall(function()
-        return Game and Game.GetPlayer and Game.GetPlayer() or nil
-    end)
+    local okP, p = pcall(callGetPlayer)
     if okP and p and IsDefined and IsDefined(p) then
         player = p
-        local okV, veh = pcall(function() return player:GetMountedVehicle() end)
+        local okV, veh = pcall(callGetMountedVehicle, player)
         if okV and veh and IsDefined(veh) then
             isDriving = true
-            local okB, isBike = pcall(function() return veh:IsA("vehicleBikeBaseObject") end)
+            local okB, isBike = pcall(callIsBike, veh)
             if not (okB and isBike == true) then
-                local okPos, pPos = pcall(function() return player:GetWorldPosition() end)
+                local okPos, pPos = pcall(callGetWorldPos, player)
                 if okPos and pPos then
                     local dx = camPos.x - pPos.x
                     local dy = camPos.y - pPos.y
@@ -450,21 +528,13 @@ local function probeAcousticEnv(camPos)
     local wallDistSum = 0.0
     local maxWall = 22.0
 
-    local okQ, queries = pcall(function()
-        return Game and Game.GetSpatialQueriesSystem and Game.GetSpatialQueriesSystem() or nil
-    end)
+    local okQ, queries = pcall(callGetSpatialQueries)
     if okQ and queries and IsDefined and IsDefined(queries) then
         ceilDist = castStaticDist(queries, camPos.x, camPos.y, camPos.z + 0.35, camPos.x, camPos.y, camPos.z + 24.35)
         if ceilDist then ceilDist = ceilDist + 0.35 end
         local zWall = camPos.z + 0.25
-        local dirs = {
-            {  maxWall, 0.0 },
-            { -maxWall, 0.0 },
-            { 0.0,  maxWall },
-            { 0.0, -maxWall },
-        }
         for i = 1, 4 do
-            local d = castStaticDist(queries, camPos.x, camPos.y, zWall, camPos.x + dirs[i][1], camPos.y + dirs[i][2], zWall)
+            local d = castStaticDist(queries, camPos.x, camPos.y, zWall, camPos.x + PROBE_WALL_DX[i], camPos.y + PROBE_WALL_DY[i], zWall)
             if d then
                 wallHits = wallHits + 1
                 hitDistSum = hitDistSum + d
@@ -574,23 +644,11 @@ local function fireNoteAt(axl, camPos, worldPt, tr, st)
 
         nextSlot = (nextSlot % EMITTER_SLOTS) + 1
         local emName = EMITTER_PREFIX .. tostring(nextSlot)
-        local ok, voiceHandle = pcall(function()
-            if not axl:HasEmitter(emName) then
-                axl:CreateEmitter(emName, placed.x, placed.y, placed.z)
-            else
-                axl:MoveEmitter(emName, placed.x, placed.y, placed.z)
-            end
-            axl:SetEmitterSpatial(emName, true)
-            axl:SetEmitterOcclusion(emName, occlusionOn == true, 1200.0, 0.40, 0.08)
-            axl:SetEmitterReverb(emName, busName, dynRev)
-            axl:SetEmitterFilter(emName, lpHz, 70.0)
-            if axl.PlayVoice then
-                return axl:PlayVoice(SOUND_NAME, emName, peakGain, 0.0, fadeIn, vPitch, 0.0, 0.0, true, 0.0)
-            else
-                axl:PlayOn(emName, SOUND_NAME, peakGain, 0.0, fadeIn, vPitch, 0.0, 0.0, true, 0.0)
-                return true
-            end
-        end)
+        local ok, voiceHandle = pcall(
+            callPlayEmitterVoice,
+            axl, emName, placed.x, placed.y, placed.z,
+            occlusionOn, busName, dynRev, lpHz, peakGain, fadeIn, vPitch
+        )
 
         if ok and voiceHandle then
             anyOk = true
@@ -644,24 +702,11 @@ function Audio.stopTrace(fadeOut, sweepAll)
     local fo = fadeOut or 0.06
     for i = #activeVoices, 1, -1 do
         local av = activeVoices[i]
-        pcall(function()
-            if av.voice and av.voice.Stop then
-                av.voice:Stop(fo)
-            elseif axl then
-                axl:StopOn(av.emName, SOUND_NAME, fo)
-            end
-        end)
+        pcall(callStopVoiceOrEmitter, av, axl, fo)
         activeVoices[i] = nil
     end
     if sweepAll and axl then
-        pcall(function()
-            for i = 1, EMITTER_SLOTS do
-                local emName = EMITTER_PREFIX .. tostring(i)
-                if axl:HasEmitter(emName) then
-                    axl:StopOn(emName, SOUND_NAME, fo)
-                end
-            end
-        end)
+        pcall(callSweepAllEmitters, axl, fo)
     end
 end
 
@@ -758,7 +803,7 @@ function Audio.update(dt, playerPos, cfg)
                 av.waitAge = (av.waitAge or 0.0) + stepDt
                 local okPos, pVal = false, nil
                 if av.voice and av.voice.Position then
-                    okPos, pVal = pcall(function() return av.voice:Position() end)
+                    okPos, pVal = pcall(callVoicePosition, av.voice)
                 end
                 if not okPos or type(pVal) ~= "number" then
                     av.started = true
@@ -768,13 +813,7 @@ function Audio.update(dt, playerPos, cfg)
                     av.age = 0.0
                 elseif av.waitAge >= 0.45 then
                     -- Voice never started rendering (dropped by Wwise); clean up.
-                    pcall(function()
-                        if av.voice and av.voice.Stop then
-                            av.voice:Stop(0.04)
-                        elseif axl then
-                            axl:StopOn(av.emName, SOUND_NAME, 0.04)
-                        end
-                    end)
+                    pcall(callStopVoiceOrEmitter, av, axl, 0.04)
                     table.remove(activeVoices, i)
                 end
             else
@@ -783,7 +822,7 @@ function Audio.update(dt, playerPos, cfg)
                 if not av.decayed and av.age >= av.decayStart then
                     av.decayed = true
                     if av.voice and av.voice.SetGain then
-                        pcall(function() av.voice:SetGain(av.susGain, av.decay) end)
+                        pcall(callVoiceSetGain, av.voice, av.susGain, av.decay)
                     end
                 end
 
@@ -793,19 +832,13 @@ function Audio.update(dt, playerPos, cfg)
                         local adv = math.floor(av.arpTimer / av.arpStep)
                         av.arpTimer = av.arpTimer - adv * av.arpStep
                         av.arpIdx = ((av.arpIdx - 1 + adv) % #av.arpPitches) + 1
-                        pcall(function() av.voice:SetPitch(av.arpPitches[av.arpIdx], 0.0) end)
+                        pcall(callVoiceSetPitch, av.voice, av.arpPitches[av.arpIdx])
                     end
                 end
 
                 if not av.released and av.age >= av.gate then
                     av.released = true
-                    pcall(function()
-                        if av.voice and av.voice.Stop then
-                            av.voice:Stop(av.release)
-                        elseif axl then
-                            axl:StopOn(av.emName, SOUND_NAME, av.release)
-                        end
-                    end)
+                    pcall(callStopVoiceOrEmitter, av, axl, av.release)
                 end
                 if av.released and av.age >= (av.endAt or av.gate) then
                     table.remove(activeVoices, i)

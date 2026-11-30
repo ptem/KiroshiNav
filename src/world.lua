@@ -726,14 +726,48 @@ function World.resetImmersiveCyberwareCache()
     icRadarStat = nil
 end
 
+local function callGetRadarRecord()
+    return TweakDB:GetRecord("BaseStats.RadarEquipped")
+end
+
+local function callResolveRadarStat(rec)
+    if rec.StatType then
+        local st = rec:StatType()
+        if st ~= nil then return st end
+    end
+    if gamedataStatType and gamedataStatType.RadarEquipped ~= nil then
+        return gamedataStatType.RadarEquipped
+    end
+    if Enum and Enum.new then
+        return Enum.new("gamedataStatType", "RadarEquipped")
+    end
+    return nil
+end
+
+local function callIsReplacer(player)
+    return player.IsReplacer and player:IsReplacer() or false
+end
+
+local function callReadIcRadarSetting()
+    local ic = NewObject("ImmersiveCyberware.Settings.ICSettings")
+    if ic and type(ic.radar) == "boolean" then
+        return ic.radar
+    end
+    return true
+end
+
+local function callGetPlayerStat(player, statEnum)
+    local stats = Game.GetStatsSystem()
+    if not IsDefined(stats) then return nil end
+    return stats:GetStatValue(player:GetEntityID(), statEnum)
+end
+
 -- Detects Immersive Cyberware via its TweakXL BaseStats.RadarEquipped record.
 function World.isImmersiveCyberwareInstalled()
     if icChecked then return icInstalled end
     if not TweakDB or not TweakDB.GetRecord then return false end
 
-    local okRec, rec = pcall(function()
-        return TweakDB:GetRecord("BaseStats.RadarEquipped")
-    end)
+    local okRec, rec = pcall(callGetRadarRecord)
     if not okRec then return false end
 
     icChecked = true
@@ -742,20 +776,7 @@ function World.isImmersiveCyberwareInstalled()
         return false
     end
 
-    local okStat, statEnum = pcall(function()
-        if rec.StatType then
-            local st = rec:StatType()
-            if st ~= nil then return st end
-        end
-        if gamedataStatType and gamedataStatType.RadarEquipped ~= nil then
-            return gamedataStatType.RadarEquipped
-        end
-        if Enum and Enum.new then
-            return Enum.new("gamedataStatType", "RadarEquipped")
-        end
-        return nil
-    end)
-
+    local okStat, statEnum = pcall(callResolveRadarStat, rec)
     if okStat and statEnum ~= nil then
         icInstalled = true
         icRadarStat = statEnum
@@ -772,36 +793,24 @@ function World.hasRadarLens(player)
         return true
     end
     if not player then
-        local okP, p = pcall(function() return Game.GetPlayer() end)
+        local okP, p = pcall(getPlayerSafe)
         player = okP and p or nil
     end
     if not IsDefined(player) then return true end
 
-    local okRep, isRep = pcall(function()
-        return player.IsReplacer and player:IsReplacer() or false
-    end)
+    local okRep, isRep = pcall(callIsReplacer, player)
     if okRep and isRep == true then
         return true
     end
 
     if NewObject then
-        local okCfg, radarReq = pcall(function()
-            local ic = NewObject("ImmersiveCyberware.Settings.ICSettings")
-            if ic and type(ic.radar) == "boolean" then
-                return ic.radar
-            end
-            return true
-        end)
+        local okCfg, radarReq = pcall(callReadIcRadarSetting)
         if okCfg and radarReq == false then
             return true
         end
     end
 
-    local okVal, val = pcall(function()
-        local stats = Game.GetStatsSystem()
-        if not IsDefined(stats) then return nil end
-        return stats:GetStatValue(player:GetEntityID(), icRadarStat)
-    end)
+    local okVal, val = pcall(callGetPlayerStat, player, icRadarStat)
     if not okVal or type(val) ~= "number" then
         return true
     end
