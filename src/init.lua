@@ -1,0 +1,1166 @@
+local Config = require("config")
+local World = require("world")
+local Route = require("route")
+local Render = require("render")
+local Callouts = require("callouts")
+local Audio = require("audio")
+local Profiles = require("profiles")
+local UI = require("ui")
+
+local CONFIG_PATH = "config.json"
+local PROFILES_PATH = "profiles.json"
+
+local OVERLAY_FLAGS_NAMES = {
+    "NoSavedSettings", "NoInputs", "NoNav", "NoResize", "NoMove",
+    "NoDecoration", "NoBackground", "NoFocusOnAppearing",
+    "NoBringToFrontOnFocus", "NoDocking",
+}
+
+local cfg = Config.load(CONFIG_PATH)
+local profileStore = Profiles.loadStore(PROFILES_PATH)
+local overlayOpen = false
+local runtimeSec = 0.0
+
+local routeTimer = 0.0
+local occTimer = 0.0
+local daylightTimer = 0.5
+local currentRoute = nil
+local routeRebuilds = 0
+local occlusionMap = {}
+local lastError = nil
+local beamDrawOpts = {}
+local calloutDrawOpts = {}
+local ringDrawOpts = {}
+local uTurnDrawOpts = {}
+local audioCtx = {}
+
+local HARD_HIDE_REASONS = {
+    init = true,
+    no_player = true,
+    disabled = true,
+    menu = true,
+    photo_mode = true,
+    braindance = true,
+}
+
+local state = {
+    visible = false,
+    visAlpha = 0.0,
+    reason = "init",
+    isDriving = false,
+    prevIsDriving = false,
+    mountInitialized = false,
+    inVehicleTransition = false,
+    vehiclePoweredOn = false,
+    prevVehiclePoweredOn = false,
+    mountPulsePending = false,
+    mountWaitTimer = 0.0,
+    mountSeatedTimer = 0.0,
+    speed = 0.0,
+    smoothSpeed = 0.0,
+    moveSpeed = 0.0,
+    isMoving = false,
+    playerPos = nil,
+    prevPlayerPos = nil,
+    forward2D = { x = 0.0, y = 1.0 },
+    moveDir2D = { x = 0.0, y = 1.0 },
+    scannerActive = false,
+    prevScannerActive = false,
+    daylightFactor = 0.0,
+    horizon = 0.0,
+    turnUrgency = 0.0,
+    movingTargetHidden = false,
+    activeManeuver = nil,
+    chainedManeuver = nil,
+    wrongWay = false,
+    wrongWayTimer = 0.0,
+    prevHeadingDot = 1.0,
+    lastRouteChangeAt = -10.0,
+    destClosingSpeed = 0.0,
+    uTurnAlpha = 0.0,
+    uTurnDir = "left",
+    uTurnChimed = false,
+}
+
+local pulse = {
+    active = false,
+    waves = {}, -- up to 6 concurrent traveling waves { elapsed, duration, speed, reach, startS }
+    reach = 180.0,
+    lastAutoAt = -10.0,
+    lastEventAt = {},
+    intermittentTimer = 0.0,
+    lastReason = "none",
+    pulsedAnchors = {}, -- spatial dedup memory { x, y, z, at } for smart approach pulses
+}
+
+local EVENT_REASONS = { "scanner", "new_route", "recalc", "mount", "turn", "shift", "dest" }
+
+local function resetPulsedAnchors()
+    pulse.pulsedAnchors = {}
+end
+
+local function alreadyPulsedAnchor(pos, radius)
+    if not pos then return true end
+    local rSq = radius * radius
+    for i = #pulse.pulsedAnchors, 1, -1 do
+        local e = pulse.pulsedAnchors[i]
+        if (runtimeSec - e.at) > 45.0 then
+            table.remove(pulse.pulsedAnchors, i)
+        else
+            local dx, dy, dz = e.x - pos.x, e.y - pos.y, e.z - pos.z
+            if (dx * dx + dy * dy + dz * dz) <= rSq then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function recordPulsedAnchor(pos)
+    if not pos then return end
+    pulse.pulsedAnchors[#pulse.pulsedAnchors + 1] = { x = pos.x, y = pos.y, z = pos.z, at = runtimeSec }
+    if #pulse.pulsedAnchors > 16 then
+        table.remove(pulse.pulsedAnchors, 1)
+    end
+end
+
+local defs = nil
+local enumCache = {}
+
+local function getOverlayFlags()
+    local f = 0
+    for _, name in ipairs(OVERLAY_FLAGS_NAMES) do
+        local v = ImGuiWindowFlags[name]
+        if v then f = f + v end
+    end
+    return f
+end
+
+local function triggerPulse(reason, isManual, visualOnly)
+    if not cfg.enabled then return false end
+    local isIntermittent = (reason == "intermittent")
+
+    if isIntermittent then
+        if not cfg.pulse.enabled or not cfg.pulse.intermittentEnabled then return false end
+        pulse.intermittentTimer = 0.0
+        if cfg.pulse.intermittentResetsAutoCd then
+            pulse.lastAutoAt = runtimeSec
+            for _, k in ipairs(EVENT_REASONS) do
+                pulse.lastEventAt[k] = runtimeSec
+            end
+        end
+    elseif not isManual then
+        if not cfg.pulse.enabled then return false end
+        local key = reason or "event"
+        local lastAt = cfg.pulse.independentEventTimers
+            and (pulse.lastEventAt[key] or -10.0)
+            or pulse.lastAutoAt
+        if (runtimeSec - lastAt) < cfg.pulse.autoCooldown then return false end
+        pulse.lastAutoAt = runtimeSec
+        pulse.lastEventAt[key] = runtimeSec
+        if cfg.pulse.intermittentResetOnPulse then
+            pulse.intermittentTimer = 0.0
+        end
+    else
+        if cfg.pulse.intermittentResetOnPulse then
+            pulse.intermittentTimer = 0.0
+        end
+        if state.visible and state.wrongWay then
+            Audio.playUTurn(state.uTurnDir, state.isDriving, cfg, runtimeSec, false)
+        end
+    end
+
+    local prof = state.isDriving and cfg.driving or cfg.walking
+    local effOffset = Config.effectiveNearOffset(prof, state.isDriving, state.isDriving and state.smoothSpeed or 0.0)
+    local startS = math.max(0.4, effOffset)
+    local sharedDecay = prof.pulseDecay or (state.isDriving and 1.2 or 1.0)
+    local anyCallout = prof.showCallout or (prof.showDestinationCallout ~= false)
+    local calloutDecay = anyCallout and (prof.calloutPulseDecay or sharedDecay) or 0.0
+    local decayT = prof.separateLayerDecay
+        and math.max(
+            0.12,
+            prof.pulseCoreDecay or sharedDecay,
+            prof.pulseShellDecay or sharedDecay,
+            prof.pulseRibbonDecay or sharedDecay,
+            calloutDecay
+        )
+        or math.max(0.12, sharedDecay, calloutDecay)
+    local spd = math.max(2.0, prof.pulseSpeed or (state.isDriving and 125.0 or 30.0))
+    local reach = prof.pulseReach or (state.isDriving and 210.0 or 58.0)
+    local travelT = math.max(0.05, math.max(0.0, reach - startS) / spd)
+    local life = math.min(14.0, travelT + decayT + 0.08)
+
+    local originArc = (currentRoute and currentRoute.playerArc) or nil
+    pulse.waves[#pulse.waves + 1] = {
+        elapsed = 0.0,
+        duration = life,
+        speed = spd,
+        reach = reach,
+        startS = startS,
+        route = currentRoute,
+        originArc = originArc,
+        startArc = originArc and (originArc + effOffset) or nil,
+        reachArc = originArc and (originArc + reach) or nil,
+    }
+    if #pulse.waves > 6 then
+        table.remove(pulse.waves, 1)
+    end
+    pulse.active = true
+    pulse.reach = reach
+    pulse.lastReason = reason or "manual"
+
+    -- Trigger spatial audio with pulse for upcoming turns (skipped for visual-only shifts).
+    if (not visualOnly) and state.visible and state.activeManeuver and not state.wrongWay then
+        audioCtx.maneuver = state.activeManeuver
+        audioCtx.destManeuver = nil
+        audioCtx.routeSamples = currentRoute and currentRoute.samples or nil
+        audioCtx.playerPos = state.playerPos
+        audioCtx.isDriving = state.isDriving
+        audioCtx.speed = state.isDriving and state.speed or state.moveSpeed
+        audioCtx.cfg = cfg
+        audioCtx.now = runtimeSec
+        audioCtx.pulseReach = pulse.reach
+        audioCtx.urgency = state.turnUrgency
+        Audio.onPulse(audioCtx)
+    end
+    return true
+end
+
+local function initEnums()
+    if enumCache.ready then return end
+    local ok = pcall(function()
+        defs = Game.GetAllBlackboardDefs()
+        enumCache.visionDefault = EnumInt(gamePSMVision.Default)
+        enumCache.upperAim = EnumInt(gamePSMUpperBodyStates.Aim)
+        if gamePSMVehicle and gamePSMVehicle.Transition then
+            enumCache.vehicleTransition = EnumInt(gamePSMVehicle.Transition)
+        end
+        if vehicleEState and vehicleEState.On then
+            enumCache.vehicleStateOn = EnumInt(vehicleEState.On)
+        end
+        enumCache.ready = true
+    end)
+    if not ok then
+        enumCache.visionDefault = 0
+        enumCache.upperAim = 6
+    end
+end
+
+-- Probes VehicleObject / VehiclePS / Vehicle blackboard for ignition power; defaults to true if unavailable.
+local function isVehiclePoweredOn(vehicle)
+    if not IsDefined(vehicle) then return false end
+
+    local okOn, turnedOn = pcall(function()
+        if vehicle.IsTurnedOn then
+            return vehicle:IsTurnedOn()
+        end
+        return nil
+    end)
+    if okOn and type(turnedOn) == "boolean" then
+        return turnedOn
+    end
+
+    local okSt, isOn = pcall(function()
+        local ps = vehicle.GetVehiclePS and vehicle:GetVehiclePS() or nil
+        if IsDefined(ps) and ps.GetState then
+            local st = ps:GetState()
+            if enumCache.vehicleStateOn ~= nil then
+                return EnumInt(st) == enumCache.vehicleStateOn
+            end
+            return tostring(st):find("On", 1, true) ~= nil
+        end
+        return nil
+    end)
+    if okSt and type(isOn) == "boolean" then
+        return isOn
+    end
+
+    if defs and defs.Vehicle and defs.Vehicle.RPMValue then
+        local okRpm, rpm = pcall(function()
+            local bb = vehicle:GetBlackboard()
+            return IsDefined(bb) and bb:GetFloat(defs.Vehicle.RPMValue) or nil
+        end)
+        if okRpm and type(rpm) == "number" then
+            return rpm > 50.0
+        end
+    end
+
+    return true
+end
+
+local function updateContext()
+    initEnums()
+    local player = Game.GetPlayer()
+    if not IsDefined(player) then
+        state.visible = false
+        state.reason = "no_player"
+        return false
+    end
+
+    local pPos = player:GetWorldPosition()
+    state.playerPos = { x = pPos.x, y = pPos.y, z = pPos.z }
+
+    if not cfg.enabled then
+        state.visible = false
+        state.reason = "disabled"
+        return false
+    end
+
+    if defs then
+        local ui = Game.GetBlackboardSystem():Get(defs.UI_System)
+        if IsDefined(ui) and ui:GetBool(defs.UI_System.IsInMenu) then
+            state.visible = false
+            state.reason = "menu"
+            return false
+        end
+    end
+
+    local photo = Game.GetPhotoModeSystem()
+    if IsDefined(photo) and photo:IsPhotoModeActive() then
+        state.visible = false
+        state.reason = "photo_mode"
+        return false
+    end
+
+    local hud = player:GetHudManager()
+    if IsDefined(hud) and hud:IsBraindanceActive() then
+        state.visible = false
+        state.reason = "braindance"
+        return false
+    end
+
+    -- Resolve mounted state before ADS/mode checks so first-frame mount/dismount does not use stale isDriving,
+    -- and latch mountPulsePending before early returns so the climb-in animation does not drop the trigger.
+    local vehicle = player:GetMountedVehicle()
+    local mounted = IsDefined(vehicle)
+    if not state.mountInitialized then
+        state.mountInitialized = true
+        state.prevIsDriving = mounted
+        state.vehiclePoweredOn = mounted and isVehiclePoweredOn(vehicle) or false
+        state.prevVehiclePoweredOn = state.vehiclePoweredOn
+    elseif mounted and not state.prevIsDriving then
+        state.mountWaitTimer = 0.0
+        state.mountSeatedTimer = 0.0
+        if cfg.pulse.onMount then
+            state.mountPulsePending = true
+        end
+        routeTimer = 0.15 -- trigger immediate walking->driving spline rebuild
+    elseif not mounted and state.prevIsDriving then
+        state.mountPulsePending = false
+        state.mountWaitTimer = 0.0
+        state.mountSeatedTimer = 0.0
+        state.vehiclePoweredOn = false
+        state.prevVehiclePoweredOn = false
+        routeTimer = 0.15
+    end
+    state.prevIsDriving = mounted
+    state.isDriving = mounted
+    state.inVehicleTransition = false
+
+    local psm = player:GetPlayerStateMachineBlackboard()
+    local scannerActive = false
+    if IsDefined(psm) and defs then
+        local keys = defs.PlayerStateMachine
+        local visionVal = psm:GetInt(keys.Vision)
+        scannerActive = visionVal ~= enumCache.visionDefault
+
+        if mounted and enumCache.vehicleTransition ~= nil and keys.Vehicle then
+            local vehState = psm:GetInt(keys.Vehicle)
+            if vehState == enumCache.vehicleTransition then
+                state.inVehicleTransition = true
+            end
+        end
+
+        if cfg.hideInDialogue then
+            local sceneTier = psm:GetInt(keys.SceneTier)
+            if sceneTier and sceneTier >= 3 then
+                state.visible = false
+                state.reason = "dialogue"
+                return false
+            end
+        end
+
+        if cfg.hideInAds and not state.isDriving then
+            if psm:GetInt(keys.UpperBody) == enumCache.upperAim then
+                state.visible = false
+                state.reason = "ads"
+                return false
+            end
+        end
+    end
+
+    if scannerActive and not state.prevScannerActive and cfg.pulse.onScanner then
+        triggerPulse("scanner", false)
+    end
+    state.prevScannerActive = scannerActive
+    state.scannerActive = scannerActive
+
+    if cfg.hideInCombat and player:IsInCombat() then
+        state.visible = false
+        state.reason = "combat"
+        return false
+    end
+
+    if cfg.hideOnMetro then
+        local okMetro, onMetro = pcall(function()
+            return StatusEffectSystem.ObjectHasStatusEffectWithTag(player, CName.new("MetroRide"))
+        end)
+        if okMetro and onMetro then
+            state.visible = false
+            state.reason = "metro"
+            return false
+        end
+    end
+
+    if mounted then
+        if cfg.hideAsPassenger then
+            local okDrv, isDriver = pcall(function()
+                return VehicleComponent.IsDriver(player)
+            end)
+            if okDrv and not isDriver then
+                state.visible = false
+                state.reason = "passenger"
+                return false
+            end
+        end
+
+        if cfg.hideInAutodrive and defs and defs.UI_AutodriveData then
+            local okAd, isAd = pcall(function()
+                local bb = Game.GetBlackboardSystem():Get(defs.UI_AutodriveData)
+                return IsDefined(bb) and bb:GetBool(defs.UI_AutodriveData.AutoDriveEnabled)
+            end)
+            if okAd and isAd then
+                state.visible = false
+                state.reason = "autodrive"
+                return false
+            end
+        end
+
+        local okSpd, spd = pcall(function() return math.abs(vehicle:GetCurrentSpeed()) end)
+        state.speed = (okSpd and spd) or 0.0
+        local okFwd, vf = pcall(function() return vehicle:GetWorldForward() end)
+        if okFwd and vf then
+            state.forward2D = { x = vf.x, y = vf.y }
+        end
+        if not cfg.driving.enabled then
+            state.visible = false
+            state.reason = "driving_disabled"
+            return false
+        end
+
+        local powered = (state.speed > 0.8) or isVehiclePoweredOn(vehicle)
+        if cfg.hideWhenVehicleOff and powered and (not state.prevVehiclePoweredOn) and (not state.inVehicleTransition) then
+            -- Ignition turned on while seated (e.g. EVS manual start); re-arm mount pulse.
+            state.mountWaitTimer = 0.0
+            state.mountSeatedTimer = 0.0
+            if cfg.pulse.onMount then
+                state.mountPulsePending = true
+            end
+        end
+        state.prevVehiclePoweredOn = powered
+        state.vehiclePoweredOn = powered
+
+        if state.inVehicleTransition then
+            state.visible = false
+            state.reason = "mounting"
+            return false
+        end
+        if cfg.hideWhenVehicleOff and (not powered) then
+            state.visible = false
+            state.reason = "vehicle_off"
+            return false
+        end
+    else
+        state.speed = 0.0
+        if cfg.hideIndoors and World.isPlayerIndoors(player) then
+            state.visible = false
+            state.reason = "indoors"
+            return false
+        end
+        local okCam, cf = pcall(function() return Game.GetCameraSystem():GetActiveCameraForward() end)
+        if okCam and cf then
+            state.forward2D = { x = cf.x, y = cf.y }
+        end
+        if not cfg.walking.enabled then
+            state.visible = false
+            state.reason = "walking_disabled"
+            return false
+        end
+    end
+
+    state.visible = true
+    state.reason = "ok"
+    return true
+end
+
+local function computeHorizon()
+    local p = state.isDriving and cfg.driving or cfg.walking
+    local spd = state.isDriving and state.speed or state.moveSpeed
+    local lo = p.minHorizon or (state.isDriving and 75.0 or 24.0)
+    local hi = math.max(lo, p.maxHorizon or (state.isDriving and 240.0 or 60.0))
+    local dynamicH = spd * (p.timeHorizon or (state.isDriving and 6.5 or 4.5))
+    return math.max(lo, math.min(hi, dynamicH))
+end
+
+local function computeOverspeedHorizon(baseHorizon)
+    if not (cfg.overspeedWarn and state.isDriving and state.speed > 14.0) then
+        return baseHorizon
+    end
+    local brakeDist = (state.speed * state.speed) / 22.0 + state.speed * 1.4
+    local cap = math.max(baseHorizon, (cfg.driving.maxHorizon or 176.0) * 1.35)
+    return math.max(baseHorizon, math.min(cap, brakeDist))
+end
+
+local function isSharpTurn(m)
+    return m and m.kind == "turn" and ((m.absAngle or 0.0) >= 75.0 or m.severity == "sbend" or m.severity == "uturn")
+end
+
+local function selectUpcomingManeuver(route, horizon, overspeedHorizon)
+    if not route or not route.maneuvers then return nil, nil end
+    local minClear = state.isDriving and 2.5 or 1.0
+    local extH = overspeedHorizon or horizon
+    local primary, secondary = nil, nil
+
+    for i = 1, #route.maneuvers do
+        local m = route.maneuvers[i]
+        if m.s >= minClear then
+            local inRange = (m.s <= horizon) or (extH > horizon and m.s <= extH and isSharpTurn(m))
+            if inRange then
+                primary = m
+                if i < #route.maneuvers then
+                    local nxt = route.maneuvers[i + 1]
+                    local gap = nxt.s - m.s
+                    if state.isDriving and nxt.kind == "turn" and gap <= cfg.driving.chainedMaxGap then
+                        secondary = nxt
+                    end
+                end
+                break
+            end
+        end
+    end
+    return primary, secondary
+end
+
+local function computeTurnUrgency(maneuver)
+    if not (cfg.overspeedWarn and state.isDriving and state.speed > 14.0 and isSharpTurn(maneuver)) then
+        return 0.0
+    end
+    local neededDist = (state.speed * state.speed) / 22.0 + state.speed * 1.1
+    local warnStart = neededDist * 1.25
+    if maneuver.s >= warnStart then
+        return 0.0
+    end
+    local span = math.max(12.0, neededDist * 0.55)
+    return math.max(0.0, math.min(1.0, (warnStart - maneuver.s) / span))
+end
+
+local function isUTurnEnabled()
+    if state.isDriving then
+        return cfg.showUTurnDriving == true
+    end
+    return cfg.showUTurnWalking == true
+end
+
+local function resetAllDefaults()
+    cfg = Config.reset()
+    Audio.stopTrace(0.05, true)
+    Config.save(CONFIG_PATH, cfg)
+    return cfg
+end
+
+registerForEvent("onInit", function()
+    cfg = Config.load(CONFIG_PATH)
+    profileStore = Profiles.loadStore(PROFILES_PATH)
+    Audio.stopTrace(0.05, true)
+    Audio.ensureTracerReady(true)
+    spdlog.info("[KiroshiNav] Initialized.")
+end)
+
+registerForEvent("onOverlayOpen", function()
+    overlayOpen = true
+end)
+
+registerForEvent("onOverlayClose", function()
+    overlayOpen = false
+    UI.onOverlayClose()
+    Config.save(CONFIG_PATH, cfg)
+end)
+
+registerInput("kiroshi_nav_pulse", "Trigger Kiroshi Route Pulse", function(isDown)
+    if isDown then
+        triggerPulse("hotkey", true)
+    end
+end)
+
+registerInput("kiroshi_nav_toggle", "Toggle KiroshiNav On/Off", function(isDown)
+    if isDown then
+        cfg.enabled = not cfg.enabled
+        Config.save(CONFIG_PATH, cfg)
+    end
+end)
+
+registerForEvent("onUpdate", function(dt)
+    if not dt or dt <= 0 or dt > 0.5 then dt = 0.016 end
+    runtimeSec = runtimeSec + dt
+
+    if #pulse.waves > 0 then
+        for i = #pulse.waves, 1, -1 do
+            local w = pulse.waves[i]
+            w.elapsed = w.elapsed + dt
+            if w.elapsed >= w.duration then
+                table.remove(pulse.waves, i)
+            end
+        end
+        pulse.active = (#pulse.waves > 0)
+    else
+        pulse.active = false
+    end
+
+    -- Always update AudioXL voices (including UI auditions).
+    Audio.update(dt, state.playerPos, cfg)
+
+    if not updateContext() then
+        state.prevPlayerPos = nil
+        state.isMoving = false
+        state.wrongWay = false
+        state.wrongWayTimer = 0.0
+        state.uTurnChimed = false
+        state.turnUrgency = 0.0
+        if state.isDriving then
+            -- Pre-build driving spline while mounting or parked with ignition off so it is ready on frame 1.
+            if state.reason == "mounting" or state.reason == "vehicle_off" then
+                routeTimer = routeTimer + dt
+                if routeTimer >= 0.15 then
+                    routeTimer = 0.0
+                    local synced, _, rebuilt, err = Route.sync(cfg, state.playerPos, true, currentRoute)
+                    lastError = err
+                    currentRoute = synced
+                    if rebuilt then
+                        routeRebuilds = routeRebuilds + 1
+                        occlusionMap = {}
+                        occTimer = 0.05
+                    end
+                end
+            else
+                state.mountWaitTimer = state.mountWaitTimer + dt
+                if state.mountPulsePending and state.mountWaitTimer >= 8.0 then
+                    state.mountPulsePending = false
+                end
+            end
+        end
+        if (not cfg.smoothFade) or HARD_HIDE_REASONS[state.reason] then
+            state.visAlpha = 0.0
+            state.uTurnAlpha = 0.0
+        else
+            state.visAlpha = math.max(0.0, state.visAlpha - dt / 0.18)
+            state.uTurnAlpha = math.max(0.0, state.uTurnAlpha - dt / 0.14)
+        end
+        return
+    end
+
+    local targetPos = (currentRoute and (currentRoute.mappinPos or currentRoute.dest)) or nil
+    local movingTargetClose = false
+    if currentRoute and currentRoute.isMovingTarget and targetPos and state.playerPos then
+        local dx = targetPos.x - state.playerPos.x
+        local dy = targetPos.y - state.playerPos.y
+        local dTarget = math.sqrt(dx * dx + dy * dy)
+        local hideDist = state.isDriving and 85.0 or 28.0
+        local showDist = state.isDriving and 105.0 or 36.0
+        if state.movingTargetHidden then
+            movingTargetClose = (dTarget < showDist)
+        else
+            movingTargetClose = (dTarget < hideDist)
+        end
+    end
+    state.movingTargetHidden = movingTargetClose
+    if movingTargetClose then
+        state.visible = false
+        state.reason = "moving_target"
+        state.visAlpha = cfg.smoothFade and math.max(0.0, state.visAlpha - dt / 0.20) or 0.0
+        state.wrongWay = false
+        state.wrongWayTimer = 0.0
+        state.uTurnChimed = false
+        state.uTurnAlpha = math.max(0.0, state.uTurnAlpha - dt / 0.14)
+        state.turnUrgency = 0.0
+    elseif cfg.smoothFade then
+        state.visAlpha = math.min(1.0, state.visAlpha + dt / 0.22)
+    else
+        state.visAlpha = 1.0
+    end
+
+    daylightTimer = daylightTimer + dt
+    if daylightTimer >= 0.50 then
+        daylightTimer = 0.0
+        state.daylightFactor = cfg.autoExposure and World.getDaylightFactor(state.isDriving) or 0.0
+    end
+
+    -- dt-normalized horizontal speed and travel direction.
+    if state.playerPos and state.prevPlayerPos then
+        local dx = state.playerPos.x - state.prevPlayerPos.x
+        local dy = state.playerPos.y - state.prevPlayerPos.y
+        local stepDist = math.sqrt(dx * dx + dy * dy)
+        local instSpeed = stepDist / math.max(dt, 0.005)
+        if instSpeed < 120.0 then
+            local spdAlpha = 1.0 - math.exp(-dt * 12.0)
+            state.moveSpeed = state.moveSpeed + (instSpeed - state.moveSpeed) * spdAlpha
+            if stepDist > 1e-4 and instSpeed > 0.45 then
+                local nx, ny = dx / stepDist, dy / stepDist
+                local prevDot = state.moveDir2D.x * nx + state.moveDir2D.y * ny
+                if prevDot < -0.5 then
+                    -- Antiparallel reversal: snap directly instead of blending through zero.
+                    state.moveDir2D = { x = nx, y = ny }
+                else
+                    local dirAlpha = 1.0 - math.exp(-dt * 18.0)
+                    local mx = state.moveDir2D.x * (1.0 - dirAlpha) + nx * dirAlpha
+                    local my = state.moveDir2D.y * (1.0 - dirAlpha) + ny * dirAlpha
+                    local mLen = math.sqrt(mx * mx + my * my)
+                    if mLen > 1e-4 then
+                        state.moveDir2D = { x = mx / mLen, y = my / mLen }
+                    end
+                end
+            end
+        end
+    end
+    if targetPos and state.playerPos and state.prevPlayerPos then
+        local prevDx, prevDy = targetPos.x - state.prevPlayerPos.x, targetPos.y - state.prevPlayerPos.y
+        local curDx, curDy = targetPos.x - state.playerPos.x, targetPos.y - state.playerPos.y
+        local prevDist = math.sqrt(prevDx * prevDx + prevDy * prevDy)
+        local curDist = math.sqrt(curDx * curDx + curDy * curDy)
+        local instClose = (prevDist - curDist) / math.max(dt, 0.005)
+        if math.abs(instClose) < 120.0 then
+            -- Asymmetric EMA: react faster when switching from closing to receding.
+            local rate = (instClose < 0.0 and state.destClosingSpeed > 0.0) and 30.0 or 14.0
+            local cAlpha = 1.0 - math.exp(-dt * rate)
+            state.destClosingSpeed = state.destClosingSpeed + (instClose - state.destClosingSpeed) * cAlpha
+        end
+    else
+        state.destClosingSpeed = 0.0
+    end
+    if state.playerPos then
+        state.prevPlayerPos = { x = state.playerPos.x, y = state.playerPos.y, z = state.playerPos.z }
+    end
+    if state.isDriving then
+        local sAlpha = 1.0 - math.exp(-dt * 5.0)
+        state.smoothSpeed = state.smoothSpeed + (state.speed - state.smoothSpeed) * sAlpha
+    else
+        state.smoothSpeed = 0.0
+    end
+    state.isMoving = state.isDriving and (state.speed > 1.2 or state.moveSpeed > 1.2) or (state.moveSpeed > 0.75)
+
+    if cfg.pulse.enabled and cfg.pulse.intermittentEnabled and currentRoute then
+        local modeOk = (cfg.pulse.intermittentMode == "both")
+            or (cfg.pulse.intermittentMode == "driving" and state.isDriving)
+            or (cfg.pulse.intermittentMode == "walking" and not state.isDriving)
+        local motionOk = (not cfg.pulse.intermittentMovingOnly) or state.isMoving
+        if modeOk and motionOk then
+            pulse.intermittentTimer = pulse.intermittentTimer + dt
+            if pulse.intermittentTimer >= (cfg.pulse.intermittentInterval or 5.0) then
+                triggerPulse("intermittent", false)
+            end
+        end
+    end
+
+    state.horizon = computeHorizon()
+
+    if currentRoute then
+        Route.updatePlayerProgress(currentRoute, state.playerPos)
+    end
+
+    routeTimer = routeTimer + dt
+    if routeTimer >= 0.15 then
+        routeTimer = 0.0
+        local synced, changeEvent, rebuilt, err = Route.sync(cfg, state.playerPos, state.isDriving, currentRoute)
+        lastError = err
+        currentRoute = synced
+        if rebuilt then
+            routeRebuilds = routeRebuilds + 1
+            occlusionMap = {}
+            occTimer = 0.05
+        end
+        if synced then
+            if not rebuilt then
+                Route.refreshUnsnapped(synced, state.isDriving)
+            end
+            if changeEvent == "new_route" then
+                state.lastRouteChangeAt = runtimeSec
+                Audio.resetRouteMemory()
+                resetPulsedAnchors()
+                if cfg.pulse.onNewRoute then
+                    triggerPulse("new_route", false)
+                end
+            elseif changeEvent == "recalc" then
+                Audio.resetRouteMemory()
+                if cfg.pulse.onRecalc then
+                    triggerPulse("recalc", false)
+                end
+            end
+        else
+            Audio.resetRouteMemory()
+            resetPulsedAnchors()
+        end
+    end
+
+    local overspeedH = computeOverspeedHorizon(state.horizon)
+    state.activeManeuver, state.chainedManeuver = selectUpcomingManeuver(currentRoute, state.horizon, overspeedH)
+    state.turnUrgency = computeTurnUrgency(state.activeManeuver)
+
+    -- Mount pulse: waits for climb-in (and ignition if hideWhenVehicleOff) plus a 0.15s delay unless rolling.
+    if state.mountPulsePending then
+        state.mountWaitTimer = state.mountWaitTimer + dt
+        local powerOk = (not cfg.hideWhenVehicleOff) or state.vehiclePoweredOn
+        if (not cfg.pulse.enabled) or (not cfg.pulse.onMount) or (not state.isDriving) or state.mountWaitTimer >= 8.0 then
+            state.mountPulsePending = false
+        elseif (not state.inVehicleTransition) and powerOk and currentRoute and currentRoute.isDriving then
+            state.mountSeatedTimer = state.mountSeatedTimer + dt
+            if state.mountSeatedTimer >= 0.15 or state.speed > 0.8 then
+                if triggerPulse("mount", false, false) then
+                    state.mountPulsePending = false
+                end
+            end
+        end
+    end
+
+    -- Approach pulses for upcoming turns, visual-only trajectory shifts, and destination.
+    if state.visible and cfg.pulse.enabled and currentRoute and not state.wrongWay then
+        local effSpeed = state.isDriving and state.speed or state.moveSpeed
+        local m = state.activeManeuver
+        local destM = currentRoute.maneuvers and currentRoute.maneuvers[#currentRoute.maneuvers] or nil
+
+        if cfg.pulse.onTurn and m and m.kind == "turn" then
+            local minS = state.isDriving and 5.0 or 1.8
+            local turnRange = state.isDriving
+                and math.max(48.0, math.min(155.0, effSpeed * 5.2))
+                or  math.max(11.0, math.min(30.0, math.max(effSpeed, 1.8) * 4.2))
+            if state.turnUrgency > 0.05 then
+                turnRange = math.max(turnRange, overspeedH)
+            end
+            if m.s >= minS and m.s <= turnRange then
+                local dedupR = state.isDriving and 14.0 or 4.5
+                if not alreadyPulsedAnchor(m.pos, dedupR) then
+                    if triggerPulse("turn", false, false) then
+                        recordPulsedAnchor(m.pos)
+                    end
+                end
+            end
+        end
+
+        if cfg.pulse.onTrajectoryShift and currentRoute.pulseHints and #currentRoute.pulseHints > 0 then
+            local minS = state.isDriving and 6.0 or 2.0
+            local shiftRange = state.isDriving
+                and math.max(42.0, math.min(125.0, effSpeed * 4.5))
+                or  math.max(9.0, math.min(24.0, math.max(effSpeed, 1.8) * 3.5))
+            local dedupR = state.isDriving and 22.0 or 7.0
+            for i = 1, #currentRoute.pulseHints do
+                local h = currentRoute.pulseHints[i]
+                if h.s >= minS and h.s <= shiftRange then
+                    if not alreadyPulsedAnchor(h.pos, dedupR) then
+                        if triggerPulse("shift", false, true) then
+                            recordPulsedAnchor(h.pos)
+                        end
+                    end
+                    break
+                end
+            end
+        end
+
+        if cfg.pulse.onDestination and (not currentRoute.isMovingTarget) and destM and (destM.kind == "dest" or destM.kind == "portal") then
+            local minS = state.isDriving and 4.0 or 1.5
+            local destRange = state.isDriving and 65.0 or 18.0
+            if destM.s >= minS and destM.s <= destRange then
+                local dedupR = state.isDriving and 16.0 or 5.0
+                if not alreadyPulsedAnchor(destM.pos, dedupR) then
+                    if triggerPulse("dest", false, true) then
+                        recordPulsedAnchor(destM.pos)
+                    end
+                end
+            end
+        end
+    end
+
+    -- Pass dest maneuver separately so a close final corner does not block arrival audio.
+    if state.visible and currentRoute and not state.wrongWay then
+        audioCtx.maneuver = state.activeManeuver
+        audioCtx.destManeuver = currentRoute.maneuvers and currentRoute.maneuvers[#currentRoute.maneuvers] or nil
+        audioCtx.routeSamples = currentRoute.samples
+        audioCtx.playerPos = state.playerPos
+        audioCtx.isDriving = state.isDriving
+        audioCtx.speed = state.isDriving and state.speed or state.moveSpeed
+        audioCtx.cfg = cfg
+        audioCtx.now = runtimeSec
+        audioCtx.pulseReach = nil
+        audioCtx.urgency = state.turnUrgency
+        Audio.checkManeuver(audioCtx)
+    end
+
+    -- Wrong-way detection (with reverse, hairpin, recalc-grace, and receding checks).
+    local uTurnEnabled = isUTurnEnabled()
+    local manualPulseActive = pulse.active and (pulse.lastReason == "hotkey" or pulse.lastReason == "button" or pulse.lastReason == "scanner")
+    local routeSettled = (runtimeSec - (state.lastRouteChangeAt or -10.0)) >= 1.0
+
+    if uTurnEnabled and currentRoute and currentRoute.samples then
+        local checkDir = nil
+        local requireCamWrongWay = false
+        local delayReq = cfg.uTurnDelay or 0.55
+
+        if state.isDriving then
+            local fwdDotMove = state.forward2D.x * state.moveDir2D.x + state.forward2D.y * state.moveDir2D.y
+            local movingForward = state.isMoving and (fwdDotMove > 0.25)
+            if movingForward or manualPulseActive then
+                checkDir = state.forward2D
+            end
+        else
+            delayReq = cfg.uTurnWalkDelay or 1.6
+            if manualPulseActive then
+                checkDir = state.forward2D
+            elseif state.isMoving then
+                checkDir = state.moveDir2D
+                requireCamWrongWay = true
+            end
+        end
+
+        if checkDir and (routeSettled or manualPulseActive) then
+            local cue = Route.computeHeadingCue(currentRoute.samples, checkDir, state.isDriving, currentRoute.maneuvers)
+            local isWrong = state.wrongWay and cue.turningBack or cue.wrongWay
+
+            if isWrong and cfg.uTurnSuppressWhenClosing then
+                if manualPulseActive and not state.isMoving then
+                    -- Allow manual pulse while stationary to check facing direction.
+                elseif manualPulseActive then
+                    if state.destClosingSpeed > (state.isDriving and 1.0 or 0.45) then
+                        isWrong = false
+                    end
+                else
+                    local minRecede = state.isDriving and 1.2 or 0.50
+                    if state.destClosingSpeed > -minRecede then
+                        isWrong = false
+                    end
+                end
+            end
+
+            if isWrong and requireCamWrongWay then
+                -- Ignore backpedaling/strafing while facing the route ahead.
+                local camCue = Route.computeHeadingCue(currentRoute.samples, state.forward2D, false, currentRoute.maneuvers)
+                if camCue.dot > 0.15 then
+                    isWrong = false
+                end
+            end
+
+            local dotRate = (cue.dot - (state.prevHeadingDot or cue.dot)) / math.max(dt, 0.005)
+            state.prevHeadingDot = cue.dot
+
+            local wasWrong = state.wrongWay
+            state.wrongWay = isWrong
+            if isWrong then
+                -- Hysteresis on turnDir so AudioXL shoulder orbit does not flip-flop near 180 deg.
+                if (not wasWrong) or math.abs(cue.cross or 0.0) > 0.28 then
+                    state.uTurnDir = cue.turnDir
+                end
+                local steeringBack = (not manualPulseActive) and (dotRate > 0.35)
+                if not steeringBack then
+                    state.wrongWayTimer = math.min(delayReq + 0.25, state.wrongWayTimer + dt)
+                end
+                local ready = manualPulseActive or state.wrongWayTimer >= delayReq
+                if ready and not state.uTurnChimed then
+                    state.uTurnChimed = true
+                    Audio.playUTurn(state.uTurnDir, state.isDriving, cfg, runtimeSec, false)
+                end
+                local targetA = ready and 1.0 or 0.0
+                state.uTurnAlpha = state.uTurnAlpha + (targetA - state.uTurnAlpha) * math.min(1.0, dt * 8.0)
+            else
+                state.wrongWayTimer = math.max(0.0, state.wrongWayTimer - dt * 3.0)
+                if state.wrongWayTimer <= 0.01 then
+                    state.uTurnChimed = false
+                end
+                state.uTurnAlpha = state.uTurnAlpha * math.max(0.0, 1.0 - dt * 10.0)
+                if state.uTurnAlpha < 0.01 then state.uTurnAlpha = 0.0 end
+            end
+        else
+            state.wrongWay = false
+            state.wrongWayTimer = math.max(0.0, state.wrongWayTimer - dt * 2.0)
+            state.uTurnChimed = false
+            state.uTurnAlpha = state.uTurnAlpha * math.max(0.0, 1.0 - dt * 8.0)
+            if state.uTurnAlpha < 0.01 then state.uTurnAlpha = 0.0 end
+        end
+    else
+        state.wrongWay = false
+        state.wrongWayTimer = 0.0
+        state.uTurnChimed = false
+        state.uTurnAlpha = 0.0
+    end
+
+    occTimer = occTimer + dt
+    local occStep = cfg.occlusionDynamic and 0.025 or 0.045
+    if occTimer >= occStep then
+        occTimer = 0.0
+        if currentRoute then
+            local view = World.captureView()
+            occlusionMap = World.computeRouteOcclusion(view, currentRoute, state, pulse, cfg)
+        end
+    end
+end)
+
+registerForEvent("onDraw", function()
+    if overlayOpen and cfg.showWindow then
+        UI.draw({
+            cfg = cfg,
+            onResetAll = resetAllDefaults,
+            profileStore = profileStore,
+            state = state,
+            currentRoute = currentRoute,
+            routeRebuilds = routeRebuilds,
+            lastError = lastError,
+            runtimeSec = runtimeSec,
+            configPath = CONFIG_PATH,
+            profilesPath = PROFILES_PATH,
+            triggerPulse = triggerPulse,
+        })
+    end
+
+    if state.visAlpha <= 0.005 or not currentRoute or not currentRoute.samples or #currentRoute.samples < 2 then
+        return
+    end
+
+    local view = World.captureView()
+    if not view then return end
+
+    local profile = state.isDriving and cfg.driving or cfg.walking
+    local rgb = Route.colorForState(currentRoute.state, cfg)
+    local zOff = profile.groundOffset
+    local visAlpha = state.visAlpha
+    local lumBoost = 1.0 + (cfg.autoExposure and (state.daylightFactor * (cfg.daylightBoost or 0.28)) or 0.0)
+    local urgency = state.turnUrgency or 0.0
+
+    local function ringOccMult(idx)
+        if cfg.occlusionMode == "off" or not idx then return 1.0 end
+        if occlusionMap[idx] == true then
+            if cfg.occlusionMode == "hide" then return 0.0 end
+            return math.max((cfg.ghostAlpha or 0.10) * 1.4, 0.25)
+        end
+        return 1.0
+    end
+
+    ImGui.SetNextWindowPos(0, 0, ImGuiCond.Always)
+    ImGui.SetNextWindowSize(view.w, view.h, ImGuiCond.Always)
+    if ImGui.Begin("##KiroshiNavOverlay", true, getOverlayFlags()) then
+        local list = ImGui.GetWindowDrawList()
+
+        local m = state.activeManeuver
+        local steadyMaskFn = nil
+        local turnAlpha = 0.0
+
+        if m then
+            local effH = math.max(state.horizon, computeOverspeedHorizon(state.horizon))
+            local approachFade = 1.0 - math.max(0.0, math.min(1.0, (m.s - effH * 0.72) / math.max(1.0, effH * 0.28)))
+            if urgency > 0.05 then
+                approachFade = math.max(approachFade, 0.60 + 0.40 * urgency)
+            end
+            local closeFade = math.max(0.0, math.min(1.0, (m.s - (state.isDriving and 2.5 or 1.0)) / (state.isDriving and 6.0 or 2.0)))
+            local distWeight = (0.25 + 0.75 * approachFade) * closeFade
+            turnAlpha = cfg.opacity * visAlpha * distWeight
+            if not state.isDriving then
+                turnAlpha = turnAlpha * 0.80
+            end
+            if profile.steadyScope == "turns" then
+                if m.kind == "turn" then
+                    steadyMaskFn = Render.makeTurnAlphaFn(m, profile.turnLeadIn, profile.turnLeadOut, distWeight)
+                elseif m.kind == "dest" or m.kind == "portal" then
+                    steadyMaskFn = Render.makeTurnAlphaFn(m, profile.turnLeadIn, 2.0, distWeight)
+                end
+            end
+        end
+
+        if profile.steadyScope ~= "turns" then
+            steadyMaskFn = Render.makeLayerSteadyMasks(profile, currentRoute.totalDist, state.isDriving)
+        end
+
+        local pulseMaskFn = pulse.active and Render.makeLayerPulseMasks(pulse.waves, profile, 0.5, currentRoute, state.isDriving) or nil
+        if steadyMaskFn or pulseMaskFn then
+            beamDrawOpts.rgb = rgb
+            beamDrawOpts.zOffset = zOff
+            beamDrawOpts.steadyMaskFn = steadyMaskFn
+            beamDrawOpts.pulseMaskFn = pulseMaskFn
+            beamDrawOpts.occlusionMap = occlusionMap
+            beamDrawOpts.cfg = cfg
+            beamDrawOpts.profile = profile
+            beamDrawOpts.isDriving = state.isDriving
+            beamDrawOpts.lumBoost = lumBoost
+            beamDrawOpts.alphaMult = visAlpha
+            beamDrawOpts.playerPos = state.playerPos
+            beamDrawOpts.speed = state.isDriving and state.smoothSpeed or 0.0
+            Render.drawSplineBeam(list, view, currentRoute.samples, beamDrawOpts)
+        end
+
+        if m then
+            local calloutPulse = (pulseMaskFn and pulseMaskFn.callout) and (pulseMaskFn.callout(m) or 0.0) or 0.0
+            calloutDrawOpts.rgb = rgb
+            calloutDrawOpts.isDriving = state.isDriving
+            calloutDrawOpts.playerPos = state.playerPos
+            calloutDrawOpts.cfg = cfg
+            calloutDrawOpts.pulseBoost = calloutPulse
+            calloutDrawOpts.samples = currentRoute.samples
+            calloutDrawOpts.occMap = occlusionMap
+            calloutDrawOpts.timeSec = runtimeSec
+            calloutDrawOpts.lumBoost = lumBoost
+
+            if m.kind == "turn" then
+                if profile.showCallout then
+                    calloutDrawOpts.chainedNext = state.chainedManeuver
+                    calloutDrawOpts.alpha = turnAlpha
+                    calloutDrawOpts.urgency = urgency
+                    Callouts.drawTurnCallout(list, view, m, calloutDrawOpts)
+                end
+            elseif m.kind == "dest" then
+                local destThresh = state.isDriving and 80.0 or 25.0
+                if (not currentRoute.isMovingTarget) and m.s <= destThresh then
+                    local ringR = profile.destinationRadius or 0.0
+                    local rOcc = ringOccMult(m.idx)
+                    if ringR > 0.01 and rOcc > 0.01 then
+                        ringDrawOpts.radius = ringR
+                        ringDrawOpts.zOffset = zOff
+                        ringDrawOpts.rgb = rgb
+                        ringDrawOpts.alpha = turnAlpha * rOcc
+                        ringDrawOpts.timeSec = runtimeSec
+                        Callouts.drawDestinationRing(list, view, m.pos, ringDrawOpts)
+                    end
+                    if profile.showDestinationCallout ~= false then
+                        calloutDrawOpts.chainedNext = nil
+                        calloutDrawOpts.alpha = turnAlpha * 0.85
+                        calloutDrawOpts.urgency = 0.0
+                        Callouts.drawTurnCallout(list, view, m, calloutDrawOpts)
+                    end
+                end
+            elseif m.kind == "portal" then
+                local portalThresh = state.isDriving and 70.0 or 28.0
+                if m.s <= portalThresh then
+                    local ringR = profile.destinationRadius or 0.0
+                    local rOcc = ringOccMult(m.idx)
+                    if ringR > 0.01 and rOcc > 0.01 then
+                        ringDrawOpts.radius = ringR * 0.92
+                        ringDrawOpts.zOffset = zOff
+                        ringDrawOpts.rgb = rgb
+                        ringDrawOpts.alpha = turnAlpha * rOcc
+                        ringDrawOpts.timeSec = runtimeSec
+                        Callouts.drawPortalThreshold(list, view, m, ringDrawOpts)
+                    end
+                    if profile.showCallout then
+                        calloutDrawOpts.chainedNext = nil
+                        calloutDrawOpts.alpha = turnAlpha * 0.85
+                        calloutDrawOpts.urgency = 0.0
+                        Callouts.drawTurnCallout(list, view, m, calloutDrawOpts)
+                    end
+                end
+            end
+        end
+
+        if isUTurnEnabled() and state.uTurnAlpha > 0.02 then
+            uTurnDrawOpts.rgb = rgb
+            uTurnDrawOpts.alpha = state.uTurnAlpha * cfg.opacity * visAlpha
+            uTurnDrawOpts.pulseBoost = pulse.active
+            uTurnDrawOpts.timeSec = runtimeSec
+            uTurnDrawOpts.lumBoost = lumBoost
+            uTurnDrawOpts.cfg = cfg
+            Callouts.drawUTurnIndicator(list, view, uTurnDrawOpts)
+        end
+    end
+    ImGui.End()
+end)

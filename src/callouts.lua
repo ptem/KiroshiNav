@@ -1,0 +1,1314 @@
+local Config = require("config")
+local World = require("world")
+local Render = require("render")
+
+local Callouts = {}
+
+local clamp = Render.clamp
+local smoothstep = Render.smoothstep
+local abgr = Render.abgr
+local brighten = Render.brighten
+local drawWorldLine = Render.drawWorldLine
+local drawShadowText = Render.drawShadowText
+local getBaseFontSize = Render.getBaseFontSize
+local estimateTextWidth = Render.estimateTextWidth
+
+function Callouts.drawDestinationRing(list, view, pos, opts)
+    if not opts then return end
+    local alpha = opts.alpha or 0.0
+    local radius = opts.radius
+    if alpha <= 0.01 or not radius or radius <= 0.01 then return end
+    local zOffset = opts.zOffset or 0.0
+    local rgb = opts.rgb
+    local timeSec = opts.timeSec or 0.0
+    local pulse = 0.88 + 0.12 * math.sin(timeSec * 3.0)
+    local rOuter = radius * (1.0 + 0.08 * math.sin(timeSec * 3.0))
+    local segs = 24
+    local coreCol = abgr(brighten(rgb, 0.14), alpha * 0.76 * pulse)
+    local outerCol = abgr(rgb, alpha * 0.26 * pulse)
+
+    for i = 0, segs - 1 do
+        local a0 = (i / segs) * math.pi * 2.0
+        local a1 = ((i + 1) / segs) * math.pi * 2.0
+        local p0 = { x = pos.x + math.cos(a0) * radius, y = pos.y + math.sin(a0) * radius, z = pos.z + zOffset }
+        local p1 = { x = pos.x + math.cos(a1) * radius, y = pos.y + math.sin(a1) * radius, z = pos.z + zOffset }
+        drawWorldLine(list, view, p0, p1, coreCol, 1.8)
+
+        local q0 = { x = pos.x + math.cos(a0) * rOuter, y = pos.y + math.sin(a0) * rOuter, z = pos.z + zOffset }
+        local q1 = { x = pos.x + math.cos(a1) * rOuter, y = pos.y + math.sin(a1) * rOuter, z = pos.z + zOffset }
+        drawWorldLine(list, view, q0, q1, outerCol, 3.0)
+    end
+end
+
+-- Open ground threshold for continuation waypoints (doors, elevators, portals).
+function Callouts.drawPortalThreshold(list, view, maneuver, opts)
+    if not maneuver or not opts then return end
+    local alpha = opts.alpha or 0.0
+    local radius = opts.radius
+    if alpha <= 0.01 or not radius or radius <= 0.01 then return end
+    local pos = maneuver.pos
+    local zOffset = opts.zOffset or 0.0
+    local rgb = opts.rgb
+    local timeSec = opts.timeSec or 0.0
+    local fx, fy = maneuver.tx or 0.0, maneuver.ty or 1.0
+    local fl = math.sqrt(fx * fx + fy * fy)
+    if fl < 1e-4 then fx, fy = 0.0, 1.0 else fx, fy = fx / fl, fy / fl end
+    local rx, ry = fy, -fx
+
+    local function toW(u, v)
+        return {
+            x = pos.x + rx * (u * radius) + fx * (v * radius),
+            y = pos.y + ry * (u * radius) + fy * (v * radius),
+            z = pos.z + zOffset,
+        }
+    end
+
+    local wave = 0.5 + 0.5 * math.sin(timeSec * 3.4)
+    local coreCol = abgr(brighten(rgb, 0.16), alpha * (0.70 + 0.22 * wave))
+    local softCol = abgr(rgb, alpha * (0.32 + 0.16 * (1.0 - wave)))
+
+    drawWorldLine(list, view, toW(-0.95, 0.0), toW(-0.45, 0.22), softCol, 2.2)
+    drawWorldLine(list, view, toW(0.95, 0.0), toW(0.45, 0.22), softCol, 2.2)
+
+    local shift = wave * 0.14
+    drawWorldLine(list, view, toW(-0.48, -0.32 + shift), toW(0.0, 0.08 + shift), softCol, 2.0)
+    drawWorldLine(list, view, toW(0.0, 0.08 + shift), toW(0.48, -0.32 + shift), softCol, 2.0)
+    drawWorldLine(list, view, toW(-0.42, 0.04 + shift), toW(0.0, 0.44 + shift), coreCol, 2.2)
+    drawWorldLine(list, view, toW(0.0, 0.44 + shift), toW(0.42, 0.04 + shift), coreCol, 2.2)
+end
+
+local function formatDistance(meters)
+    if meters >= 995 then
+        return string.format("%.1fkm", meters / 1000.0)
+    elseif meters >= 50 then
+        return string.format("%dm", math.floor((meters + 2.5) / 5.0) * 5)
+    else
+        return string.format("%dm", math.max(1, math.floor(meters + 0.5)))
+    end
+end
+
+local function drawElevationChevron(list, cx, cy, size, goingUp, col, shadowCol)
+    local dir = goingUp and -1.0 or 1.0
+    local w = size * 0.52
+    local h = size * 0.32
+    local yTip = cy + dir * h
+    local yBase = cy - dir * h
+    ImGui.ImDrawListAddLine(list, cx - w + 1, yBase + 1, cx + 1, yTip + 1, shadowCol, 2.4)
+    ImGui.ImDrawListAddLine(list, cx + 1, yTip + 1, cx + w + 1, yBase + 1, shadowCol, 2.4)
+    ImGui.ImDrawListAddLine(list, cx - w, yBase, cx, yTip, col, 1.6)
+    ImGui.ImDrawListAddLine(list, cx, yTip, cx + w, yBase, col, 1.6)
+end
+
+local function appendArcUV(pts, cx, cy, R, ang0, ang1, segs, skipFirst)
+    local startI = skipFirst and 1 or 0
+    for i = startI, segs do
+        local t = i / segs
+        local a = ang0 + (ang1 - ang0) * t
+        pts[#pts + 1] = { u = cx + math.cos(a) * R, v = cy + math.sin(a) * R }
+    end
+end
+
+-- Centerline spine C[1..K] and exit tangent (tx, ty) in normalized UV space (u = right, v = up).
+-- Matches road deflection angle (22..180 deg) and bend tightness (0 = wide ramp, 1 = tight corner).
+local function buildManeuverSpine(maneuver, isIcon)
+    local s = (maneuver.dir == "right") and 1.0 or -1.0
+    local tight = clamp(maneuver.tightness == nil and 0.55 or maneuver.tightness, 0.0, 1.0)
+    local pts = {}
+
+    if maneuver.severity == "sbend" then
+        local R = 0.38 - 0.07 * tight
+        local sweep = math.rad(48.0 + 12.0 * tight)
+        local x0 = -s * 0.34
+        pts[#pts + 1] = { u = x0, v = -0.68 }
+        pts[#pts + 1] = { u = x0, v = -0.34 }
+        local c1x, c1y = x0 + s * R, -0.34
+        local a0 = (s > 0) and math.pi or 0.0
+        local a1 = (s > 0) and (math.pi - sweep) or sweep
+        appendArcUV(pts, c1x, c1y, R, a0, a1, 7, true)
+        local dux, duy = s * math.sin(sweep), math.cos(sweep)
+        local mid = pts[#pts]
+        local bEnd = { u = mid.u + dux * 0.22, v = mid.v + duy * 0.22 }
+        pts[#pts + 1] = bEnd
+        local n2x, n2y = -s * math.cos(sweep), math.sin(sweep)
+        local c2x, c2y = bEnd.u + n2x * R, bEnd.v + n2y * R
+        local b0 = (s > 0) and (-sweep) or (-math.pi + sweep)
+        local b1 = (s > 0) and 0.0 or -math.pi
+        appendArcUV(pts, c2x, c2y, R, b0, b1, 7, true)
+        local last = pts[#pts]
+        pts[#pts + 1] = { u = last.u, v = last.v + 0.16 }
+        return pts, 0.0, 1.0, 90.0
+    end
+
+    local fallbackDeg = 90.0
+    if maneuver.severity == "slight" then fallbackDeg = 42.0
+    elseif maneuver.severity == "sharp" then fallbackDeg = 128.0
+    elseif maneuver.severity == "uturn" then fallbackDeg = 180.0 end
+
+    local deg = clamp(maneuver.displayAngle or maneuver.absAngle or fallbackDeg, 22.0, 180.0)
+    local sweep = math.rad(deg)
+    local highAngle = smoothstep(105.0, 165.0, deg)
+
+    -- Keep minR >= 0.27 on Icon so inner fillet (R - hw) stays >= 0.09 and does not self-intersect.
+    local minR = isIcon and (0.27 + 0.05 * highAngle) or (0.14 + 0.12 * highAngle)
+    local maxR = 0.64 - 0.22 * highAngle
+    local R = maxR - (maxR - minR) * tight
+
+    local stemLen = (0.28 + 0.36 * tight) * (1.0 - 0.18 * highAngle)
+    local neckLen = (0.16 + 0.15 * tight) * (1.0 - 0.15 * highAngle)
+    if deg >= 165.0 then
+        stemLen = math.max(stemLen, 0.56)
+        neckLen = math.max(neckLen, 0.26)
+    end
+
+    pts[#pts + 1] = { u = 0.0, v = -stemLen }
+    pts[#pts + 1] = { u = 0.0, v = 0.0 }
+
+    local cx, cy = s * R, 0.0
+    local ang0 = (s > 0) and math.pi or 0.0
+    local ang1 = (s > 0) and (math.pi - sweep) or sweep
+    local segs = math.max(6, math.floor(deg / 10.0 + 0.5))
+    appendArcUV(pts, cx, cy, R, ang0, ang1, segs, true)
+
+    local tx = s * math.sin(sweep)
+    local ty = math.cos(sweep)
+    local last = pts[#pts]
+    pts[#pts + 1] = { u = last.u + tx * neckLen, v = last.v + ty * neckLen }
+
+    return pts, tx, ty, deg
+end
+
+local function centerAndNormalizeUV(pts, maxSpan)
+    local minU, maxU, minV, maxV = 1e9, -1e9, 1e9, -1e9
+    for i = 1, #pts do
+        local p = pts[i]
+        if p.u < minU then minU = p.u end
+        if p.u > maxU then maxU = p.u end
+        if p.v < minV then minV = p.v end
+        if p.v > maxV then maxV = p.v end
+    end
+    local midU = (minU + maxU) * 0.5
+    local midV = (minV + maxV) * 0.5
+    local span = math.max(maxU - minU, maxV - minV, 1e-4)
+    local k = (span > maxSpan) and (maxSpan / span) or 1.0
+    for i = 1, #pts do
+        pts[i].u = (pts[i].u - midU) * k
+        pts[i].v = (pts[i].v - midV) * k
+    end
+    return pts
+end
+
+local function computeSpineNormals(pts)
+    local n = #pts
+    local norms = {}
+    for i = 1, n do
+        local ax, ay
+        if i == 1 then
+            ax, ay = pts[2].u - pts[1].u, pts[2].v - pts[1].v
+        elseif i == n then
+            ax, ay = pts[n].u - pts[n - 1].u, pts[n].v - pts[n - 1].v
+        else
+            local x1, y1 = pts[i].u - pts[i - 1].u, pts[i].v - pts[i - 1].v
+            local l1 = math.sqrt(x1 * x1 + y1 * y1)
+            local x2, y2 = pts[i + 1].u - pts[i].u, pts[i + 1].v - pts[i].v
+            local l2 = math.sqrt(x2 * x2 + y2 * y2)
+            if l1 > 1e-5 then x1, y1 = x1 / l1, y1 / l1 end
+            if l2 > 1e-5 then x2, y2 = x2 / l2, y2 / l2 end
+            ax, ay = x1 + x2, y1 + y2
+        end
+        local len = math.sqrt(ax * ax + ay * ay)
+        if len < 1e-5 then
+            norms[i] = { nx = -1.0, ny = 0.0 }
+        else
+            ax, ay = ax / len, ay / len
+            norms[i] = { nx = -ay, ny = ax }
+        end
+    end
+    return norms
+end
+
+local function buildBlockArrowPoly(maneuver)
+    local spine, tx, ty, deg = buildManeuverSpine(maneuver, true)
+    local norms = computeSpineNormals(spine)
+    local highA = (maneuver.severity == "sbend") and 0.85 or smoothstep(105.0, 155.0, deg)
+    local hw    = 0.180 - 0.042 * highA
+    local headW = 0.365 - 0.070 * highA
+    local headL = 0.390 - 0.065 * highA
+
+    local poly = {}
+    local n = #spine
+    for i = 1, n do
+        local p, nm = spine[i], norms[i]
+        poly[#poly + 1] = { u = p.u + nm.nx * hw, v = p.v + nm.ny * hw }
+    end
+
+    local headBase = spine[n]
+    local hnx, hny = -ty, tx
+    poly[#poly + 1] = { u = headBase.u + hnx * headW, v = headBase.v + hny * headW }
+    poly[#poly + 1] = { u = headBase.u + tx * headL,  v = headBase.v + ty * headL }
+    poly[#poly + 1] = { u = headBase.u - hnx * headW, v = headBase.v - hny * headW }
+
+    for i = n, 1, -1 do
+        local p, nm = spine[i], norms[i]
+        poly[#poly + 1] = { u = p.u - nm.nx * hw, v = p.v - nm.ny * hw }
+    end
+    return centerAndNormalizeUV(poly, 1.48)
+end
+
+local function buildDiamondPoly(r)
+    return {
+        { u = 0.0, v = r },
+        { u = r, v = 0.0 },
+        { u = 0.0, v = -r },
+        { u = -r, v = 0.0 },
+    }
+end
+
+local function buildPortalChevronPoly(centerV, scale)
+    local s = scale or 1.0
+    local halfW = 0.44 * s
+    local rise  = 0.28 * s
+    local thick = 0.14 * s
+    return {
+        { u = 0.0,    v = centerV + rise * 0.5 },
+        { u = halfW,  v = centerV - rise * 0.5 },
+        { u = halfW,  v = centerV - rise * 0.5 - thick },
+        { u = 0.0,    v = centerV + rise * 0.5 - thick },
+        { u = -halfW, v = centerV - rise * 0.5 - thick },
+        { u = -halfW, v = centerV - rise * 0.5 },
+    }
+end
+
+-- Scanline-fills concave or convex 2D polygons with 2.6px overlapping row spans (step 2.0px)
+-- to avoid ImGui's 0.5px AA edge inset and internal triangulation seams.
+local function fillPolygonSolid(list, sPts, rgb, baseAlpha, gradTopBoost)
+    local m = #sPts
+    if m < 3 or baseAlpha <= 0.005 then return end
+
+    local minY, maxY = 1e9, -1e9
+    for i = 1, m do
+        local y = sPts[i].y
+        if y < minY then minY = y end
+        if y > maxY then maxY = y end
+    end
+    local spanY = maxY - minY
+    if spanY < 1.5 then return end
+
+    local boost = gradTopBoost or 0.0
+    local xs = {}
+    local step = 2.0
+    local y = minY + step * 0.5
+
+    while y < maxY do
+        local count = 0
+        local j = m
+        for i = 1, m do
+            local yi, yj = sPts[i].y, sPts[j].y
+            if (yi <= y and yj > y) or (yj <= y and yi > y) then
+                count = count + 1
+                xs[count] = sPts[i].x + (y - yi) * (sPts[j].x - sPts[i].x) / (yj - yi)
+            end
+            j = i
+        end
+        if count >= 2 then
+            for a = 2, count do
+                local key = xs[a]
+                local b = a - 1
+                while b >= 1 and xs[b] > key do
+                    xs[b + 1] = xs[b]
+                    b = b - 1
+                end
+                xs[b + 1] = key
+            end
+            local frac = clamp(1.0 - (y - minY) / spanY, 0.0, 1.0)
+            local rowA = baseAlpha * (1.0 - boost * 0.22 + boost * 0.34 * frac)
+            local col = abgr(rgb, rowA)
+            if col ~= 0 then
+                local y0 = math.max(minY, y - 1.0)
+                local y1 = math.min(maxY, y + 1.0)
+                if y1 - y0 > 0.5 then
+                    for k = 1, count - 1, 2 do
+                        local x0, x1 = xs[k], xs[k + 1]
+                        if x1 - x0 > 0.6 then
+                            if ImGui.ImDrawListAddRectFilled then
+                                ImGui.ImDrawListAddRectFilled(list, x0, y0, x1, y1, col, 0.0)
+                            else
+                                ImGui.ImDrawListAddLine(list, x0, y, x1, y, col, y1 - y0)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        y = y + step
+    end
+end
+
+local function signedArea2D(sPts)
+    local m = #sPts
+    local area = 0.0
+    for i = 1, m do
+        local a = sPts[i]
+        local b = sPts[(i % m) + 1]
+        area = area + (a.x * b.y - b.x * a.y)
+    end
+    return area * 0.5
+end
+
+-- Clamped-miter closed polygon stroke; outwardOnly = true avoids bowtie folds on concave elbows.
+local function strokeClosedPolyMitered(list, sPts, col, width, outwardOnly)
+    local m = #sPts
+    if m < 3 or col == 0 or width <= 0.1 then return end
+
+    local outW = outwardOnly and width or (width * 0.5)
+    local inW  = outwardOnly and 0.0   or (width * 0.5)
+    local inner, outer = {}, {}
+    local nSign = (signedArea2D(sPts) >= 0.0) and 1.0 or -1.0
+
+    for i = 1, m do
+        local prev = sPts[((i - 2) % m) + 1]
+        local curr = sPts[i]
+        local nxt  = sPts[(i % m) + 1]
+
+        local e1x, e1y = curr.x - prev.x, curr.y - prev.y
+        local l1 = math.sqrt(e1x * e1x + e1y * e1y)
+        local e2x, e2y = nxt.x - curr.x, nxt.y - curr.y
+        local l2 = math.sqrt(e2x * e2x + e2y * e2y)
+
+        if l1 > 1e-4 then e1x, e1y = e1x / l1, e1y / l1 else e1x, e1y = 1.0, 0.0 end
+        if l2 > 1e-4 then e2x, e2y = e2x / l2, e2y / l2 else e2x, e2y = e1x, e1y end
+
+        local n1x, n1y = e1y * nSign, -e1x * nSign
+        local n2x, n2y = e2y * nSign, -e2x * nSign
+        local bx, by = n1x + n2x, n1y + n2y
+        local bl = math.sqrt(bx * bx + by * by)
+        local scale = 1.0
+        if bl > 1e-4 then
+            bx, by = bx / bl, by / bl
+            local denom = bx * n1x + by * n1y
+            if denom > 0.35 then
+                scale = math.min(1.0 / denom, 1.95)
+            else
+                scale = 1.35
+            end
+        else
+            bx, by = n1x, n1y
+        end
+
+        local minEdge = math.min(l1, l2)
+        local turnCross = (e1x * e2y - e1y * e2x) * nSign
+        local maxSafeBend = math.max(0.45, minEdge * 0.45)
+
+        local effOut = outW * scale
+        local effIn  = inW * scale
+        if turnCross < -0.02 then
+            effOut = math.min(effOut, maxSafeBend)
+        elseif turnCross > 0.02 then
+            effIn = math.min(effIn, maxSafeBend)
+        end
+
+        outer[i] = { x = curr.x + bx * effOut, y = curr.y + by * effOut }
+        inner[i] = { x = curr.x - bx * effIn,  y = curr.y - by * effIn }
+    end
+
+    for i = 1, m do
+        local j = (i % m) + 1
+        ImGui.ImDrawListAddQuadFilled(list,
+            inner[i].x, inner[i].y, outer[i].x, outer[i].y,
+            outer[j].x, outer[j].y, inner[j].x, inner[j].y, col)
+    end
+end
+
+local function strokeClosedNeon(list, sPts, rgb, coreRgb, effAlpha, coreW, bloomScale)
+    local bloomCol = abgr(rgb, effAlpha * 0.14)
+    local bodyCol  = abgr(rgb, effAlpha * 0.42)
+    local coreCol  = abgr(coreRgb, effAlpha * 0.96)
+    if bloomCol ~= 0 then strokeClosedPolyMitered(list, sPts, bloomCol, coreW * ((bloomScale or 2.6) * 0.55), true) end
+    if bodyCol ~= 0  then strokeClosedPolyMitered(list, sPts, bodyCol,  coreW * 0.85, true) end
+    if coreCol ~= 0  then strokeClosedPolyMitered(list, sPts, coreCol,  coreW * 0.92, false) end
+end
+
+local function evalPointOccMult(sVal, idx, occMap, cfg)
+    if not occMap or cfg.occlusionMode == "off" then return 1.0 end
+    local ghostMult = cfg.occlusionMode == "ghost" and math.max((cfg.ghostAlpha or 0.10) * 1.4, 0.22) or 0.0
+    local intervals = occMap.intervals
+    if intervals and #intervals > 0 and sVal ~= nil then
+        local fade = clamp(cfg.occlusionFade == nil and 0.65 or cfg.occlusionFade, 0.0, 2.5)
+        local minDist = 1e9
+        for k = 1, #intervals do
+            local iv = intervals[k]
+            if sVal >= iv[1] and sVal <= iv[2] then
+                return ghostMult
+            elseif sVal < iv[1] then
+                local d = iv[1] - sVal
+                if d < minDist then minDist = d end
+                break
+            else
+                local d = sVal - iv[2]
+                if d < minDist then minDist = d end
+            end
+        end
+        if fade <= 0.01 or minDist >= fade then
+            return 1.0
+        end
+        return ghostMult + (1.0 - ghostMult) * smoothstep(0.0, fade, minDist)
+    end
+    if idx and occMap[idx] == true then
+        return ghostMult
+    end
+    return 1.0
+end
+
+local function sampleSplinePose(samples, targetS, isDriving)
+    if not samples or #samples < 2 then return nil end
+    local n = #samples
+    if targetS < samples[1].s or targetS > samples[n].s then return nil end
+
+    local function interpAt(sVal)
+        if sVal <= samples[1].s then return samples[1].x, samples[1].y, samples[1].z, 1 end
+        if sVal >= samples[n].s then return samples[n].x, samples[n].y, samples[n].z, n end
+        for i = 1, n - 1 do
+            local a, b = samples[i], samples[i + 1]
+            if sVal >= a.s and sVal <= b.s then
+                local span = b.s - a.s
+                local t = span > 1e-4 and ((sVal - a.s) / span) or 0.0
+                return a.x + (b.x - a.x) * t,
+                       a.y + (b.y - a.y) * t,
+                       a.z + (b.z - a.z) * t,
+                       (t < 0.5) and i or (i + 1)
+            end
+        end
+        return samples[n].x, samples[n].y, samples[n].z, n
+    end
+
+    local x, y, z, idx = interpAt(targetS)
+    local tanSpan = isDriving and 2.6 or 0.9
+    local bx, by = interpAt(math.max(samples[1].s, targetS - tanSpan))
+    local fx, fy = interpAt(math.min(samples[n].s, targetS + tanSpan))
+    local tx, ty = fx - bx, fy - by
+    local tLen = math.sqrt(tx * tx + ty * ty)
+    if tLen < 1e-4 then
+        return nil
+    end
+    return {
+        x = x, y = y, z = z,
+        tx = tx / tLen, ty = ty / tLen,
+        s = targetS, idx = idx,
+    }
+end
+
+-- Projects a ground chevron curved along the spline so it stays legible at low cockpit angles.
+local function drawGroundChevron(list, view, geom, style)
+    local alpha = style.alpha
+    if alpha <= 0.015 then return end
+
+    local samples = geom.samples
+    local targetS = geom.targetS
+    local fallbackPose = geom.fallbackPose
+    local halfW = geom.halfW
+    local sweepBack = geom.sweepBack
+    local bandDepth = geom.bandDepth
+    local zLift = geom.zLift
+    local isDriving = geom.isDriving
+    local rgb = style.rgb
+    local coreRgb = style.coreRgb
+
+    local function poseAt(sOff)
+        local p = samples and sampleSplinePose(samples, targetS + sOff, isDriving) or nil
+        if p then return p end
+        if not fallbackPose then return nil end
+        return {
+            x = fallbackPose.x + fallbackPose.tx * sOff,
+            y = fallbackPose.y + fallbackPose.ty * sOff,
+            z = fallbackPose.z,
+            tx = fallbackPose.tx,
+            ty = fallbackPose.ty,
+        }
+    end
+
+    local pFrontTip  = poseAt( bandDepth * 0.55)
+    local pBackTip   = poseAt(-bandDepth * 0.45)
+    local pFrontWing = poseAt(-sweepBack + bandDepth * 0.55)
+    local pBackWing  = poseAt(-sweepBack - bandDepth * 0.45)
+    if not (pFrontTip and pBackTip and pFrontWing and pBackWing) then return end
+
+    local function lateralPt(p, sideMeters)
+        local rx, ry = p.ty, -p.tx
+        return {
+            x = p.x + rx * sideMeters,
+            y = p.y + ry * sideMeters,
+            z = p.z + zLift,
+        }
+    end
+
+    local fTip = { x = pFrontTip.x, y = pFrontTip.y, z = pFrontTip.z + zLift }
+    local bTip = { x = pBackTip.x,  y = pBackTip.y,  z = pBackTip.z + zLift }
+    local fL   = lateralPt(pFrontWing, -halfW)
+    local fR   = lateralPt(pFrontWing,  halfW)
+    local bL   = lateralPt(pBackWing,  -halfW)
+    local bR   = lateralPt(pBackWing,   halfW)
+
+    local xFT, yFT, dFT, okFT = World.project(view, fTip)
+    local xFL, yFL, _,   okFL = World.project(view, fL)
+    local xFR, yFR, _,   okFR = World.project(view, fR)
+    local xBT, yBT, _,   okBT = World.project(view, bTip)
+    local xBL, yBL, _,   okBL = World.project(view, bL)
+    local xBR, yBR, _,   okBR = World.project(view, bR)
+
+    if not (xFT and xFL and xFR and xBT and xBL and xBR) then return end
+    if not (okFT or okFL or okFR or okBT or okBL or okBR) then return end
+
+    local fillCol = abgr(brighten(rgb, 0.08), alpha * 0.56)
+    if fillCol ~= 0 then
+        ImGui.ImDrawListAddQuadFilled(list, xFT, yFT, xFL, yFL, xBL, yBL, xBT, yBT, fillCol)
+        ImGui.ImDrawListAddQuadFilled(list, xFT, yFT, xFR, yFR, xBR, yBR, xBT, yBT, fillCol)
+    end
+
+    local distScale = clamp(22.0 / math.max(6.0, dFT), 0.72, 1.55)
+    local bloomCol = abgr(rgb, alpha * 0.30)
+    local ridgeCol = abgr(coreRgb, alpha * 0.96)
+    local tailCol  = abgr(rgb, alpha * 0.50)
+    if bloomCol ~= 0 then
+        ImGui.ImDrawListAddLine(list, xFL, yFL, xFT, yFT, bloomCol, 4.6 * distScale)
+        ImGui.ImDrawListAddLine(list, xFT, yFT, xFR, yFR, bloomCol, 4.6 * distScale)
+    end
+    if ridgeCol ~= 0 then
+        ImGui.ImDrawListAddLine(list, xFL, yFL, xFT, yFT, ridgeCol, 2.0 * distScale)
+        ImGui.ImDrawListAddLine(list, xFT, yFT, xFR, yFR, ridgeCol, 2.0 * distScale)
+    end
+    if tailCol ~= 0 then
+        ImGui.ImDrawListAddLine(list, xBL, yBL, xBT, yBT, tailCol, 1.2 * distScale)
+        ImGui.ImDrawListAddLine(list, xBT, yBT, xBR, yBR, tailCol, 1.2 * distScale)
+        ImGui.ImDrawListAddLine(list, xFL, yFL, xBL, yBL, tailCol, 1.2 * distScale)
+        ImGui.ImDrawListAddLine(list, xFR, yFR, xBR, yBR, tailCol, 1.2 * distScale)
+    end
+end
+
+local chevronGeom = {}
+local chevronStyle = {}
+
+local function drawGroundChevronCallout(list, view, maneuver, rgb, effAlpha, opts)
+    local chainedNext = opts.chainedNext
+    local isDriving = opts.isDriving
+    local playerPos = opts.playerPos
+    local cfg = opts.cfg
+    local samples = opts.samples
+    local occMap = opts.occMap
+    local timeSec = opts.timeSec
+    local urgency = opts.urgency
+
+    local profile = isDriving and cfg.driving or cfg.walking
+    local iconScale = clamp(profile.calloutIconScale == nil and 1.0 or profile.calloutIconScale, 0.0, 3.0)
+    local textScale = clamp(profile.calloutTextScale == nil and 1.0 or profile.calloutTextScale, 0.0, 3.0)
+    if iconScale <= 0.02 and textScale <= 0.02 then return end
+
+    local zLift = (profile.groundOffset or (isDriving and 0.09 or 0.04)) + 0.03
+    local coreRgb = brighten(rgb, 0.16)
+    local urg = clamp(urgency or 0.0, 0.0, 1.0)
+    local tNow = timeSec or 0.0
+    chevronGeom.zLift = zLift
+    chevronGeom.isDriving = isDriving
+    chevronStyle.rgb = rgb
+    chevronStyle.coreRgb = coreRgb
+
+    local function drawTurnChevronsAt(m, baseA, isChained)
+        if iconScale <= 0.02 then return end
+        local halfW = (isDriving and 1.55 or 0.46) * iconScale * (isChained and 0.78 or 1.0)
+        local sweep = (isDriving and 2.65 or 0.76) * iconScale * (isChained and 0.78 or 1.0)
+        local depth = (isDriving and 0.92 or 0.27) * iconScale * (isChained and 0.78 or 1.0)
+
+        local offsets
+        if isChained then
+            offsets = isDriving and { -5.5, 2.0 } or { -1.4, 0.5 }
+        elseif m.severity == "sbend" and m.sEndApex then
+            local lead = isDriving and 12.0 or 2.8
+            local exit = isDriving and 6.0 or 1.4
+            local s0 = m.s - lead
+            local s1 = m.sEndApex + exit
+            offsets = {}
+            local cnt = 5
+            for k = 0, cnt - 1 do
+                offsets[#offsets + 1] = (s0 + (s1 - s0) * (k / (cnt - 1))) - m.s
+            end
+        else
+            offsets = isDriving
+                and { -17.0, -9.2, -1.6, 5.8 }
+                or  { -3.6, -1.9, -0.35, 1.25 }
+        end
+
+        local minS = isDriving and 2.5 or 0.85
+        local count = #offsets
+        local cascadeHz = (isDriving and 1.85 or 1.45) + 3.4 * urg
+        local wavePos = (tNow * cascadeHz) % 1.0
+
+        for k = 1, count do
+            local targetS = m.s + offsets[k]
+            if targetS >= minS then
+                local pose = samples and sampleSplinePose(samples, targetS, isDriving) or nil
+                if not pose and k == math.min(3, count) then
+                    pose = {
+                        x = m.pos.x, y = m.pos.y, z = m.pos.z,
+                        tx = m.tx or 0.0, ty = m.ty or 1.0,
+                        s = m.s, idx = m.idx,
+                    }
+                end
+                if pose then
+                    local occMult = evalPointOccMult(pose.s, pose.idx, occMap, cfg)
+                    if occMult > 0.01 then
+                        local slot = (count > 1) and ((k - 1) / (count - 1)) or 0.5
+                        local dWave = math.abs(wavePos - slot)
+                        if dWave > 0.5 then dWave = 1.0 - dWave end
+                        local crest = math.exp(-((dWave / (0.22 + 0.06 * urg)) ^ 2))
+                        local waveA = (0.52 + (0.48 + 0.14 * urg) * crest)
+                        local chevA = clamp(baseA * waveA * occMult, 0.0, 1.0)
+                        chevronGeom.samples = samples
+                        chevronGeom.targetS = targetS
+                        chevronGeom.fallbackPose = pose
+                        chevronGeom.halfW = halfW
+                        chevronGeom.sweepBack = sweep
+                        chevronGeom.bandDepth = depth
+                        chevronStyle.alpha = chevA
+                        drawGroundChevron(list, view, chevronGeom, chevronStyle)
+                    end
+                end
+            end
+        end
+    end
+
+    if maneuver.kind == "dest" then
+        if iconScale > 0.02 then
+            local occMult = evalPointOccMult(maneuver.s, maneuver.idx, occMap, cfg)
+            local a = effAlpha * occMult
+            if a > 0.015 then
+                local r = (isDriving and 1.45 or 0.50) * iconScale
+                local pulse = 0.85 + 0.15 * math.sin(tNow * 3.2)
+                local z = maneuver.pos.z + zLift
+                local p0 = { x = maneuver.pos.x,     y = maneuver.pos.y + r, z = z }
+                local p1 = { x = maneuver.pos.x + r, y = maneuver.pos.y,     z = z }
+                local p2 = { x = maneuver.pos.x,     y = maneuver.pos.y - r, z = z }
+                local p3 = { x = maneuver.pos.x - r, y = maneuver.pos.y,     z = z }
+                local bloomC = abgr(rgb, a * 0.28 * pulse)
+                local coreC  = abgr(coreRgb, a * 0.92 * pulse)
+                drawWorldLine(list, view, p0, p1, bloomC, 4.2)
+                drawWorldLine(list, view, p1, p2, bloomC, 4.2)
+                drawWorldLine(list, view, p2, p3, bloomC, 4.2)
+                drawWorldLine(list, view, p3, p0, bloomC, 4.2)
+                drawWorldLine(list, view, p0, p1, coreC, 2.0)
+                drawWorldLine(list, view, p1, p2, coreC, 2.0)
+                drawWorldLine(list, view, p2, p3, coreC, 2.0)
+                drawWorldLine(list, view, p3, p0, coreC, 2.0)
+
+                local ri = r * 0.52
+                local q0 = { x = maneuver.pos.x,      y = maneuver.pos.y + ri, z = z }
+                local q1 = { x = maneuver.pos.x + ri, y = maneuver.pos.y,      z = z }
+                local q2 = { x = maneuver.pos.x,      y = maneuver.pos.y - ri, z = z }
+                local q3 = { x = maneuver.pos.x - ri, y = maneuver.pos.y,      z = z }
+                local innerC = abgr(coreRgb, a * 0.65 * pulse)
+                drawWorldLine(list, view, q0, q1, innerC, 1.4)
+                drawWorldLine(list, view, q1, q2, innerC, 1.4)
+                drawWorldLine(list, view, q2, q3, innerC, 1.4)
+                drawWorldLine(list, view, q3, q0, innerC, 1.4)
+            end
+        end
+    elseif maneuver.kind == "portal" then
+        if iconScale > 0.02 then
+            local occMult = evalPointOccMult(maneuver.s, maneuver.idx, occMap, cfg)
+            local a = effAlpha * occMult
+            if a > 0.015 then
+                local halfW = (isDriving and 1.15 or 0.44) * iconScale
+                local sweep = (isDriving and 1.50 or 0.50) * iconScale
+                local depth = (isDriving and 0.52 or 0.18) * iconScale
+                local step = isDriving and 2.2 or 0.72
+                local fx, fy = maneuver.tx or 0.0, maneuver.ty or 1.0
+                local fl = math.sqrt(fx * fx + fy * fy)
+                if fl < 1e-4 then fx, fy = 0.0, 1.0 else fx, fy = fx / fl, fy / fl end
+                local wave = (tNow * 1.9) % 1.0
+                for k = 0, 2 do
+                    local off = (k - 1.2) * step
+                    local pose = {
+                        x = maneuver.pos.x + fx * off,
+                        y = maneuver.pos.y + fy * off,
+                        z = maneuver.pos.z,
+                        tx = fx, ty = fy,
+                    }
+                    local slot = k / 2.0
+                    local dW = math.abs(wave - slot)
+                    if dW > 0.5 then dW = 1.0 - dW end
+                    local crest = math.exp(-((dW / 0.26) ^ 2))
+                    chevronGeom.samples = nil
+                    chevronGeom.targetS = 0.0
+                    chevronGeom.fallbackPose = pose
+                    chevronGeom.halfW = halfW
+                    chevronGeom.sweepBack = sweep
+                    chevronGeom.bandDepth = depth
+                    chevronStyle.alpha = a * (0.48 + 0.52 * crest)
+                    drawGroundChevron(list, view, chevronGeom, chevronStyle)
+                end
+            end
+        end
+    else
+        drawTurnChevronsAt(maneuver, effAlpha, false)
+        if isDriving and cfg.driving.showChainedHint and chainedNext and chainedNext.kind == "turn" then
+            drawTurnChevronsAt(chainedNext, effAlpha * 0.55, true)
+        end
+    end
+
+    if textScale > 0.02 then
+        local occMult = evalPointOccMult(maneuver.s, maneuver.idx, occMap, cfg)
+        local txtA = effAlpha * occMult
+        if txtA > 0.02 then
+            local tagPt = {
+                x = maneuver.pos.x,
+                y = maneuver.pos.y,
+                z = maneuver.pos.z + zLift + (isDriving and 0.42 or 0.26),
+            }
+            local sx, sy, _, onScreen = World.project(view, tagPt)
+            if sx and onScreen then
+                local uiScale = math.max(0.75, view.h / 1440.0)
+                local baseFont = getBaseFontSize()
+                local fontSize = baseFont * (isDriving and 1.05 or 0.92) * uiScale * textScale
+                local label = formatDistance(maneuver.s)
+                local textW = estimateTextWidth(label, fontSize)
+                local coreCol = abgr(coreRgb, txtA * 0.94)
+                local shadowCol = abgr({ 5, 9, 14 }, txtA * 0.84)
+                local tx = sx - textW * 0.5
+                local ty = sy - fontSize * 0.9
+                drawShadowText(list, tx, ty, label, coreCol, txtA * 0.86, fontSize)
+
+                local elevDz = (maneuver.kind == "portal" and maneuver.mappinDz) or (playerPos and (maneuver.pos.z - playerPos.z) or 0.0)
+                local elevThresh = maneuver.kind == "portal" and 4.0 or (cfg.walking.elevationThreshold or 2.5)
+                if (not isDriving or maneuver.kind == "portal") and math.abs(elevDz) >= elevThresh then
+                    drawElevationChevron(list, tx - 10.0 * uiScale * math.max(0.7, textScale), ty + fontSize * 0.5, 9.0 * uiScale * math.max(0.7, textScale), elevDz > 0, coreCol, shadowCol)
+                end
+            end
+        end
+    end
+end
+
+local function drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, poly, rgb, coreRgb, effAlpha)
+    local frontPts, backPts = {}, {}
+    local minX, maxX, maxY = 1e9, -1e9, -1e9
+    for i = 1, #poly do
+        local fx = sx + poly[i].u * halfPx
+        local fy = sy - poly[i].v * halfPx
+        frontPts[i] = { x = fx, y = fy }
+        backPts[i]  = { x = fx + bxOff, y = fy + byOff }
+        if fx < minX then minX = fx end
+        if fx > maxX then maxX = fx end
+        if fy > maxY then maxY = fy end
+    end
+
+    fillPolygonSolid(list, backPts, { 6, 10, 16 }, effAlpha * 0.34, 0.0)
+    fillPolygonSolid(list, frontPts, brighten(rgb, 0.06), effAlpha * 0.66, 0.24)
+    local rimW = math.max(1.8, halfPx * 0.052)
+    strokeClosedNeon(list, frontPts, rgb, coreRgb, effAlpha, rimW, 2.7)
+    return minX, maxX, maxY
+end
+
+local function drawFloatingIconCallout(list, view, maneuver, rgb, effAlpha, opts)
+    local chainedNext = opts.chainedNext
+    local isDriving = opts.isDriving
+    local playerPos = opts.playerPos
+    local cfg = opts.cfg
+    local profile = isDriving and cfg.driving or cfg.walking
+    local iconScale = clamp(profile.calloutIconScale == nil and 1.0 or profile.calloutIconScale, 0.0, 3.0)
+    local textScale = clamp(profile.calloutTextScale == nil and 1.0 or profile.calloutTextScale, 0.0, 3.0)
+    if iconScale <= 0.02 and textScale <= 0.02 then return end
+
+    local anchor = {
+        x = maneuver.pos.x,
+        y = maneuver.pos.y,
+        z = maneuver.pos.z + (profile.calloutHeight or (isDriving and 1.85 or 1.05)),
+    }
+
+    local sx, sy, depth, onScreen = World.project(view, anchor)
+    if not sx or not onScreen then return end
+
+    local uiScale = math.max(0.75, view.h / 1440.0)
+    local pxScale = view.h / (2.0 * view.tanHalfFov)
+    local worldHalf = isDriving and 1.32 or 0.40
+    local rawPx = (worldHalf * pxScale) / math.max(2.5, depth)
+    local baseHalfPx = clamp(rawPx, (isDriving and 30.0 or 18.0) * uiScale, (isDriving and 68.0 or 38.0) * uiScale)
+    local halfPx = baseHalfPx * iconScale
+
+    local coreRgb = brighten(rgb, 0.16)
+    local coreCol = abgr(coreRgb, effAlpha * 0.98)
+    local shadowCol = abgr({ 5, 9, 14 }, effAlpha * 0.84)
+
+    local minX, maxX, maxY = sx - 16.0 * uiScale, sx + 16.0 * uiScale, sy
+    if iconScale > 0.02 then
+        local bevelPx = clamp(halfPx * 0.06, 1.5, 4.0)
+        local bxOff = (maneuver.dir == "right" and -1.0 or 1.0) * bevelPx
+        local byOff = bevelPx * 0.85
+
+        if maneuver.kind == "dest" then
+            minX, maxX, maxY = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, buildDiamondPoly(0.62), rgb, coreRgb, effAlpha)
+        elseif maneuver.kind == "portal" then
+            local l1, r1, b1 = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, buildPortalChevronPoly(-0.22, 1.08), rgb, coreRgb, effAlpha * 0.72)
+            local l2, r2, b2 = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, buildPortalChevronPoly( 0.24, 1.08), rgb, coreRgb, effAlpha)
+            minX, maxX, maxY = math.min(l1, l2), math.max(r1, r2), math.max(b1, b2)
+        else
+            minX, maxX, maxY = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, buildBlockArrowPoly(maneuver), rgb, coreRgb, effAlpha)
+        end
+    end
+
+    local baseFont = getBaseFontSize()
+    local fontSize = baseFont * (isDriving and 1.18 or 1.00) * uiScale * math.max(0.01, textScale)
+    local label = formatDistance(maneuver.s)
+    local textW = textScale > 0.02 and estimateTextWidth(label, fontSize) or 0.0
+
+    if textScale > 0.02 then
+        local textTopY = maxY + 5.0 * uiScale
+        drawShadowText(list, sx - textW * 0.5, textTopY, label, coreCol, effAlpha * 0.88, fontSize)
+
+        local elevDz = (maneuver.kind == "portal" and maneuver.mappinDz) or (playerPos and (maneuver.pos.z - playerPos.z) or 0.0)
+        local elevThresh = maneuver.kind == "portal" and 4.0 or (cfg.walking.elevationThreshold or 2.5)
+        if (not isDriving or maneuver.kind == "portal") and math.abs(elevDz) >= elevThresh then
+            drawElevationChevron(list, sx - textW * 0.5 - 11.0 * uiScale * math.max(0.7, textScale), textTopY + fontSize * 0.5, 9.5 * uiScale * math.max(0.7, textScale), elevDz > 0, coreCol, shadowCol)
+        end
+    end
+
+    if iconScale > 0.02 and isDriving and cfg.driving.showChainedHint and chainedNext and chainedNext.kind == "turn" then
+        local secHalfPx = clamp(halfPx * 0.44, 13.0 * uiScale, 32.0 * uiScale)
+        local rightEdge = math.max(maxX, sx + textW * 0.5)
+        local secX = rightEdge + secHalfPx * 0.92 + 10.0 * uiScale
+        local secBevel = clamp(secHalfPx * 0.06, 1.0, 2.5)
+        local secBx = (chainedNext.dir == "right" and -1.0 or 1.0) * secBevel
+        local secBy = secBevel * 0.85
+        drawFloatingHoloPoly(list, secX, sy, secHalfPx, secBx, secBy, buildBlockArrowPoly(chainedNext), rgb, coreRgb, effAlpha * 0.58)
+    end
+end
+
+function Callouts.drawTurnCallout(list, view, maneuver, opts)
+    if not opts then return end
+    local alpha = opts.alpha or 0.0
+    if alpha <= 0.02 then return end
+
+    local cfg = opts.cfg
+    local isDriving = opts.isDriving
+    local rgb = opts.rgb
+    local timeSec = opts.timeSec
+    local profile = isDriving and cfg.driving or cfg.walking
+    local steadyLum = clamp(profile.calloutLuminosity == nil and 1.0 or profile.calloutLuminosity, 0.0, 1.60)
+    local pulseLum  = clamp(profile.calloutPulseLuminosity == nil and 1.20 or profile.calloutPulseLuminosity, 0.0, 1.60)
+    local p = clamp(opts.pulseBoost or 0.0, 0.0, 1.0)
+    local urg = clamp(opts.urgency or 0.0, 0.0, 1.0)
+    local expMult = clamp(opts.lumBoost or 1.0, 0.5, 1.65)
+    local lum = (steadyLum + (pulseLum - steadyLum) * p) * expMult
+    -- Lift pulse-only callouts slightly on overspeed approach so sharp turns show early.
+    if urg > 0.05 and steadyLum < 0.02 and pulseLum > 0.05 then
+        lum = math.max(lum, pulseLum * (0.45 + 0.45 * urg) * expMult)
+    end
+    if lum <= 0.005 then return end
+
+    local effAlpha = clamp(alpha * math.min(lum, 1.0), 0.0, 1.0)
+    local drawRgb = rgb
+    if lum > 1.0 then
+        local overdrive = clamp((lum - 1.0) / 0.60, 0.0, 1.0)
+        drawRgb = brighten(rgb, overdrive * 0.55)
+        effAlpha = clamp(effAlpha * (1.0 + overdrive * 0.18), 0.0, 1.0)
+    end
+
+    if profile.calloutStyle == "icon" then
+        if urg > 0.05 and timeSec then
+            local cadenceHz = 2.6 + 5.2 * urg
+            local wave = 0.5 + 0.5 * math.sin(timeSec * cadenceHz * math.pi * 2.0)
+            effAlpha = clamp(effAlpha * (0.76 + 0.32 * wave), 0.0, 1.0)
+        end
+        if effAlpha <= 0.01 then return end
+        drawFloatingIconCallout(list, view, maneuver, drawRgb, effAlpha, opts)
+    else
+        if effAlpha <= 0.01 then return end
+        drawGroundChevronCallout(list, view, maneuver, drawRgb, effAlpha, opts)
+    end
+end
+
+-- Preserves RGB at alpha == 0 so bilinear gradients fade in alpha instead of toward black.
+local function abgrKeepRgb(rgb, alpha01)
+    local a = math.floor(clamp(alpha01, 0.0, 1.0) * 255.0 + 0.5)
+    local r = clamp(math.floor(rgb[1] + 0.5), 0, 255)
+    local g = clamp(math.floor(rgb[2] + 0.5), 0, 255)
+    local b = clamp(math.floor(rgb[3] + 0.5), 0, 255)
+    return a * 0x1000000 + b * 0x10000 + g * 0x100 + r
+end
+
+-- Per-vertex bilinear radial wash using a (1 - r^2)^2 kernel to avoid banding.
+local function drawSoftRimWash(list, cx, washY, maxRx, maxRy, rgb, effAlpha, halfDir)
+    if effAlpha <= 0.005 or not ImGui.ImDrawListAddRectFilledMultiColor then return end
+
+    local peakA = effAlpha * 0.21
+    if peakA <= 0.003 then return end
+
+    local nx = 16
+    local ny = (halfDir == 0) and 8 or 5
+    local yStart, yEnd
+    if halfDir == -1 then
+        -- Bottom visor edge: y0 = washY - maxRy (top, vy=1) .. y1 = washY (bottom, vy=0)
+        yStart = washY - maxRy
+        yEnd   = washY
+    elseif halfDir == 1 then
+        -- Top visor edge: y0 = washY (top, vy=0) .. y1 = washY + maxRy (bottom, vy=1)
+        yStart = washY
+        yEnd   = washY + maxRy
+    else
+        yStart = washY - maxRy
+        yEnd   = washY + maxRy
+    end
+
+    local function evalWeight(ux, vy)
+        local r2 = ux * ux + vy * vy
+        if r2 >= 1.0 then return 0.0 end
+        local k = 1.0 - r2
+        return k * k
+    end
+
+    -- Integer-snapped grid vertices so adjacent MultiColor rects share pixel boundaries without AA seams.
+    local xs, ys = {}, {}
+    local cols = {}
+    local ws = {}
+    for ix = 0, nx do
+        local u = (ix / nx) * 2.0 - 1.0
+        xs[ix] = math.floor(cx + u * maxRx + 0.5)
+    end
+    for iy = 0, ny do
+        local t = iy / ny
+        ys[iy] = math.floor(yStart + (yEnd - yStart) * t + 0.5)
+        local vy
+        if halfDir == -1 then
+            vy = 1.0 - t
+        elseif halfDir == 1 then
+            vy = t
+        else
+            vy = t * 2.0 - 1.0
+        end
+        cols[iy] = {}
+        ws[iy] = {}
+        for ix = 0, nx do
+            local ux = (ix / nx) * 2.0 - 1.0
+            local w = evalWeight(ux, vy)
+            ws[iy][ix] = w
+            cols[iy][ix] = abgrKeepRgb(rgb, peakA * w)
+        end
+    end
+
+    for iy = 0, ny - 1 do
+        local y0, y1 = ys[iy], ys[iy + 1]
+        local rowTop, rowBot = cols[iy], cols[iy + 1]
+        local wTop, wBot = ws[iy], ws[iy + 1]
+        for ix = 0, nx - 1 do
+            if wTop[ix] > 0.001 or wTop[ix + 1] > 0.001 or wBot[ix] > 0.001 or wBot[ix + 1] > 0.001 then
+                ImGui.ImDrawListAddRectFilledMultiColor(
+                    list,
+                    xs[ix], y0, xs[ix + 1], y1,
+                    rowTop[ix], rowTop[ix + 1], rowBot[ix + 1], rowBot[ix]
+                )
+            end
+        end
+    end
+end
+
+-- Cached analytical SDF spans for the U-turn visor indicator.
+-- ImGui AddLine/AddQuadFilled add a 0.5px AA fringe per segment that notches curved strokes;
+-- AddRectFilled emits raw PrimRect quads without AA inset.
+local uTurnCache = {
+    loopScale = nil,
+    loopSpans = nil,
+    rimKey    = nil,
+    rimCols   = nil,
+}
+
+local function abgrKeepRgb3(r, g, b, alpha01)
+    local a = math.floor(clamp(alpha01, 0.0, 1.0) * 255.0 + 0.5)
+    return a * 0x1000000
+         + clamp(math.floor(b + 0.5), 0, 255) * 0x10000
+         + clamp(math.floor(g + 0.5), 0, 255) * 0x100
+         + clamp(math.floor(r + 0.5), 0, 255)
+end
+
+local function sdSegment2D(px, py, ax, ay, bx, by)
+    local pax, pay = px - ax, py - ay
+    local bax, bay = bx - ax, by - ay
+    local denom = bax * bax + bay * bay
+    local h = denom > 1e-8 and clamp((pax * bax + pay * bay) / denom, 0.0, 1.0) or 0.0
+    local dx = pax - bax * h
+    local dy = pay - bay * h
+    return math.sqrt(dx * dx + dy * dy)
+end
+
+local function sdUpperSemicircle2D(px, py, cx, cy, r)
+    local dx, dy = px - cx, py - cy
+    if dy <= 0.0 then
+        return math.abs(math.sqrt(dx * dx + dy * dy) - r)
+    end
+    local ex = math.abs(dx) - r
+    return math.sqrt(ex * ex + dy * dy)
+end
+
+local function sdDownTriangle2D(px, py, tx, yBase, hw, yTip)
+    local qx = math.abs(px - tx)
+    local h = yTip - yBase
+    local qy = py - yBase
+    local dTop = sdSegment2D(qx, qy, 0.0, 0.0, hw, 0.0)
+    local dSide = sdSegment2D(qx, qy, hw, 0.0, 0.0, h)
+    local d = math.min(dTop, dSide)
+    if qy >= 0.0 and qy <= h and qx <= hw * (1.0 - qy / h) then
+        return -d
+    end
+    return d
+end
+
+local function packStrokeComposite(wS, wG, wC, effAlpha, rgb, coreRgb)
+    local aS = wS * effAlpha
+    local aG = wG * effAlpha
+    local aC = wC * effAlpha
+
+    local pr = 6.0 * aS
+    local pg = 10.0 * aS
+    local pb = 14.0 * aS
+    local pa = aS
+
+    local invG = 1.0 - aG
+    pr = rgb[1] * aG + pr * invG
+    pg = rgb[2] * aG + pg * invG
+    pb = rgb[3] * aG + pb * invG
+    pa = aG + pa * invG
+
+    local invC = 1.0 - aC
+    pr = coreRgb[1] * aC + pr * invC
+    pg = coreRgb[2] * aC + pg * invC
+    pb = coreRgb[3] * aC + pb * invC
+    pa = aC + pa * invC
+
+    if pa <= 0.002 then
+        return abgrKeepRgb3(rgb[1], rgb[2], rgb[3], 0.0), false
+    end
+    return abgrKeepRgb3(pr / pa, pg / pa, pb / pa, pa), true
+end
+
+local function getULoopSpans(uiScale)
+    local scaleKey = math.floor(uiScale * 200.0 + 0.5)
+    if uTurnCache.loopScale == scaleKey and uTurnCache.loopSpans then
+        return uTurnCache.loopSpans
+    end
+
+    local r = 17.5 * uiScale
+    local hw = 2.4 * uiScale
+    local archCy = -5.0 * uiScale
+    local leftBotY = 19.0 * uiScale
+    local tipY = 19.5 * uiScale
+    local headW = 9.2 * uiScale
+    local headH = 10.5 * uiScale
+    local headBaseY = tipY - headH
+
+    local pad = math.ceil(5.5 * uiScale)
+    local xMin = math.floor(-r - hw - pad)
+    local xMax = math.ceil(r + headW + pad)
+    local yMin = math.floor(archCy - r - hw - pad)
+    local yMax = math.ceil(tipY + pad)
+
+    local spans = {}
+    local glowSigma = 2.4 * uiScale
+    local shadowBlur = 1.5 * uiScale
+    local coreBlur = 0.65
+
+    for y = yMin, yMax - 1 do
+        local py = y + 0.5
+        local runStart, runEnd = nil, nil
+        local rS, rG, rC = 0.0, 0.0, 0.0
+        for x = xMin, xMax - 1 do
+            local px = x + 0.5
+            local dLeft  = sdSegment2D(px, py, -r, leftBotY, -r, archCy) - hw
+            local dArc   = sdUpperSemicircle2D(px, py, 0.0, archCy, r) - hw
+            local dRight = sdSegment2D(px, py, r, archCy, r, headBaseY + 1.0) - hw
+            local dTri   = sdDownTriangle2D(px, py, r, headBaseY, headW, tipY)
+            local dCore  = math.min(dLeft, dArc, dRight, dTri)
+
+            local wS, wG, wC = 0.0, 0.0, 0.0
+            if dCore <= 5.0 * uiScale then
+                local dShadow = dCore - 1.45 * uiScale
+                wS = 0.68 * (1.0 - smoothstep(-shadowBlur * 0.5, shadowBlur, dShadow))
+                local gT = math.max(0.0, dCore) / glowSigma
+                wG = 0.18 * math.exp(-gT * gT)
+                wC = 0.96 * (1.0 - smoothstep(-coreBlur, coreBlur, dCore))
+            end
+
+            local qS = math.floor(wS * 255.0 + 0.5) / 255.0
+            local qG = math.floor(wG * 255.0 + 0.5) / 255.0
+            local qC = math.floor(wC * 255.0 + 0.5) / 255.0
+            if qS > 0.004 or qG > 0.004 or qC > 0.004 then
+                if runStart and qS == rS and qG == rG and qC == rC and x == runEnd then
+                    runEnd = x + 1
+                else
+                    if runStart then
+                        spans[#spans + 1] = { runStart, runEnd, y, rS, rG, rC }
+                    end
+                    runStart, runEnd = x, x + 1
+                    rS, rG, rC = qS, qG, qC
+                end
+            elseif runStart then
+                spans[#spans + 1] = { runStart, runEnd, y, rS, rG, rC }
+                runStart = nil
+            end
+        end
+        if runStart then
+            spans[#spans + 1] = { runStart, runEnd, y, rS, rG, rC }
+        end
+    end
+
+    uTurnCache.loopScale = scaleKey
+    uTurnCache.loopSpans = spans
+    return spans
+end
+
+local function getRimCols(uiScale, curveSign)
+    local key = math.floor(uiScale * 200.0 + 0.5) * 4 + (curveSign > 0.0 and 1 or 2)
+    if uTurnCache.rimKey == key and uTurnCache.rimCols then
+        return uTurnCache.rimCols
+    end
+
+    local gapX = 48.0 * uiScale
+    local endX = 365.0 * uiScale
+    local baseY = 11.0 * uiScale * (-curveSign)
+    local endY  = 24.0 * uiScale * curveSign
+    local spanX = endX - gapX
+    local dx = 6
+    local glowSigma = 2.4 * uiScale
+    local shadowBlur = 1.4 * uiScale
+    local coreBlur = 0.70
+
+    local cols = {}
+    for _, side in ipairs({ -1.0, 1.0 }) do
+        local xStart = math.floor(side * gapX + 0.5)
+        local xEnd   = math.floor(side * endX + 0.5)
+        local xMin = math.min(xStart, xEnd)
+        local xMax = math.max(xStart, xEnd)
+
+        local function evalW(x, y)
+            local distFromCenter = x * side
+            local u = (distFromCenter - gapX) / spanX
+            if u < -0.02 or u > 1.02 then return 0.0, 0.0, 0.0 end
+            local uc = clamp(u, 0.0, 1.0)
+            local yCurve = baseY + (endY - baseY) * (uc ^ 1.85)
+            local dydu = (endY - baseY) * 1.85 * (math.max(uc, 1e-4) ^ 0.85)
+            local dydx = dydu / spanX
+            local perpDist = math.abs(y - yCurve) / math.sqrt(1.0 + dydx * dydx)
+            local innerAA = smoothstep(-0.8, 2.2, distFromCenter - gapX)
+            local taper = ((1.0 - uc) ^ 1.35) * innerAA
+            if taper <= 0.004 then return 0.0, 0.0, 0.0 end
+            local hw = (1.55 * uiScale) * (1.0 - 0.62 * uc)
+            local dCore = perpDist - hw
+            local dShadow = perpDist - (hw + 1.3 * uiScale)
+            local wS = 0.52 * taper * (1.0 - smoothstep(-shadowBlur * 0.5, shadowBlur, dShadow))
+            local gT = math.max(0.0, dCore) / glowSigma
+            local wG = 0.18 * taper * math.exp(-gT * gT)
+            local wC = 0.86 * taper * (1.0 - smoothstep(-coreBlur, coreBlur, dCore))
+            return wS, wG, wC
+        end
+
+        local x = xMin
+        while x < xMax do
+            local xNext = math.min(xMax, x + dx)
+            local xMid = (x + xNext) * 0.5
+            local uMid = clamp((xMid * side - gapX) / spanX, 0.0, 1.0)
+            local yMid = baseY + (endY - baseY) * (uMid ^ 1.85)
+            local yTop = math.floor(yMid - 4.5 * uiScale)
+            local yBot = math.ceil(yMid + 4.5 * uiScale)
+
+            local rows = {}
+            local anyActive = false
+            for y = yTop, yBot do
+                local lS, lG, lC = evalW(x, y)
+                local rS, rG, rC = evalW(xNext, y)
+                if lS > 0.002 or lG > 0.002 or lC > 0.002 or rS > 0.002 or rG > 0.002 or rC > 0.002 then
+                    anyActive = true
+                end
+                rows[#rows + 1] = { y, lS, lG, lC, rS, rG, rC }
+            end
+            if anyActive then
+                cols[#cols + 1] = { x, xNext, rows }
+            end
+            x = xNext
+        end
+    end
+
+    uTurnCache.rimKey = key
+    uTurnCache.rimCols = cols
+    return cols
+end
+
+function Callouts.drawUTurnIndicator(list, view, opts)
+    if not opts or not view then return end
+    local alpha = opts.alpha or 0.0
+    if alpha <= 0.02 then return end
+    local rgb = opts.rgb
+    local pulseBoost = opts.pulseBoost
+    local timeSec = opts.timeSec
+    local lumBoost = opts.lumBoost
+    local cfg = opts.cfg
+
+    local lum = clamp((cfg and cfg.uTurnLuminosity) == nil and 1.0 or cfg.uTurnLuminosity, 0.0, 1.60)
+    if lum <= 0.01 then return end
+
+    local uiScale = math.max(0.75, view.h / 1440.0)
+    local cx, cy = Config.resolveUTurnPos(cfg, view.w, view.h)
+    local fracY = (view.h > 0) and (cy / view.h) or 0.945
+    local showRim  = (not cfg) or (cfg.uTurnShowRim ~= false)
+    local showGlow = (not cfg) or (cfg.uTurnShowGlow ~= false)
+    local tNow = timeSec or 0.0
+
+    local expMult = clamp(lumBoost or 1.0, 0.5, 1.65)
+    local breathe = 0.84 + 0.16 * math.sin(tNow * (pulseBoost and 5.2 or 2.8))
+    local rawAlpha = alpha * breathe * lum * (1.0 + math.max(0.0, expMult - 1.0) * 0.35)
+    local effAlpha = clamp(rawAlpha, 0.0, 1.0)
+    local glowAlpha = clamp(rawAlpha, 0.0, 1.60)
+    local coreRgb = brighten(rgb, clamp(0.20 + math.max(0.0, expMult - 1.0) * 0.35 + math.max(0.0, lum - 1.0) * 0.45, 0.08, 0.68))
+
+    if showGlow then
+        local washY, halfDir
+        if fracY >= 0.72 then
+            washY, halfDir = view.h, -1
+        elseif fracY <= 0.28 then
+            washY, halfDir = 0.0, 1
+        else
+            washY, halfDir = cy, 0
+        end
+        drawSoftRimWash(list, cx, washY, 480.0 * uiScale, 145.0 * uiScale, rgb, glowAlpha, halfDir)
+    end
+
+    if showRim then
+        local curveSign = (fracY < 0.50) and 1.0 or -1.0
+        local rimCols = getRimCols(uiScale, curveSign)
+        local useMulti = (ImGui.ImDrawListAddRectFilledMultiColor ~= nil)
+        for i = 1, #rimCols do
+            local colData = rimCols[i]
+            local x0, x1, rows = cx + colData[1], cx + colData[2], colData[3]
+            local prevY, prevL, prevR, prevAct
+            for j = 1, #rows do
+                local r = rows[j]
+                local curY = cy + r[1]
+                local colL, actL = packStrokeComposite(r[2], r[3], r[4], effAlpha, rgb, coreRgb)
+                local colR, actR = packStrokeComposite(r[5], r[6], r[7], effAlpha, rgb, coreRgb)
+                local act = actL or actR
+                if j > 1 and (act or prevAct) then
+                    if useMulti then
+                        ImGui.ImDrawListAddRectFilledMultiColor(list, x0, prevY, x1, curY, prevL, prevR, colR, colL)
+                    else
+                        ImGui.ImDrawListAddRectFilled(list, x0, prevY, x1, curY, prevL, 0.0)
+                    end
+                end
+                prevY, prevL, prevR, prevAct = curY, colL, colR, act
+            end
+        end
+    end
+
+    local loopSpans = getULoopSpans(uiScale)
+    for i = 1, #loopSpans do
+        local s = loopSpans[i]
+        local col, act = packStrokeComposite(s[4], s[5], s[6], effAlpha, rgb, coreRgb)
+        if act then
+            local y = cy + s[3]
+            ImGui.ImDrawListAddRectFilled(list, cx + s[1], y, cx + s[2], y + 1, col, 0.0)
+        end
+    end
+end
+
+return Callouts

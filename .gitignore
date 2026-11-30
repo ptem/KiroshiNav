@@ -1,0 +1,20 @@
+# Local agent workspace (rules, skills, plans)
+.agents/
+
+# CET runtime state & logs
+config.json
+profiles.json
+db.sqlite3
+*.log
+
+# Build / release outputs
+dist/
+*.zip
+
+# Python / editor / OS junk
+__pycache__/
+*.pyc
+.DS_Store
+*.swp
+*.swo
+*~

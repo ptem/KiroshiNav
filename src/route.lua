@@ -1,0 +1,2066 @@
+local Config = require("config")
+local World = require("world")
+
+local Route = {}
+
+Route.MARKER_CATEGORIES = {
+    { key = "quest",      label = "Quests & Story",              tip = "Main jobs, side jobs, and quest objectives." },
+    { key = "gig",        label = "Gigs, Fixers & Cyberpsychos", tip = "Fixer gigs, vehicle contracts, and Cyberpsycho sightings." },
+    { key = "ncpd",       label = "NCPD Scanner Hustles",        tip = "Assaults in progress, reported crimes, and suspected organized crime." },
+    { key = "waypoint",   label = "Custom Waypoint",             tip = "Player-placed custom map pins (white target bullseye in 3D, cyan on minimap)." },
+    { key = "fastTravel", label = "Fast Travel Dataterms",       tip = "Fast travel terminal beacons." },
+    { key = "metro",      label = "NCART Metro Stations",        tip = "NCART metro station entrances." },
+    { key = "relic",      label = "Relic Terminals",             tip = "Phantom Liberty Militech / Relic data terminals." },
+    { key = "service",    label = "Shops, Ripperdocs & Services", tip = "Vendors, ripperdocs, drop points, apartments, tarot, and vehicles for purchase." },
+    { key = "other",      label = "Other / Fallback",            tip = "Any unrecognized or modded map marker." },
+}
+
+local CATEGORY_LABELS = {}
+for _, entry in ipairs(Route.MARKER_CATEGORIES) do
+    CATEGORY_LABELS[entry.key] = entry.label
+end
+
+function Route.categoryLabel(cat)
+    return CATEGORY_LABELS[cat] or tostring(cat or "Other")
+end
+
+local LEGACY_STATE_TO_CAT = {
+    Quest = "quest",
+    Story = "quest",
+    QuestUntracked = "quest",
+    QuestComplete = "quest",
+    Gigs = "gig",
+    Fixer = "gig",
+    Crime = "ncpd",
+    NCPD = "ncpd",
+    MinorActivity = "ncpd",
+    POI = "waypoint",
+    FastTravel = "fastTravel",
+    FastTravelMetro = "metro",
+    Relic = "relic",
+    ServicePoint = "service",
+    Apartment = "service",
+    InteractionDefault = "service",
+    Default = "other",
+}
+
+local function dist2D(a, b)
+    local dx = b.x - a.x
+    local dy = b.y - a.y
+    return math.sqrt(dx * dx + dy * dy)
+end
+
+local function dist3D(a, b)
+    local dx = b.x - a.x
+    local dy = b.y - a.y
+    local dz = b.z - a.z
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+local function matchAny(haystack, needles)
+    for i = 1, #needles do
+        if string.find(haystack, needles[i], 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local NCPD_VARIANTS = {
+    "GangWatch", "HiddenStash", "Outpost", "SmugglersDen",
+    "MinorActivity", "FailedCrossing", "NCPD", "Crime", "Assault",
+}
+local GIG_VARIANTS = {
+    "Gig", "Bounty", "ClientInDistress", "Retrieving", "Sabotage",
+    "Thievery", "SOS", "HuntForPsycho", "Fixer", "Courier", "Contract",
+}
+local SERVICE_VARIANTS = {
+    "ServicePoint", "Ripperdoc", "Gunsmith", "Melee", "Clothes", "Netrunner",
+    "MedPoint", "Food", "Junk", "DropPoint", "Apartment", "Tarot",
+    "Bar", "Joytoy", "ForPurchase", "Vehicle",
+}
+local QUEST_VARIANTS = {
+    "DefaultQuest", "ExclamationMark", "Quest", "Story", "ImportantInteraction",
+}
+
+-- Checks specific mappin variants before WidgetState() so NCPD scanner hustles
+-- (which share the Quest track slot) are not classified as Quests.
+-- Returns: categoryKey, rawVariantStr, rawWidgetStateStr
+local function resolveMappinCategory(mappin, fallbackState, kind)
+    local rawVariant = ""
+    local rawWidgetState = ""
+
+    if IsDefined(mappin) then
+        pcall(function()
+            local variant = mappin:GetVariant()
+            if variant then
+                rawVariant = tostring(variant)
+                local group = MappinUtils.GetMappinsGroup(variant)
+                if IsDefined(group) then
+                    local ws = NameToString(group:WidgetState())
+                    if ws and ws ~= "" and ws ~= "None" then
+                        rawWidgetState = ws
+                    end
+                end
+            end
+        end)
+    end
+
+    if rawVariant ~= "" then
+        if matchAny(rawVariant, { "NCART", "Metro" }) then
+            return "metro", rawVariant, rawWidgetState
+        elseif matchAny(rawVariant, { "RelicDevice", "Relic" }) then
+            return "relic", rawVariant, rawWidgetState
+        elseif matchAny(rawVariant, NCPD_VARIANTS) then
+            return "ncpd", rawVariant, rawWidgetState
+        elseif string.find(rawVariant, "CustomPosition", 1, true) then
+            return "waypoint", rawVariant, rawWidgetState
+        elseif string.find(rawVariant, "FastTravel", 1, true) then
+            return "fastTravel", rawVariant, rawWidgetState
+        elseif matchAny(rawVariant, GIG_VARIANTS) then
+            return "gig", rawVariant, rawWidgetState
+        elseif matchAny(rawVariant, SERVICE_VARIANTS) then
+            return "service", rawVariant, rawWidgetState
+        end
+    end
+
+    if rawWidgetState ~= "" then
+        local mapped = LEGACY_STATE_TO_CAT[rawWidgetState]
+        if mapped and mapped ~= "other" then
+            return mapped, rawVariant, rawWidgetState
+        end
+    end
+
+    if rawVariant ~= "" and matchAny(rawVariant, QUEST_VARIANTS) then
+        return "quest", rawVariant, rawWidgetState
+    end
+
+    if fallbackState and fallbackState ~= "" and fallbackState ~= "None" then
+        local mapped = LEGACY_STATE_TO_CAT[fallbackState]
+        if mapped and mapped ~= "other" then
+            return mapped, rawVariant, rawWidgetState
+        end
+    end
+
+    if kind == "poi" then
+        return "waypoint", rawVariant, rawWidgetState
+    elseif kind == "quest" then
+        return "quest", rawVariant, rawWidgetState
+    end
+    return "other", rawVariant, rawWidgetState
+end
+
+function Route.colorForState(stateName, cfg)
+    if not cfg.followMinimapColor then
+        return cfg.customColor
+    end
+    local cat = LEGACY_STATE_TO_CAT[stateName] or stateName
+    local palette = cfg.markerColors or Config.DEFAULTS.markerColors
+    local col = palette and palette[cat]
+    if col then return col end
+    local defPalette = Config.DEFAULTS.markerColors
+    return (defPalette and (defPalette[cat] or defPalette.other)) or { 96, 220, 245 }
+end
+
+-- Reads GPS points from MinimapContainerController, or returns mappin-only metadata
+-- (hasGpsPath = false) when a tracked waypoint has no road path.
+function Route.readRaw(cfg)
+    if not InWorldNavigation then
+        return nil, "Missing dependency: In-World Navigation (in_world_navigation.dll)"
+    end
+    local ok, result = pcall(function()
+        local iwn = InWorldNavigation.GetInstance()
+        if not IsDefined(iwn) then return nil end
+        local mmcc = iwn.mmcc
+        if not IsDefined(mmcc) then return nil end
+
+        local poiMappin = mmcc:GetPOIMappin()
+        local questMappin = mmcc:GetQuestMappin()
+        local hasPoiPin = IsDefined(poiMappin)
+        local hasQuestPin = IsDefined(questMappin)
+        local poiPts = hasPoiPin and mmcc.poiPoints or nil
+        local questPts = hasQuestPin and mmcc.questPoints or nil
+
+        local hasPoiPath = poiPts ~= nil and #poiPts >= 2
+        local hasQuestPath = questPts ~= nil and #questPts >= 2
+
+        local chosenPts, kind, mappin, fallback
+        if cfg.prioritizePoi and (hasPoiPath or (hasPoiPin and not hasQuestPath)) then
+            chosenPts = poiPts
+            kind = "poi"
+            mappin = poiMappin
+            fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
+        elseif hasQuestPath or (hasQuestPin and not hasPoiPath) then
+            chosenPts = questPts
+            kind = "quest"
+            mappin = questMappin
+            fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
+        elseif hasPoiPath or hasPoiPin then
+            chosenPts = poiPts
+            kind = "poi"
+            mappin = poiMappin
+            fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
+        else
+            return nil
+        end
+
+        local pts = {}
+        if chosenPts and #chosenPts >= 2 then
+            for i = 1, #chosenPts do
+                local p = chosenPts[i]
+                pts[i] = { x = p.x, y = p.y, z = p.z }
+            end
+        end
+
+        local category, rawVariant, rawWidgetState = resolveMappinCategory(mappin, fallback, kind)
+
+        local mappinPos = nil
+        if IsDefined(mappin) then
+            local okPos, mp = pcall(function() return mappin:GetWorldPosition() end)
+            if okPos and mp then
+                mappinPos = { x = mp.x, y = mp.y, z = mp.z }
+            end
+        end
+
+        local hasGpsPath = (#pts >= 2)
+        if not hasGpsPath and not mappinPos then
+            return nil
+        end
+
+        return {
+            points = pts,
+            hasGpsPath = hasGpsPath,
+            kind = kind,
+            state = category,
+            rawVariant = rawVariant,
+            rawWidgetState = rawWidgetState,
+            color = Route.colorForState(category, cfg),
+            mappinPos = mappinPos,
+            mappinHint = rawVariant,
+        }
+    end)
+
+    if not ok then
+        return nil, result
+    end
+    return result, nil
+end
+
+-- Anchors polyline start to playerPos and skips out-and-back GPS spurs when a later segment
+-- returns close horizontally, on the same level (|dZ| < 1.8m), with clear Static LOS.
+local function anchorToPlayer(pts, playerPos, isDriving, queries, allowShortcut)
+    if #pts < 2 or not playerPos then return pts end
+
+    local maxSearchArc = isDriving and 65.0 or 35.0
+    local shortcutRadius = isDriving and 9.0 or 4.8
+    local shortcutSq = shortcutRadius * shortcutRadius
+    local maxAnchorSq = 22.0 * 22.0
+
+    local bestIdx = 1
+    local bestT = 0.0
+    local bestDistSq = math.huge
+    local bestScoreSq = math.huge
+    local bestAbsDz = math.huge
+
+    local shortcutIdx = nil
+    local shortcutT = 0.0
+    local shortcutPt = nil
+
+    local cumArc = 0.0
+    local searchLimit = #pts - 1
+
+    for i = 1, searchLimit do
+        local a, b = pts[i], pts[i + 1]
+        local vx, vy = b.x - a.x, b.y - a.y
+        local lenSq = vx * vx + vy * vy
+        local t = 0.0
+        if lenSq > 1e-4 then
+            t = ((playerPos.x - a.x) * vx + (playerPos.y - a.y) * vy) / lenSq
+            if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
+        end
+        local px = a.x + vx * t
+        local py = a.y + vy * t
+        local pz = a.z + (b.z - a.z) * t
+        local dx = playerPos.x - px
+        local dy = playerPos.y - py
+        local dz = playerPos.z - pz
+        local dSq = dx * dx + dy * dy
+        local scoreSq = dSq + dz * dz * 9.0
+
+        if scoreSq < bestScoreSq then
+            bestScoreSq = scoreSq
+            bestDistSq = dSq
+            bestAbsDz = math.abs(dz)
+            bestIdx = i
+            bestT = t
+        end
+
+        -- Skip out-and-back spur if a later segment loops back beside V.
+        local detourExcess = isDriving and 8.0 or 4.5
+        if (allowShortcut ~= false) and cumArc <= maxSearchArc and i >= 2 and dSq <= shortcutSq and cumArc > (math.sqrt(dSq) + detourExcess) and math.abs(pz - playerPos.z) < 1.8 then
+            local pFrom = { x = playerPos.x, y = playerPos.y, z = playerPos.z + 1.0 }
+            local pTo = { x = px, y = py, z = pz + 1.0 }
+            if World.hasClearLOS(pFrom, pTo, queries) then
+                shortcutIdx = i
+                shortcutT = t
+                shortcutPt = { x = px, y = py, z = pz }
+            end
+        end
+
+        cumArc = cumArc + dist3D(a, b)
+        if cumArc > maxSearchArc and bestDistSq <= maxAnchorSq and bestAbsDz <= 2.2 then break end
+    end
+
+    local useIdx, useT, startPt
+    if shortcutIdx then
+        useIdx = shortcutIdx
+        useT = shortcutT
+        startPt = shortcutPt
+    elseif bestDistSq <= maxAnchorSq then
+        useIdx = bestIdx
+        useT = bestT
+        local a, b = pts[useIdx], pts[useIdx + 1]
+        startPt = {
+            x = a.x + (b.x - a.x) * useT,
+            y = a.y + (b.y - a.y) * useT,
+            z = a.z + (b.z - a.z) * useT,
+        }
+    else
+        return pts
+    end
+
+    local out = { startPt }
+    for i = useIdx + 1, #pts do
+        if dist3D(out[#out], pts[i]) > 0.35 then
+            out[#out + 1] = pts[i]
+        end
+    end
+
+    -- Drop near-player backtrack micro-kinks (< 3m).
+    if #out >= 3 then
+        local d12 = dist2D(out[1], out[2])
+        if d12 < 3.2 then
+            local ax, ay = out[2].x - out[1].x, out[2].y - out[1].y
+            local bx, by = out[3].x - out[2].x, out[3].y - out[2].y
+            local la = math.sqrt(ax * ax + ay * ay)
+            local lb = math.sqrt(bx * bx + by * by)
+            if la > 1e-3 and lb > 1e-3 then
+                local dot = (ax * bx + ay * by) / (la * lb)
+                if dot < -0.25 then
+                    table.remove(out, 2)
+                end
+            end
+        end
+    end
+
+    return out
+end
+
+local function simplifyPolyline(pts, minStep)
+    if #pts <= 2 then return pts end
+    local out = { pts[1] }
+    for i = 2, #pts - 1 do
+        local prev = out[#out]
+        local curr = pts[i]
+        local nextPt = pts[i + 1]
+        local dPrev = dist3D(prev, curr)
+        if dPrev >= minStep then
+            local ax, ay = curr.x - prev.x, curr.y - prev.y
+            local bx, by = nextPt.x - curr.x, nextPt.y - curr.y
+            local la = math.sqrt(ax * ax + ay * ay)
+            local lb = math.sqrt(bx * bx + by * by)
+            local dz = math.abs(curr.z - prev.z)
+            if la > 1e-3 and lb > 1e-3 then
+                local cosAng = (ax * bx + ay * by) / (la * lb)
+                if cosAng < 0.996 or dPrev > 8.0 or dz > 0.6 then
+                    out[#out + 1] = curr
+                end
+            else
+                out[#out + 1] = curr
+            end
+        end
+    end
+    out[#out + 1] = pts[#pts]
+    return out
+end
+
+local function perpDist3D(p, a, b)
+    local vx, vy, vz = b.x - a.x, b.y - a.y, b.z - a.z
+    local lenSq = vx * vx + vy * vy + vz * vz
+    local t = 0.0
+    if lenSq > 1e-6 then
+        t = ((p.x - a.x) * vx + (p.y - a.y) * vy + (p.z - a.z) * vz) / lenSq
+        if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
+    end
+    local dx = p.x - (a.x + vx * t)
+    local dy = p.y - (a.y + vy * t)
+    -- Weight Z by 5.5 so Douglas-Peucker preserves hill crests, ramps, and stairs.
+    local dz = (p.z - (a.z + vz * t)) * 5.5
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+local function dpSimplifyRange(pts, lo, hi, eps, keep)
+    if hi <= lo + 1 then return end
+    local maxD = -1.0
+    local maxIdx = -1
+    local a, b = pts[lo], pts[hi]
+    for i = lo + 1, hi - 1 do
+        local d = perpDist3D(pts[i], a, b)
+        if d > maxD then
+            maxD = d
+            maxIdx = i
+        end
+    end
+    if maxD > eps and maxIdx > lo then
+        keep[maxIdx] = true
+        dpSimplifyRange(pts, lo, maxIdx, eps, keep)
+        dpSimplifyRange(pts, maxIdx, hi, eps, keep)
+    end
+end
+
+local function dpSimplify(pts, eps)
+    if #pts <= 2 then return pts end
+    local keep = { [1] = true, [#pts] = true }
+    dpSimplifyRange(pts, 1, #pts, eps, keep)
+    local out = {}
+    for i = 1, #pts do
+        if keep[i] then
+            out[#out + 1] = pts[i]
+        end
+    end
+    return out
+end
+
+-- Subdivides long sparse chords (>= 18m) with a chord-weighted cubic Hermite curve when
+-- neighboring segments curve in the same direction (2..38 deg), keeping sharp corners (> 38 deg) straight.
+local function subdivideSparseCurves(pts)
+    local n = #pts
+    if n < 3 then return pts end
+
+    local function segDir2D(a, b)
+        local dx, dy = b.x - a.x, b.y - a.y
+        local len = math.sqrt(dx * dx + dy * dy)
+        if len < 1e-4 then return nil, nil, 0.0 end
+        return dx / len, dy / len, len
+    end
+
+    local function signedBendDeg(ax, ay, bx, by)
+        local dot = ax * bx + ay * by
+        if dot < -1.0 then dot = -1.0 elseif dot > 1.0 then dot = 1.0 end
+        local cross = ax * by - ay * bx
+        return math.deg(math.atan2(cross, dot))
+    end
+
+    local out = { pts[1] }
+    for i = 1, n - 1 do
+        local pA, pB = pts[i], pts[i + 1]
+        local ux, uy, L = segDir2D(pA, pB)
+        local curved = false
+
+        if ux and L >= 18.0 then
+            local pPrev = i > 1 and pts[i - 1] or nil
+            local pNext = (i + 1) < n and pts[i + 2] or nil
+            local px, py, lPrev = nil, nil, 0.0
+            local nx, ny, lNext = nil, nil, 0.0
+            if pPrev then px, py, lPrev = segDir2D(pPrev, pA) end
+            if pNext then nx, ny, lNext = segDir2D(pB, pNext) end
+
+            local angA = px and signedBendDeg(px, py, ux, uy) or 0.0
+            local angB = nx and signedBendDeg(ux, uy, nx, ny) or 0.0
+            local useA = (px ~= nil and math.abs(angA) >= 2.0 and math.abs(angA) <= 38.0)
+            local useB = (nx ~= nil and math.abs(angB) >= 2.0 and math.abs(angB) <= 38.0)
+
+            if useA and useB and (angA * angB < 0.0) then
+                useA = false
+                useB = false
+            end
+
+            if useA or useB then
+                -- Inverse chord-length weighting approximates circular arcs under uneven node spacing.
+                local tAx, tAy = ux, uy
+                if useA then
+                    local wPrev = L / (lPrev + L)
+                    local wCurr = lPrev / (lPrev + L)
+                    local tx = px * wPrev + ux * wCurr
+                    local ty = py * wPrev + uy * wCurr
+                    local tl = math.sqrt(tx * tx + ty * ty)
+                    if tl > 1e-4 then tAx, tAy = tx / tl, ty / tl end
+                end
+
+                local tBx, tBy = ux, uy
+                if useB then
+                    local wNext = L / (lNext + L)
+                    local wCurr = lNext / (lNext + L)
+                    local tx = nx * wNext + ux * wCurr
+                    local ty = ny * wNext + uy * wCurr
+                    local tl = math.sqrt(tx * tx + ty * ty)
+                    if tl > 1e-4 then tBx, tBy = tx / tl, ty / tl end
+                end
+
+                local steps = math.max(3, math.min(16, math.floor(L / 6.0 + 0.5)))
+                local maxLat = math.min(L * 0.12, 6.0)
+                local normX, normY = -uy, ux
+                for s = 1, steps - 1 do
+                    local t = s / steps
+                    local t2 = t * t
+                    local t3 = t2 * t
+                    local h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+                    local h10 = t3 - 2.0 * t2 + t
+                    local h01 = -2.0 * t3 + 3.0 * t2
+                    local h11 = t3 - t2
+                    local hx = h00 * pA.x + h10 * (tAx * L) + h01 * pB.x + h11 * (tBx * L)
+                    local hy = h00 * pA.y + h10 * (tAy * L) + h01 * pB.y + h11 * (tBy * L)
+                    local cx = pA.x + (pB.x - pA.x) * t
+                    local cy = pA.y + (pB.y - pA.y) * t
+                    local lat = (hx - cx) * normX + (hy - cy) * normY
+                    if math.abs(lat) > maxLat then
+                        local scale = maxLat / math.abs(lat)
+                        hx = cx + (hx - cx) * scale
+                        hy = cy + (hy - cy) * scale
+                    end
+                    out[#out + 1] = {
+                        x = hx,
+                        y = hy,
+                        z = pA.z + (pB.z - pA.z) * t,
+                    }
+                end
+                curved = true
+            end
+        end
+
+        out[#out + 1] = pB
+    end
+    return out
+end
+
+local function projectPointToSeg(p, u, v)
+    local vx, vy = v.x - u.x, v.y - u.y
+    local lenSq = vx * vx + vy * vy
+    local t = 0.0
+    if lenSq > 1e-4 then
+        t = ((p.x - u.x) * vx + (p.y - u.y) * vy) / lenSq
+        if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
+    end
+    local proj = {
+        x = u.x + vx * t,
+        y = u.y + vy * t,
+        z = u.z + (v.z - u.z) * t,
+    }
+    return proj, dist2D(p, proj), t
+end
+
+-- Removes 180-deg GPS backtrack spikes while keeping real hairpins/stairs (guarded by Static LOS).
+local function pruneBacktrackSpurs(pts, isDriving, queries)
+    if #pts < 3 then return pts end
+    local maxSep = isDriving and 3.5 or 2.5
+    local maxDz = 1.2
+    local curr = pts
+
+    for _ = 1, 12 do
+        if #curr < 3 then break end
+        local changed = false
+        local i = 2
+        while i <= #curr - 1 do
+            local a, b, c = curr[i - 1], curr[i], curr[i + 1]
+            local ax, ay = b.x - a.x, b.y - a.y
+            local bx, by = c.x - b.x, c.y - b.y
+            local la = math.sqrt(ax * ax + ay * ay)
+            local lb = math.sqrt(bx * bx + by * by)
+
+            local pruned = false
+            if la > 0.25 and lb > 0.25 then
+                local dot = (ax * bx + ay * by) / (la * lb)
+                if dot < -0.85 then
+                    local projA, sepA = projectPointToSeg(a, b, c)
+                    local projC, sepC = projectPointToSeg(c, a, b)
+
+                    if sepA <= maxSep and math.abs(a.z - projA.z) <= maxDz and sepA <= sepC then
+                        local pFrom = { x = a.x, y = a.y, z = a.z + 1.0 }
+                        local pTo = { x = projA.x, y = projA.y, z = projA.z + 1.0 }
+                        if World.hasClearLOS(pFrom, pTo, queries) then
+                            if dist2D(a, projA) < 0.8 then
+                                table.remove(curr, i)
+                            else
+                                curr[i] = projA
+                            end
+                            pruned = true
+                        end
+                    elseif sepC <= maxSep and math.abs(c.z - projC.z) <= maxDz then
+                        local pFrom = { x = c.x, y = c.y, z = c.z + 1.0 }
+                        local pTo = { x = projC.x, y = projC.y, z = projC.z + 1.0 }
+                        if World.hasClearLOS(pFrom, pTo, queries) then
+                            if dist2D(c, projC) < 0.8 then
+                                table.remove(curr, i)
+                            else
+                                curr[i] = projC
+                            end
+                            pruned = true
+                        end
+                    end
+                end
+            end
+
+            if pruned then
+                changed = true
+                -- Merge near-zero residual vertices so the next pass sees the root fold.
+                if i <= #curr and i > 1 and dist3D(curr[i - 1], curr[i]) < 0.5 then
+                    table.remove(curr, i)
+                end
+                if i < #curr and dist3D(curr[i], curr[i + 1]) < 0.5 then
+                    table.remove(curr, i + 1)
+                end
+                i = math.max(2, i - 1)
+            else
+                i = i + 1
+            end
+        end
+        if not changed then break end
+    end
+
+    return curr
+end
+
+-- Collapses narrow multi-vertex detour loops when an earlier vertex projects onto a later segment
+-- on the same level with clear Static LOS.
+local function pruneDetourLoops(pts, isDriving, queries)
+    if #pts < 4 then return pts end
+    local maxClose = isDriving and 3.5 or 2.4
+    local maxDz = 1.0
+    local maxArcWindow = isDriving and 45.0 or 26.0
+    local curr = pts
+
+    for _ = 1, 6 do
+        if #curr < 4 then break end
+        local changed = false
+        local i = 1
+        while i <= #curr - 3 do
+            local a = curr[i]
+            local arc = dist3D(a, curr[i + 1])
+            local collapsed = false
+
+            for j = i + 2, #curr - 1 do
+                local u, v = curr[j], curr[j + 1]
+                local segLen = dist3D(u, v)
+                local proj, sep, t = projectPointToSeg(a, u, v)
+                local arcToProj = arc + segLen * t
+
+                if sep <= maxClose
+                    and math.abs(a.z - proj.z) <= maxDz
+                    and arcToProj > (sep * 2.5 + 3.0) then
+                    local pFrom = { x = a.x, y = a.y, z = a.z + 1.0 }
+                    local pTo = { x = proj.x, y = proj.y, z = proj.z + 1.0 }
+                    if World.hasClearLOS(pFrom, pTo, queries) then
+                        local nextPts = {}
+                        for k = 1, i do nextPts[#nextPts + 1] = curr[k] end
+                        if dist3D(a, proj) > 0.35 and dist3D(proj, v) > 0.35 then
+                            nextPts[#nextPts + 1] = proj
+                        end
+                        for k = j + 1, #curr do nextPts[#nextPts + 1] = curr[k] end
+                        curr = nextPts
+                        collapsed = true
+                        changed = true
+                        break
+                    end
+                end
+
+                arc = arc + segLen
+                if arc > maxArcWindow then break end
+            end
+
+            if not collapsed then
+                i = i + 1
+            end
+        end
+        if not changed then break end
+    end
+
+    return curr
+end
+
+-- Clips polyline to maxDist; returns (clippedPts, totalLength, wasClipped).
+local function clipPolyline(pts, maxDist)
+    local total = 0.0
+    for i = 1, #pts - 1 do
+        total = total + dist3D(pts[i], pts[i + 1])
+    end
+
+    local out = { { x = pts[1].x, y = pts[1].y, z = pts[1].z } }
+    local acc = 0.0
+    local wasClipped = false
+    for i = 1, #pts - 1 do
+        local a, b = pts[i], pts[i + 1]
+        local seg = dist3D(a, b)
+        if seg > 1e-4 then
+            if acc + seg >= maxDist then
+                local t = (maxDist - acc) / seg
+                out[#out + 1] = {
+                    x = a.x + (b.x - a.x) * t,
+                    y = a.y + (b.y - a.y) * t,
+                    z = a.z + (b.z - a.z) * t,
+                }
+                wasClipped = true
+                break
+            else
+                acc = acc + seg
+                out[#out + 1] = { x = b.x, y = b.y, z = b.z }
+            end
+        end
+    end
+    return out, total, wasClipped
+end
+
+local function resampleUniform(pts, step)
+    if #pts < 2 then return pts end
+    local out = { { x = pts[1].x, y = pts[1].y, z = pts[1].z } }
+    local carry = 0.0
+
+    for i = 1, #pts - 1 do
+        local a, b = pts[i], pts[i + 1]
+        local seg = dist3D(a, b)
+        if seg > 1e-4 then
+            local pos = step - carry
+            while pos <= seg do
+                local t = pos / seg
+                out[#out + 1] = {
+                    x = a.x + (b.x - a.x) * t,
+                    y = a.y + (b.y - a.y) * t,
+                    z = a.z + (b.z - a.z) * t,
+                }
+                pos = pos + step
+            end
+            carry = seg - (pos - step)
+        end
+    end
+
+    local last = pts[#pts]
+    if dist3D(out[#out], last) > step * 0.25 then
+        out[#out + 1] = { x = last.x, y = last.y, z = last.z }
+    else
+        out[#out] = { x = last.x, y = last.y, z = last.z }
+    end
+    return out
+end
+
+-- Chaikin corner-cutting (quadratic B-spline) rounds corners without Catmull-Rom overshoot.
+local function chaikinSmooth(pts, passes)
+    local curr = pts
+    for _ = 1, passes do
+        if #curr < 3 then break end
+        local nxt = { curr[1] }
+        for i = 1, #curr - 1 do
+            local a, b = curr[i], curr[i + 1]
+            if i > 1 then
+                nxt[#nxt + 1] = {
+                    x = a.x * 0.75 + b.x * 0.25,
+                    y = a.y * 0.75 + b.y * 0.25,
+                    z = a.z * 0.75 + b.z * 0.25,
+                }
+            end
+            if i < #curr - 1 then
+                nxt[#nxt + 1] = {
+                    x = a.x * 0.25 + b.x * 0.75,
+                    y = a.y * 0.25 + b.y * 0.75,
+                    z = a.z * 0.25 + b.z * 0.75,
+                }
+            end
+        end
+        nxt[#nxt + 1] = curr[#curr]
+        curr = nxt
+    end
+    return curr
+end
+
+-- Removes 1-sample prop spikes and applies 2-pass Z smoothing clamped >= rawSnappedZ - 0.02
+-- so convex hill crests do not sink beneath the road.
+local function smoothSampleZRange(samples, lo, hi)
+    local n = #samples
+    if n < 3 then return end
+    lo = math.max(1, lo)
+    hi = math.min(n, hi)
+    if hi - lo < 2 then return end
+
+    for i = math.max(2, lo), math.min(n - 1, hi) do
+        local s = samples[i]
+        if not s.unsnapped and not samples[i - 1].unsnapped and not samples[i + 1].unsnapped then
+            local zL = samples[i - 1].z
+            local zR = samples[i + 1].z
+            if math.abs(zR - zL) < 0.35 and s.z > math.max(zL, zR) + 0.18 then
+                local mid = (zL + zR) * 0.5
+                s.z = mid
+                s.rawSnappedZ = mid
+            end
+        end
+    end
+
+    local buf = {}
+    for _ = 1, 2 do
+        for i = math.max(2, lo), math.min(n - 1, hi) do
+            buf[i] = samples[i - 1].z * 0.25 + samples[i].z * 0.50 + samples[i + 1].z * 0.25
+        end
+        for i = math.max(2, lo), math.min(n - 1, hi) do
+            local s = samples[i]
+            local nz = buf[i]
+            if not s.unsnapped and s.rawSnappedZ then
+                if nz < s.rawSnappedZ - 0.02 then
+                    nz = s.rawSnappedZ - 0.02
+                end
+            end
+            s.z = nz
+        end
+    end
+end
+
+-- Returns (samples, totalRouteDist, reachedDest); reachedDest reflects raw clipping, not Chaikin shortening.
+local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, queries)
+    if #pts < 2 then return {}, 0.0, true end
+
+    local clipped, totalRouteDist, wasClipped = clipPolyline(pts, maxDist + ctrlStep * 2.0)
+    if #clipped < 2 then return {}, totalRouteDist, true end
+
+    -- Balance segment lengths before Chaikin so turn arcs have consistent radius.
+    local balanced = resampleUniform(clipped, ctrlStep)
+    local curved = chaikinSmooth(balanced, 3)
+    local dense = resampleUniform(curved, sampleStep)
+
+    local maxRise = isDriving and 1.25 or 0.75
+    local maxDrop = isDriving and 1.65 or 1.05
+    local maxDrift = isDriving and 3.2 or 1.8
+    local samples = {}
+    local cumS = 0.0
+    local prevSnappedZ = nil
+    local hitMaxDist = false
+    for i = 1, #dense do
+        local q = dense[i]
+        if i > 1 then
+            cumS = cumS + dist3D(dense[i - 1], q)
+        end
+        local snappedZ, didHit = World.snapGroundPoint(q.x, q.y, q.z, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
+        if didHit then
+            prevSnappedZ = snappedZ
+        else
+            -- Break height chain after consecutive misses so later probes use raw GPS Z.
+            if i > 2 and samples[i - 1] and samples[i - 1].unsnapped then
+                prevSnappedZ = nil
+            end
+        end
+        samples[i] = {
+            x = q.x,
+            y = q.y,
+            z = didHit and snappedZ or q.z,
+            rawZ = q.z,
+            rawSnappedZ = didHit and snappedZ or nil,
+            unsnapped = not didHit,
+            arc = cumS,
+            s = cumS,
+        }
+        if cumS >= maxDist and i < #dense then
+            hitMaxDist = true
+            break
+        end
+    end
+
+    -- Interpolate isolated 1..3 sample seam misses between snapped neighbors.
+    local n = #samples
+    local i = 2
+    while i <= n - 1 do
+        if samples[i].unsnapped and not samples[i - 1].unsnapped then
+            local j = i
+            while j <= n - 1 and samples[j].unsnapped and (j - i) < 3 do
+                j = j + 1
+            end
+            if not samples[j].unsnapped then
+                local z0 = samples[i - 1].z
+                local z1 = samples[j].z
+                local span = j - (i - 1)
+                for k = i, j - 1 do
+                    local zInterp = z0 + (z1 - z0) * ((k - (i - 1)) / span)
+                    samples[k].z = zInterp
+                    samples[k].rawSnappedZ = zInterp
+                    samples[k].unsnapped = false
+                end
+            end
+            i = j + 1
+        else
+            i = i + 1
+        end
+    end
+
+    smoothSampleZRange(samples, 1, n)
+
+    local reachedDest = (not wasClipped) and (not hitMaxDist)
+    return samples, totalRouteDist, reachedDest
+end
+
+local function tangent2D(samples, idx)
+    local a = samples[math.max(1, idx - 1)]
+    local b = samples[math.min(#samples, idx + 1)]
+    local dx = b.x - a.x
+    local dy = b.y - a.y
+    local len = math.sqrt(dx * dx + dy * dy)
+    if len < 1e-4 then return 0.0, 1.0 end
+    return dx / len, dy / len
+end
+
+local function sampleAtS(samples, targetS)
+    if #samples == 0 then return nil end
+    if targetS <= samples[1].s then return samples[1] end
+    if targetS >= samples[#samples].s then return samples[#samples] end
+    for i = 1, #samples - 1 do
+        local a, b = samples[i], samples[i + 1]
+        if targetS >= a.s and targetS <= b.s then
+            local span = b.s - a.s
+            local t = span > 1e-4 and ((targetS - a.s) / span) or 0.0
+            return {
+                x = a.x + (b.x - a.x) * t,
+                y = a.y + (b.y - a.y) * t,
+                z = a.z + (b.z - a.z) * t,
+                s = targetS,
+            }
+        end
+    end
+    return samples[#samples]
+end
+
+-- Sliding-window heading scan to extract turn/S-bend/destination maneuvers.
+local function extractManeuvers(samples, totalDist, isDriving, profile, rawDest, mappinPos, mappinHint, reachedDest)
+    local maneuvers = {}
+    if #samples < 4 then return maneuvers end
+
+    local winDist = isDriving and 9.0 or 2.8
+    local mergeDist = isDriving and 18.0 or 5.5
+    local minAngle = profile.turnAngleThreshold or (isDriving and 28.0 or 34.0)
+    local maxScan = samples[#samples].arc
+
+    -- Signed turn angle over [arc - winDist, arc + winDist]
+    local angles = {}
+    for i = 1, #samples do
+        local s = samples[i].arc
+        if s > maxScan then break end
+        if s >= (isDriving and 4.0 or 1.5) then
+            local pBefore = sampleAtS(samples, math.max(0.0, s - winDist))
+            local pCurr = samples[i]
+            local pAfter = sampleAtS(samples, math.min(samples[#samples].arc, s + winDist))
+            if pBefore and pAfter then
+                local ax, ay = pCurr.x - pBefore.x, pCurr.y - pBefore.y
+                local bx, by = pAfter.x - pCurr.x, pAfter.y - pCurr.y
+                local la = math.sqrt(ax * ax + ay * ay)
+                local lb = math.sqrt(bx * bx + by * by)
+                if la > 0.5 and lb > 0.5 then
+                    local dot = (ax * bx + ay * by) / (la * lb)
+                    if dot > 1.0 then dot = 1.0 elseif dot < -1.0 then dot = -1.0 end
+                    local cross = (ax * by - ay * bx) / (la * lb)
+                    -- +X East, +Y North, +Z Up => cross > 0 is left, cross < 0 is right.
+                    local atan2 = math.atan2 or math.atan
+                    local deg = math.deg(atan2(cross, dot))
+                    angles[i] = deg
+                else
+                    angles[i] = 0.0
+                end
+            else
+                angles[i] = 0.0
+            end
+        else
+            angles[i] = 0.0
+        end
+    end
+
+    local i = 2
+    while i < #angles do
+        local a = math.abs(angles[i] or 0.0)
+        if a >= minAngle then
+            local peakIdx = i
+            local peakAbs = a
+            local j = i + 1
+            while j <= #angles and (samples[j].s - samples[peakIdx].s) <= mergeDist do
+                local aj = math.abs(angles[j] or 0.0)
+                if aj > peakAbs then
+                    peakAbs = aj
+                    peakIdx = j
+                end
+                j = j + 1
+            end
+
+            -- Curvature-weighted centroid of the peak plateau (>= 90% of peakAbs) stabilizes wide corner apexes.
+            local platThresh = peakAbs * 0.90
+            local wSum, iSum = 0.0, 0.0
+            local pLo = math.max(i, peakIdx - 12)
+            local pHi = math.min(j - 1, peakIdx + 12)
+            for k = pLo, pHi do
+                local ak = math.abs(angles[k] or 0.0)
+                if ak >= platThresh then
+                    wSum = wSum + ak
+                    iSum = iSum + k * ak
+                end
+            end
+            if wSum > 1e-4 then
+                peakIdx = math.floor(iSum / wSum + 0.5)
+            end
+
+            local signed = angles[peakIdx] or 0.0
+            local absDeg = math.abs(signed)
+            local signVal = signed >= 0 and 1.0 or -1.0
+            local dir = signed >= 0 and "left" or "right"
+
+            local pt = samples[peakIdx]
+            local maxHalfSpan = isDriving and 32.0 or 8.5
+            local sIdx = peakIdx
+            while sIdx > 2 and (pt.arc - samples[sIdx - 1].arc) <= maxHalfSpan do
+                local ang = angles[sIdx - 1] or 0.0
+                if ang * signVal < 5.5 then break end
+                sIdx = sIdx - 1
+            end
+            local eIdx = peakIdx
+            while eIdx < #samples - 1 and (samples[eIdx + 1].arc - pt.arc) <= maxHalfSpan do
+                local ang = angles[eIdx + 1] or 0.0
+                if ang * signVal < 5.5 then break end
+                eIdx = eIdx + 1
+            end
+
+            -- Measure approach/exit tangents without crossing into an opposite-sign bend.
+            local function measureDeflection(padDist, spanDist)
+                local sInEnd = math.max(0.0, samples[sIdx].arc - padDist)
+                local sInStart = math.max(0.0, sInEnd - spanDist)
+                local sOutStart = math.min(samples[#samples].arc, samples[eIdx].arc + padDist)
+                local sOutEnd = math.min(samples[#samples].arc, sOutStart + spanDist)
+                local pIn0 = sampleAtS(samples, sInStart) or samples[1]
+                local pIn1 = sampleAtS(samples, sInEnd) or samples[sIdx]
+                local pOut0 = sampleAtS(samples, sOutStart) or samples[eIdx]
+                local pOut1 = sampleAtS(samples, sOutEnd) or samples[#samples]
+                local ix, iy = pIn1.x - pIn0.x, pIn1.y - pIn0.y
+                local ox, oy = pOut1.x - pOut0.x, pOut1.y - pOut0.y
+                local il = math.sqrt(ix * ix + iy * iy)
+                local ol = math.sqrt(ox * ox + oy * oy)
+                if il > 0.30 and ol > 0.30 then
+                    local dot = (ix * ox + iy * oy) / (il * ol)
+                    if dot > 1.0 then dot = 1.0 elseif dot < -1.0 then dot = -1.0 end
+                    local cross = (ix * oy - iy * ox) / (il * ol)
+                    local atan2 = math.atan2 or math.atan
+                    local deg = math.deg(atan2(cross, dot))
+                    return deg, ix / il, iy / il
+                end
+                return nil, nil, nil
+            end
+
+            local fullAbsDeg = absDeg
+            local inTx, inTy = tangent2D(samples, peakIdx)
+            local spans = isDriving
+                and { { 1.5, 5.5 }, { 3.5, 7.5 } }
+                or  { { 0.35, 1.6 }, { 0.85, 2.2 } }
+            for _, sp in ipairs(spans) do
+                local deg, txIn, tyIn = measureDeflection(sp[1], sp[2])
+                if deg and deg * signVal > 0 then
+                    if math.abs(deg) > fullAbsDeg then
+                        fullAbsDeg = math.abs(deg)
+                    end
+                    if txIn then inTx, inTy = txIn, tyIn end
+                end
+            end
+
+            -- Quantize into 45 / 90 / 135 / 180 deg buckets so ordinary intersections do not flicker.
+            local rawDeg = math.max(minAngle, math.min(180.0, fullAbsDeg))
+            local severity, displayAngle, tightness
+            if rawDeg >= 155.0 then
+                severity = "uturn"
+                displayAngle = 180.0
+                tightness = 0.78
+            elseif rawDeg >= 120.0 then
+                severity = "sharp"
+                displayAngle = 135.0
+                tightness = 0.78
+            elseif rawDeg < 60.0 then
+                severity = "slight"
+                displayAngle = 45.0
+                tightness = 0.45
+            else
+                severity = "turn"
+                displayAngle = 90.0
+                tightness = 0.72
+            end
+
+            -- Subtract winDist skirt from arcSpan for bend radius estimate.
+            local rawSpan = samples[eIdx].arc - samples[sIdx].arc
+            local effSpan = math.max(isDriving and 3.5 or 1.0, rawSpan - winDist * 1.15)
+            local turnRadius = effSpan / math.max(0.25, math.rad(displayAngle))
+
+            local tx, ty = tangent2D(samples, peakIdx)
+            maneuvers[#maneuvers + 1] = {
+                kind = "turn",
+                dir = dir,
+                severity = severity,
+                angle = signVal * displayAngle,
+                absAngle = displayAngle,
+                displayAngle = displayAngle,
+                rawAngle = rawDeg,
+                turnRadius = turnRadius,
+                tightness = tightness,
+                arc = pt.arc,
+                s = pt.arc,
+                pos = { x = pt.x, y = pt.y, z = pt.z },
+                tx = tx,
+                ty = ty,
+                inTx = inTx,
+                inTy = inTy,
+                idx = peakIdx,
+            }
+            i = j
+        else
+            i = i + 1
+        end
+    end
+
+    -- Merge close opposite-direction turn pairs into S-bends.
+    local sMaxGap = isDriving and 32.0 or 12.0
+    local merged = {}
+    local k = 1
+    while k <= #maneuvers do
+        local m1 = maneuvers[k]
+        local m2 = maneuvers[k + 1]
+        if m2
+            and m1.kind == "turn" and m2.kind == "turn"
+            and m1.dir ~= m2.dir
+            and m1.severity ~= "uturn" and m2.severity ~= "uturn"
+            and (m2.arc - m1.arc) <= sMaxGap then
+            merged[#merged + 1] = {
+                kind = "turn",
+                dir = m1.dir, -- "left" = left-then-right S, "right" = right-then-left S
+                severity = "sbend",
+                angle = m1.angle,
+                absAngle = math.max(m1.absAngle, m2.absAngle),
+                displayAngle = math.max(m1.displayAngle or m1.absAngle, m2.displayAngle or m2.absAngle),
+                turnRadius = math.min(m1.turnRadius or 15.0, m2.turnRadius or 15.0),
+                tightness = 0.65,
+                arc = m1.arc,
+                sEndArc = m2.arc,
+                s = m1.arc,
+                sEndApex = m2.arc,
+                pos = m1.pos,
+                tx = m1.tx,
+                ty = m1.ty,
+                inTx = m1.inTx,
+                inTy = m1.inTy,
+                idx = m1.idx,
+            }
+            k = k + 2
+        else
+            merged[#merged + 1] = m1
+            k = k + 1
+        end
+    end
+    maneuvers = merged
+
+    -- Append endpoint maneuver (true destination vs portal/continuation threshold).
+    local lastSample = samples[#samples]
+    local destPos = rawDest or { x = lastSample.x, y = lastSample.y, z = lastSample.z }
+    if reachedDest or totalDist <= samples[#samples].arc + 2.0 then
+        destPos = { x = lastSample.x, y = lastSample.y, z = lastSample.z }
+    end
+
+    local endGap = 0.0
+    local endDz = 0.0
+    local isPortal = false
+    if mappinPos then
+        endGap = dist3D(destPos, mappinPos)
+        endDz = mappinPos.z - destPos.z
+        if endGap > 12.0 or math.abs(endDz) > 4.0 then
+            isPortal = true
+        end
+    end
+    if not isPortal and mappinHint and mappinHint ~= "" then
+        local lh = string.lower(mappinHint)
+        if string.find(lh, "exit", 1, true) or string.find(lh, "portal", 1, true) or string.find(lh, "elevator", 1, true) then
+            isPortal = true
+        end
+    end
+
+    local endTx, endTy = tangent2D(samples, #samples)
+    local endKind = isPortal and "portal" or "dest"
+    maneuvers[#maneuvers + 1] = {
+        kind = endKind,
+        dir = endKind,
+        severity = endKind,
+        angle = 0.0,
+        absAngle = 0.0,
+        arc = totalDist,
+        s = totalDist,
+        pos = destPos,
+        tx = endTx,
+        ty = endTy,
+        inTx = endTx,
+        inTy = endTy,
+        mappinGap = endGap,
+        mappinDz = endDz,
+        idx = #samples,
+    }
+
+    return maneuvers, isPortal, endGap
+end
+
+-- Detects visual-only trajectory shifts (sub-threshold forks, off-ramp peel-offs, ramps/stairs)
+-- while rejecting constant-radius curves and points near flagged turns.
+local function extractTrajectoryShifts(samples, maneuvers, isDriving, profile)
+    local shifts = {}
+    if not samples or #samples < 6 then return shifts end
+
+    local totalArc = samples[#samples].arc
+    local startPad = isDriving and 12.0 or 4.0
+    local endPad = isDriving and 18.0 or 6.0
+    if totalArc <= startPad + endPad + 6.0 then return shifts end
+
+    local minTurnAngle = profile.turnAngleThreshold or (isDriving and 30.0 or 30.0)
+    local minShiftAngle = 12.0
+    local minSpacing = isDriving and 65.0 or 20.0
+    local turnExclDist = isDriving and 35.0 or 10.0
+    local scanStep = isDriving and 4.0 or 1.5
+    local win = isDriving and 22.0 or 6.5
+    local lookAhead = isDriving and 32.0 or 9.5
+    local peelThresh = isDriving and 4.8 or 1.8
+    local zSpan = isDriving and 32.0 or 10.0
+    local zThresh = isDriving and 3.4 or 2.2
+
+    local function nearAnyManeuver(arc)
+        if not maneuvers then return false end
+        for i = 1, #maneuvers do
+            local m = maneuvers[i]
+            if math.abs(arc - m.arc) <= turnExclDist then
+                return true
+            end
+            if m.sEndArc and arc >= (m.arc - turnExclDist) and arc <= (m.sEndArc + turnExclDist) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function dir2D(a, b)
+        local dx, dy = b.x - a.x, b.y - a.y
+        local l = math.sqrt(dx * dx + dy * dy)
+        if l < 0.35 then return nil, nil end
+        return dx / l, dy / l
+    end
+
+    local function absAngleDeg(ax, ay, bx, by)
+        local dot = ax * bx + ay * by
+        if dot > 1.0 then dot = 1.0 elseif dot < -1.0 then dot = -1.0 end
+        return math.deg(math.acos(dot))
+    end
+
+    local lastShiftArc = -1e9
+    local s = math.max(startPad, win)
+    while s <= totalArc - endPad do
+        if (s - lastShiftArc) >= minSpacing and not nearAnyManeuver(s) then
+            local pCurr = sampleAtS(samples, s)
+            local pBack2 = (s >= win * 2.0) and sampleAtS(samples, s - win * 2.0) or nil
+            local pBack1 = sampleAtS(samples, s - win)
+            local pFwd1  = ((s + win) <= totalArc) and sampleAtS(samples, s + win) or nil
+
+            local reason = nil
+            if pCurr and pBack1 then
+                local ax, ay = dir2D(pBack1, pCurr)
+                local p0x, p0y = nil, nil
+                if pBack2 then p0x, p0y = dir2D(pBack2, pBack1) end
+                local bx, by = nil, nil
+                if pFwd1 then bx, by = dir2D(pCurr, pFwd1) end
+
+                -- On a constant-radius curve bendBefore == degAhead, so comparing them isolates straight->bend onsets.
+                local bendBefore = (p0x and ax) and absAngleDeg(p0x, p0y, ax, ay) or 0.0
+
+                if ax and bx and pBack2 then
+                    local deg = absAngleDeg(ax, ay, bx, by)
+                    if deg >= minShiftAngle
+                        and deg < (minTurnAngle + 2.0)
+                        and bendBefore < 7.5
+                        and deg >= (bendBefore * 2.2 + 5.0) then
+                        reason = "fork"
+                    end
+                end
+
+                -- Off-ramp / lane peel-off: symmetric tangent at s gives perpAhead == perpBehind on circles.
+                if not reason and pBack2 and bendBefore < 7.5 and (s + lookAhead) <= totalArc and (s - lookAhead) >= 0.0 then
+                    local pTan0 = sampleAtS(samples, math.max(0.0, s - 4.0))
+                    local pTan1 = sampleAtS(samples, math.min(totalArc, s + 4.0))
+                    local pAhead = sampleAtS(samples, s + lookAhead)
+                    local pBehind = sampleAtS(samples, s - lookAhead)
+                    if pTan0 and pTan1 and pAhead and pBehind then
+                        local tx, ty = dir2D(pTan0, pTan1)
+                        if tx then
+                            local rx, ry = -ty, tx
+                            local perpAhead  = math.abs((pAhead.x - pCurr.x) * rx + (pAhead.y - pCurr.y) * ry)
+                            local perpBehind = math.abs((pBehind.x - pCurr.x) * rx + (pBehind.y - pCurr.y) * ry)
+                            if perpAhead >= peelThresh and perpAhead >= (perpBehind * 2.2 + peelThresh * 0.5) then
+                                reason = "exit_ramp"
+                            end
+                        end
+                    end
+                end
+
+                if not reason and (s + zSpan) <= totalArc then
+                    local pZBefore = sampleAtS(samples, math.max(0.0, s - zSpan * 0.6))
+                    local pZAhead  = sampleAtS(samples, s + zSpan)
+                    if pZBefore and pZAhead then
+                        local dzAhead  = math.abs(pZAhead.z - pCurr.z)
+                        local dzBefore = math.abs(pCurr.z - pZBefore.z)
+                        if dzAhead >= zThresh and dzBefore < (dzAhead * 0.55) then
+                            reason = "grade"
+                        end
+                    end
+                end
+
+                if reason then
+                    shifts[#shifts + 1] = {
+                        kind = "shift",
+                        reason = reason,
+                        arc = s,
+                        s = s,
+                        pos = { x = pCurr.x, y = pCurr.y, z = pCurr.z },
+                    }
+                    lastShiftArc = s
+                end
+            end
+        end
+        s = s + scanStep
+    end
+
+    return shifts
+end
+
+-- Z-weighted 3D distance to active route spline (separates stacked decks/floors).
+local function minDistToSamples(pt, samples, minS, maxS)
+    local bestSq = math.huge
+    for i = 1, #samples do
+        local s = samples[i]
+        if s.s >= minS then
+            if s.s > maxS then break end
+            local dx = s.x - pt.x
+            local dy = s.y - pt.y
+            local dz = (s.z - pt.z) * 2.5
+            local dSq = dx * dx + dy * dy + dz * dz
+            if dSq < bestSq then
+                bestSq = dSq
+            end
+        end
+    end
+    return math.sqrt(bestSq)
+end
+
+-- Samples rawPts at aheadDist meters ahead of playerPos (rawPts[1] often lags 20-60m behind V).
+-- Uses Z-weighted matching so stacked decks anchor to V's level.
+local function sampleRawAheadOfPlayer(rawPts, playerPos, aheadDist)
+    if #rawPts < 2 then return rawPts[1] end
+    local startIdx = 1
+    local startT = 0.0
+    if playerPos then
+        local bestSq = math.huge
+        for i = 1, #rawPts - 1 do
+            local a, b = rawPts[i], rawPts[i + 1]
+            local vx, vy = b.x - a.x, b.y - a.y
+            local lenSq = vx * vx + vy * vy
+            local t = 0.0
+            if lenSq > 1e-4 then
+                t = ((playerPos.x - a.x) * vx + (playerPos.y - a.y) * vy) / lenSq
+                if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
+            end
+            local px = a.x + vx * t
+            local py = a.y + vy * t
+            local pz = a.z + (b.z - a.z) * t
+            local dx, dy = playerPos.x - px, playerPos.y - py
+            local dz = (playerPos.z - pz) * 2.5
+            local dSq = dx * dx + dy * dy + dz * dz
+            if dSq < bestSq then
+                bestSq = dSq
+                startIdx = i
+                startT = t
+            end
+        end
+    end
+
+    local a0, b0 = rawPts[startIdx], rawPts[startIdx + 1]
+    local cur = {
+        x = a0.x + (b0.x - a0.x) * startT,
+        y = a0.y + (b0.y - a0.y) * startT,
+        z = a0.z + (b0.z - a0.z) * startT,
+    }
+    local acc = 0.0
+    for i = startIdx, #rawPts - 1 do
+        local a = (i == startIdx) and cur or rawPts[i]
+        local b = rawPts[i + 1]
+        local seg = dist3D(a, b)
+        if acc + seg >= aheadDist and seg > 1e-4 then
+            local t = (aheadDist - acc) / seg
+            return {
+                x = a.x + (b.x - a.x) * t,
+                y = a.y + (b.y - a.y) * t,
+                z = a.z + (b.z - a.z) * t,
+            }
+        end
+        acc = acc + seg
+    end
+    return rawPts[#rawPts]
+end
+
+-- Updates scalar progress (s = arc - playerArc) on the frozen spline using Z-weighted matching.
+function Route.updatePlayerProgress(route, playerPos)
+    if not route or not route.samples or #route.samples < 2 or not playerPos then
+        return
+    end
+    local samples = route.samples
+    local n = #samples
+
+    local searchLo = 1
+    local searchHi = n - 1
+    if route.lastPlayerIdx then
+        searchLo = math.max(1, route.lastPlayerIdx - 10)
+        searchHi = math.min(n - 1, route.lastPlayerIdx + 28)
+    end
+
+    local function findBest(lo, hi)
+        local bestIdx = lo
+        local bestT = 0.0
+        local bestScoreSq = math.huge
+        local bestHorizSq = math.huge
+        local bestAbsDz = 0.0
+        for i = lo, hi do
+            local a, b = samples[i], samples[i + 1]
+            local vx, vy, vz = b.x - a.x, b.y - a.y, b.z - a.z
+            local lenSq = vx * vx + vy * vy + vz * vz
+            local t = 0.0
+            if lenSq > 1e-4 then
+                t = ((playerPos.x - a.x) * vx + (playerPos.y - a.y) * vy + (playerPos.z - a.z) * vz) / lenSq
+                if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
+            end
+            local px = a.x + vx * t
+            local py = a.y + vy * t
+            local pz = a.z + vz * t
+            local dx = playerPos.x - px
+            local dy = playerPos.y - py
+            local dz = playerPos.z - pz
+            local hSq = dx * dx + dy * dy
+            -- 3x vertical penalty separates adjacent floors (3-5m) without reacting to ~0.3m curb/suspension noise.
+            local scoreSq = hSq + (dz * dz) * 9.0
+            if scoreSq < bestScoreSq then
+                bestScoreSq = scoreSq
+                bestHorizSq = hSq
+                bestAbsDz = math.abs(dz)
+                bestIdx = i
+                bestT = t
+            end
+        end
+        return bestIdx, bestT, bestScoreSq, bestHorizSq, bestAbsDz
+    end
+
+    local bestIdx, bestT, bestScoreSq, bestHorizSq, bestAbsDz = findBest(searchLo, searchHi)
+    -- Widen to full spline once if local search missed (e.g. jump or elevator).
+    if bestScoreSq > 16.0 * 16.0 and (searchLo > 1 or searchHi < n - 1) then
+        bestIdx, bestT, bestScoreSq, bestHorizSq, bestAbsDz = findBest(1, n - 1)
+    end
+
+    route.lastPlayerIdx = bestIdx
+    route.lateralDist = math.sqrt(bestHorizSq)
+    route.verticalDist = bestAbsDz
+
+    local a, b = samples[bestIdx], samples[bestIdx + 1]
+    local playerArc = a.arc + (b.arc - a.arc) * bestT
+    route.playerArc = playerArc
+    route.totalDist = math.max(0.0, route.baseTotalDist - playerArc)
+
+    for i = 1, n do
+        samples[i].s = samples[i].arc - playerArc
+    end
+    for i = 1, #route.maneuvers do
+        local m = route.maneuvers[i]
+        m.s = m.arc - playerArc
+        if m.sEndArc then
+            m.sEndApex = m.sEndArc - playerArc
+        end
+    end
+    if route.pulseHints then
+        for i = 1, #route.pulseHints do
+            local h = route.pulseHints[i]
+            h.s = h.arc - playerArc
+        end
+    end
+end
+
+-- Checks whether the route leads behind player forward2D, guarding against planned hairpins.
+function Route.computeHeadingCue(samples, forward2D, isDriving, maneuvers)
+    if not samples or #samples < 2 or not forward2D then
+        return { wrongWay = false, turningBack = false, dot = 1.0, dotLocal = 1.0, cross = 0.0, turnDir = "left" }
+    end
+    local remainingS = samples[#samples].s
+    local minLen = isDriving and 10.0 or 4.0
+    if remainingS < minLen then
+        return { wrongWay = false, turningBack = false, dot = 1.0, dotLocal = 1.0, cross = 0.0, turnDir = "left" }
+    end
+
+    local fLen = math.sqrt(forward2D.x * forward2D.x + forward2D.y * forward2D.y)
+    if fLen < 1e-4 then
+        return { wrongWay = false, turningBack = false, dot = 1.0, dotLocal = 1.0, cross = 0.0, turnDir = "left" }
+    end
+    local fx, fy = forward2D.x / fLen, forward2D.y / fLen
+
+    local lookS = math.min(remainingS, isDriving and 16.0 or 6.5)
+    local localS = math.min(remainingS, isDriving and 5.0 or 2.4)
+    local p0 = sampleAtS(samples, 0.0)
+    local pLocal = sampleAtS(samples, localS)
+    local p1 = sampleAtS(samples, lookS)
+    if not p0 or not p1 then
+        return { wrongWay = false, turningBack = false, dot = 1.0, dotLocal = 1.0, cross = 0.0, turnDir = "left" }
+    end
+
+    local rx, ry = p1.x - p0.x, p1.y - p0.y
+    local rLen = math.sqrt(rx * rx + ry * ry)
+    if rLen < 1.0 then
+        return { wrongWay = false, turningBack = false, dot = 1.0, dotLocal = 1.0, cross = 0.0, turnDir = "left" }
+    end
+    rx, ry = rx / rLen, ry / rLen
+    local dot = fx * rx + fy * ry
+    -- +X East, +Y North, +Z Up => cross > 0 is left, cross < 0 is right.
+    local cross = fx * ry - fy * rx
+
+    local dotLocal = dot
+    if pLocal then
+        local lx, ly = pLocal.x - p0.x, pLocal.y - p0.y
+        local lLen = math.sqrt(lx * lx + ly * ly)
+        if lLen > 0.5 then
+            dotLocal = (fx * lx + fy * ly) / lLen
+        end
+    end
+
+    -- Suppress wrong-way when entering a planned tight hairpin or cloverleaf loop.
+    local plannedBendAhead = false
+    if maneuvers and dotLocal > 0.20 then
+        for i = 1, #maneuvers do
+            local m = maneuvers[i]
+            if m.kind == "turn" and m.s >= 0.0 and m.s <= (lookS + 2.5) then
+                plannedBendAhead = true
+                break
+            end
+        end
+    end
+
+    local wrongWay = (not plannedBendAhead) and (dot < -0.42) and (dotLocal < 0.25)
+    local turningBack = (not plannedBendAhead) and (dot < -0.12)
+    return {
+        wrongWay = wrongWay,
+        turningBack = turningBack,
+        dot = dot,
+        dotLocal = dotLocal,
+        cross = cross,
+        turnDir = cross >= 0.0 and "left" or "right",
+    }
+end
+
+local function buildFresh(raw, cfg, playerPos, isDriving)
+    local queries = Game.GetSpatialQueriesSystem()
+
+    local profile = isDriving and cfg.driving or cfg.walking
+    local doPrune = (cfg.pruneSpurs ~= false)
+    local doCurveSparse = (cfg.curveSparseChords ~= false)
+    local anchored = anchorToPlayer(raw.points, playerPos, isDriving, queries, doPrune)
+    local pruned = anchored
+    if doPrune then
+        pruned = pruneDetourLoops(pruned, isDriving, queries)
+        pruned = pruneBacktrackSpurs(pruned, isDriving, queries)
+    end
+    local simplified = simplifyPolyline(pruned, isDriving and 1.8 or 0.65)
+    if doPrune then
+        simplified = pruneDetourLoops(simplified, isDriving, queries)
+        simplified = pruneBacktrackSpurs(simplified, isDriving, queries)
+    end
+    simplified = dpSimplify(simplified, isDriving and 1.0 or 0.75)
+    if doCurveSparse then
+        simplified = subdivideSparseCurves(simplified)
+    end
+    if #simplified < 2 then
+        return nil
+    end
+
+    local maxFar = Config.maxFarFade(profile, isDriving)
+    local maxH = math.max(profile.maxHorizon or (isDriving and 240.0 or 60.0), maxFar)
+    local baseReach = math.max(
+        maxH + profile.turnLeadOut + (isDriving and 20.0 or 12.0),
+        (profile.pulseReach or 80.0) + 15.0
+    )
+    local buildWindow = isDriving and math.max(440.0, baseReach + 160.0) or math.max(140.0, baseReach + 65.0)
+    local ctrlStep = isDriving and 3.5 or 1.5
+    local sampleStep = isDriving and 1.15 or 0.45
+    local samples, totalDist, reachedDest = buildSpline(simplified, ctrlStep, sampleStep, buildWindow, isDriving, queries)
+    if #samples < 2 then
+        return nil
+    end
+
+    local rawDest = raw.points[#raw.points]
+    local maneuvers, endIsPortal, mappinGap = extractManeuvers(
+        samples, totalDist, isDriving, profile, rawDest, raw.mappinPos, raw.mappinHint, reachedDest
+    )
+    local pulseHints = extractTrajectoryShifts(samples, maneuvers, isDriving, profile)
+    local windowEnd = samples[#samples].arc
+
+    local built = {
+        kind = raw.kind,
+        state = raw.state,
+        rawVariant = raw.rawVariant or "",
+        rawWidgetState = raw.rawWidgetState or "",
+        color = raw.color,
+        isDriving = isDriving,
+        isOffRoad = false,
+        curveSparseChords = doCurveSparse,
+        pruneSpurs = doPrune,
+        samples = samples,
+        maneuvers = maneuvers,
+        pulseHints = pulseHints,
+        baseTotalDist = reachedDest and windowEnd or totalDist,
+        totalDist = reachedDest and windowEnd or totalDist,
+        cachedWindowEnd = windowEnd,
+        reachedDest = reachedDest,
+        endIsPortal = endIsPortal,
+        mappinGap = mappinGap,
+        playerArc = 0.0,
+        lateralDist = 0.0,
+        verticalDist = 0.0,
+        lastPlayerIdx = 1,
+        dest = { x = rawDest.x, y = rawDest.y, z = rawDest.z },
+        mappinPos = raw.mappinPos,
+        lastRawDest = { x = rawDest.x, y = rawDest.y, z = rawDest.z },
+        lastMappinPos = raw.mappinPos and { x = raw.mappinPos.x, y = raw.mappinPos.y, z = raw.mappinPos.z } or nil,
+        movingTicks = 0,
+        movingHoldSec = 0.0,
+        isMovingTarget = false,
+    }
+    Route.updatePlayerProgress(built, playerPos)
+    return built
+end
+
+-- One-shot ground snap for distant samples that streamed in after route build; snapped samples stay immutable.
+function Route.refreshUnsnapped(route, isDriving)
+    if not route or not route.samples or #route.samples < 2 then return 0 end
+    local samples = route.samples
+    local n = #samples
+    local maxSnapS = isDriving and 145.0 or 70.0
+    local maxRise = isDriving and 1.25 or 0.75
+    local maxDrop = isDriving and 1.65 or 1.05
+    local maxDrift = isDriving and 3.2 or 1.8
+    local budget = 14
+    local queries = nil
+    local firstChanged, lastChanged = nil, nil
+    local snappedCount = 0
+
+    for i = 1, n do
+        local s = samples[i]
+        if s.s > maxSnapS then break end
+        if s.unsnapped and s.s >= -2.0 then
+            queries = queries or Game.GetSpatialQueriesSystem()
+            if not IsDefined(queries) then break end
+            local anchorZ = nil
+            if i > 1 and not samples[i - 1].unsnapped then
+                anchorZ = samples[i - 1].z
+            elseif i < n and not samples[i + 1].unsnapped then
+                anchorZ = samples[i + 1].z
+            end
+            local hz, didHit = World.snapGroundPoint(s.x, s.y, s.rawZ or s.z, anchorZ, maxRise, maxDrop, queries, maxDrift)
+            budget = budget - 1
+            if didHit then
+                s.z = hz
+                s.rawSnappedZ = hz
+                s.unsnapped = false
+                snappedCount = snappedCount + 1
+                if not firstChanged then firstChanged = i end
+                lastChanged = i
+            end
+            if budget <= 0 then break end
+        end
+    end
+
+    if snappedCount > 0 and firstChanged and lastChanged then
+        smoothSampleZRange(samples, firstChanged - 1, lastChanged + 1)
+        if route.maneuvers then
+            for _, m in ipairs(route.maneuvers) do
+                if m.idx and m.idx >= firstChanged - 1 and m.idx <= lastChanged + 1 and samples[m.idx] and m.pos then
+                    m.pos.z = samples[m.idx].z
+                end
+            end
+        end
+    end
+    return snappedCount
+end
+
+-- Keeps existing turn icon shapes across same-destination rebuilds so approaching corners do not morph.
+local function preserveLockedManeuvers(fresh, cached, isDriving)
+    if not fresh or not fresh.maneuvers or not cached or not cached.maneuvers then return end
+    local maxMatchDist = isDriving and 16.0 or 6.0
+    for _, nm in ipairs(fresh.maneuvers) do
+        if nm.kind == "turn" and nm.pos then
+            local bestOld, bestDist = nil, maxMatchDist
+            for _, om in ipairs(cached.maneuvers) do
+                if om.kind == "turn" and om.dir == nm.dir and om.pos and (om.s or 0.0) > -2.0 then
+                    local d = dist2D(nm.pos, om.pos)
+                    if d < bestDist then
+                        bestDist = d
+                        bestOld = om
+                    end
+                end
+            end
+            if bestOld then
+                nm.severity = bestOld.severity
+                nm.displayAngle = bestOld.displayAngle
+                nm.angle = bestOld.angle
+                nm.absAngle = bestOld.absAngle
+                nm.tightness = bestOld.tightness
+            end
+        end
+    end
+end
+
+-- Closest 2D distance from playerPos to the entire raw GPS polyline plus total length.
+-- Scans all segments so untrimmed trailing vertices do not trigger false off-road readings.
+local function measureRawRoadGap(rawPts, playerPos)
+    if not rawPts or #rawPts < 2 or not playerPos then
+        return math.huge, 0.0
+    end
+    local bestScoreSq = math.huge
+    local bestHorizSq = math.huge
+    local total = 0.0
+    for i = 1, #rawPts - 1 do
+        local a, b = rawPts[i], rawPts[i + 1]
+        total = total + dist3D(a, b)
+        local vx, vy = b.x - a.x, b.y - a.y
+        local lenSq = vx * vx + vy * vy
+        local t = 0.0
+        if lenSq > 1e-4 then
+            t = ((playerPos.x - a.x) * vx + (playerPos.y - a.y) * vy) / lenSq
+            if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
+        end
+        local px = a.x + vx * t
+        local py = a.y + vy * t
+        local pz = a.z + (b.z - a.z) * t
+        local dx, dy = playerPos.x - px, playerPos.y - py
+        local dz = playerPos.z - pz
+        local hSq = dx * dx + dy * dy
+        local scoreSq = hSq + (dz * dz) * 4.0
+        if scoreSq < bestScoreSq then
+            bestScoreSq = scoreSq
+            bestHorizSq = hSq
+        end
+    end
+    return math.sqrt(bestHorizSq), total
+end
+
+-- Checks whether the straight corridor to target is open terrain rather than urban buildings.
+local function hasOpenOffRoadCorridor(playerPos, target)
+    local d = dist2D(playerPos, target)
+    if d < 12.0 then return true end
+    local queries = Game.GetSpatialQueriesSystem()
+    if not IsDefined(queries) then return true end
+
+    local probeDist = math.min(d - 4.0, 65.0)
+    if probeDist < 8.0 then return true end
+    local frac = probeDist / d
+    local tx = playerPos.x + (target.x - playerPos.x) * frac
+    local ty = playerPos.y + (target.y - playerPos.y) * frac
+    local tz = playerPos.z + (target.z - playerPos.z) * frac
+
+    -- Probe at +6.5m and +12m along slope: dunes/mounds clear +12m, city buildings block both.
+    if World.hasClearLOS(
+        { x = playerPos.x, y = playerPos.y, z = playerPos.z + 6.5 },
+        { x = tx, y = ty, z = tz + 6.5 },
+        queries
+    ) then
+        return true
+    end
+    return World.hasClearLOS(
+        { x = playerPos.x, y = playerPos.y, z = playerPos.z + 12.0 },
+        { x = tx, y = ty, z = tz + 12.0 },
+        queries
+    )
+end
+
+-- Returns true when an off-road terrain-snapped bearing should replace the road polyline.
+local function shouldUseOffRoad(raw, cfg, playerPos, isDriving, cached)
+    if cfg.offRoadFallback == false or not playerPos or not raw.mappinPos then
+        return false
+    end
+    local directDist = dist2D(playerPos, raw.mappinPos)
+    if directDist < 8.0 then
+        return false
+    end
+    if (not isDriving) and World.isPlayerIndoors() then
+        return false
+    end
+
+    if not raw.hasGpsPath then
+        -- Do not draw a straight line through city buildings when a meta-quest has no GPS path.
+        return hasOpenOffRoadCorridor(playerPos, raw.mappinPos)
+    end
+
+    local distToRoad, gpsTotalDist = measureRawRoadGap(raw.points, playerPos)
+    local wasOffRoad = (cached and cached.isOffRoad == true)
+    local enterDist = isDriving and 55.0 or 28.0
+    local exitDist  = isDriving and 32.0 or 16.0
+
+    if wasOffRoad then
+        if distToRoad <= exitDist then
+            return false
+        end
+        if not hasOpenOffRoadCorridor(playerPos, raw.mappinPos) then
+            return false
+        end
+        return (directDist > 12.0) and (gpsTotalDist > directDist * 1.30 or distToRoad > enterDist)
+    end
+
+    if distToRoad < enterDist or directDist <= 15.0 then
+        return false
+    end
+    if not (gpsTotalDist > directDist * 1.50 or distToRoad >= 75.0) then
+        return false
+    end
+    return hasOpenOffRoadCorridor(playerPos, raw.mappinPos)
+end
+
+local function buildOffRoad(raw, cfg, playerPos, isDriving)
+    if not playerPos or not raw.mappinPos then return nil end
+    local target = raw.mappinPos
+    local totalDist = dist3D(playerPos, target)
+    if totalDist < 2.0 then return nil end
+
+    local queries = Game.GetSpatialQueriesSystem()
+    local profile = isDriving and cfg.driving or cfg.walking
+    local maxFar = Config.maxFarFade(profile, isDriving)
+    local maxH = math.max(profile.maxHorizon or (isDriving and 240.0 or 60.0), maxFar)
+    local baseReach = math.max(maxH + 20.0, (profile.pulseReach or 80.0) + 15.0)
+    local buildWindow = isDriving and math.max(260.0, baseReach + 80.0) or math.max(90.0, baseReach + 35.0)
+    local sampleStep = isDriving and 1.35 or 0.55
+
+    local span = math.min(totalDist, buildWindow)
+    local steps = math.max(2, math.floor(span / sampleStep + 0.5))
+    local dx = (target.x - playerPos.x) / totalDist
+    local dy = (target.y - playerPos.y) / totalDist
+    local dz = (target.z - playerPos.z) / totalDist
+
+    local maxRise = isDriving and 2.20 or 1.45
+    local maxDrop = isDriving and 2.80 or 1.95
+    local maxDrift = 12.0
+    local samples = {}
+    local prevSnappedZ = playerPos.z
+    local cumS = 0.0
+
+    for i = 0, steps do
+        local dist = (i / steps) * span
+        local qx = playerPos.x + dx * dist
+        local qy = playerPos.y + dy * dist
+        local qz = playerPos.z + dz * dist
+        local snappedZ, didHit = World.snapGroundPoint(qx, qy, qz, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
+        if didHit then
+            prevSnappedZ = snappedZ
+        else
+            if i > 1 and samples[#samples] and samples[#samples].unsnapped then
+                prevSnappedZ = nil
+            end
+        end
+        local ptZ = didHit and snappedZ or qz
+        if #samples > 0 then
+            local p = samples[#samples]
+            cumS = cumS + dist3D(p, { x = qx, y = qy, z = ptZ })
+        end
+        samples[#samples + 1] = {
+            x = qx,
+            y = qy,
+            z = ptZ,
+            rawZ = qz,
+            rawSnappedZ = didHit and snappedZ or nil,
+            unsnapped = not didHit,
+            arc = cumS,
+            s = cumS,
+        }
+    end
+
+    smoothSampleZRange(samples, 1, #samples)
+    local reachedDest = (totalDist <= buildWindow + 0.5)
+    local lastSample = samples[#samples]
+    local endTx, endTy = tangent2D(samples, #samples)
+    local destPos = reachedDest
+        and { x = lastSample.x, y = lastSample.y, z = lastSample.z }
+        or { x = target.x, y = target.y, z = target.z }
+
+    local maneuvers = {
+        {
+            kind = "dest",
+            dir = "dest",
+            severity = "dest",
+            angle = 0.0,
+            absAngle = 0.0,
+            arc = reachedDest and lastSample.arc or totalDist,
+            s = reachedDest and lastSample.arc or totalDist,
+            pos = destPos,
+            tx = endTx,
+            ty = endTy,
+            inTx = endTx,
+            inTy = endTy,
+            mappinGap = 0.0,
+            mappinDz = 0.0,
+            idx = #samples,
+        },
+    }
+
+    local built = {
+        kind = raw.kind,
+        state = raw.state,
+        rawVariant = raw.rawVariant or "",
+        rawWidgetState = raw.rawWidgetState or "",
+        color = raw.color,
+        isDriving = isDriving,
+        isOffRoad = true,
+        samples = samples,
+        maneuvers = maneuvers,
+        pulseHints = {},
+        baseTotalDist = reachedDest and lastSample.arc or totalDist,
+        totalDist = reachedDest and lastSample.arc or totalDist,
+        cachedWindowEnd = lastSample.arc,
+        reachedDest = reachedDest,
+        endIsPortal = false,
+        mappinGap = 0.0,
+        playerArc = 0.0,
+        lateralDist = 0.0,
+        verticalDist = 0.0,
+        lastPlayerIdx = 1,
+        dest = { x = target.x, y = target.y, z = target.z },
+        mappinPos = raw.mappinPos,
+        lastRawDest = { x = target.x, y = target.y, z = target.z },
+        lastMappinPos = raw.mappinPos and { x = raw.mappinPos.x, y = raw.mappinPos.y, z = raw.mappinPos.z } or nil,
+        movingTicks = 0,
+        movingHoldSec = 0.0,
+        isMovingTarget = false,
+    }
+    Route.updatePlayerProgress(built, playerPos)
+    return built
+end
+
+local function carryMovingState(fresh, cached, rawDest, rawMappinPos)
+    if not fresh or not cached then return end
+    fresh.movingTicks = cached.movingTicks or 0
+    fresh.movingHoldSec = cached.movingHoldSec or 0.0
+    fresh.isMovingTarget = cached.isMovingTarget == true
+    fresh.lastRawDest = { x = rawDest.x, y = rawDest.y, z = rawDest.z }
+    fresh.lastMappinPos = rawMappinPos and { x = rawMappinPos.x, y = rawMappinPos.y, z = rawMappinPos.z } or nil
+end
+
+-- Syncs cached world-locked route; rebuilds only on destination change, GPS recalc, mode/off-road
+-- switch, or window exhaustion. Tracks moving objectives without firing "new_route" pulses.
+-- Returns: route, changeEvent ("new_route" | "recalc" | nil), rebuilt (bool), err
+function Route.sync(cfg, playerPos, isDriving, cached)
+    local raw, err = Route.readRaw(cfg)
+    if not raw then
+        return nil, nil, false, err
+    end
+
+    local useOffRoad = shouldUseOffRoad(raw, cfg, playerPos, isDriving, cached)
+    if (not useOffRoad) and (not raw.hasGpsPath) then
+        return nil, nil, false, err
+    end
+
+    local rawDest = useOffRoad and raw.mappinPos or raw.points[#raw.points]
+    if not rawDest then
+        return nil, nil, false, err
+    end
+
+    if cached and cached.samples and #cached.samples >= 2 then
+        -- Keep color/state live for Colors tab edits.
+        cached.state = raw.state
+        cached.rawVariant = raw.rawVariant or ""
+        cached.rawWidgetState = raw.rawWidgetState or ""
+        cached.color = raw.color
+        cached.mappinPos = raw.mappinPos
+        Route.updatePlayerProgress(cached, playerPos)
+
+        -- Separate waypoint teleports (> 45m/tick or kind switch) from moving targets (0.35..45m/tick).
+        local prevDest = cached.lastRawDest or cached.dest
+        local destStep = dist3D(prevDest, rawDest)
+        local pinStep = (cached.lastMappinPos and raw.mappinPos) and dist3D(cached.lastMappinPos, raw.mappinPos) or 0.0
+        local maxStep = math.max(destStep, pinStep)
+
+        cached.lastRawDest = { x = rawDest.x, y = rawDest.y, z = rawDest.z }
+        cached.lastMappinPos = raw.mappinPos and { x = raw.mappinPos.x, y = raw.mappinPos.y, z = raw.mappinPos.z } or nil
+
+        local kindChanged = (cached.kind ~= raw.kind)
+        local teleported = (maxStep > 45.0)
+        if kindChanged or teleported then
+            local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving)
+            return fresh, "new_route", true, nil
+        end
+
+        if maxStep >= 0.35 then
+            cached.movingTicks = (cached.movingTicks or 0) + 1
+            cached.movingHoldSec = 3.5
+            if cached.movingTicks >= 2 then
+                cached.isMovingTarget = true
+            end
+        else
+            cached.movingHoldSec = math.max(0.0, (cached.movingHoldSec or 0.0) - 0.15)
+            if cached.movingHoldSec <= 0.0 then
+                cached.movingTicks = 0
+                cached.isMovingTarget = false
+            end
+        end
+
+        local destDrift = dist3D(cached.dest, rawDest)
+        if (not cached.isMovingTarget) and destDrift > 10.0 then
+            -- Treat moderate smooth drift as a moving target instead of firing a "new_route" pulse.
+            if maxStep >= 0.35 and destDrift <= 45.0 then
+                cached.isMovingTarget = true
+                cached.movingHoldSec = 3.5
+            else
+                local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving)
+                return fresh, "new_route", true, nil
+            end
+        end
+
+        local offRoadChanged = ((cached.isOffRoad == true) ~= useOffRoad)
+        local modeChanged = (cached.isDriving ~= isDriving)
+        local routeOptsChanged = (not useOffRoad) and (
+            (cached.curveSparseChords ~= (cfg.curveSparseChords ~= false))
+            or (cached.pruneSpurs ~= (cfg.pruneSpurs ~= false))
+        )
+        local lateralThresh = useOffRoad and (isDriving and 12.0 or 5.0) or (isDriving and 18.0 or 7.0)
+        local strayedOff = (cached.lateralDist > lateralThresh) or ((cached.verticalDist or 0.0) > 5.5)
+        local profile = isDriving and cfg.driving or cfg.walking
+        local maxFar = Config.maxFarFade(profile, isDriving)
+        local maxH = math.max(profile.maxHorizon or (isDriving and 240.0 or 60.0), maxFar)
+        local minAhead = math.max(
+            maxH + (isDriving and 20.0 or 15.0),
+            (profile.pulseReach or 60.0) + 10.0
+        )
+        local needMoreWindow = (not cached.reachedDest) and ((cached.cachedWindowEnd - cached.playerArc) < minAhead)
+
+        -- Refresh moving targets silently once endpoint drifts > 65m or spline runs out.
+        local movingTargetRefresh = cached.isMovingTarget and (destDrift > 65.0 or (cached.totalDist < 15.0 and destDrift > 20.0))
+
+        -- Probe ahead of playerPos (not stale raw.points[1] behind player) to detect real street divergence.
+        local recalcDetected = false
+        if (not useOffRoad) and (not cached.isMovingTarget) and not offRoadChanged and not modeChanged and not strayedOff and cached.totalDist > (isDriving and 22.0 or 9.0) then
+            local probeDist = isDriving and 35.0 or 12.0
+            local rawProbe = sampleRawAheadOfPlayer(raw.points, playerPos, probeDist)
+            if rawProbe then
+                local distFromCached = minDistToSamples(rawProbe, cached.samples, -15.0, isDriving and 130.0 or 50.0)
+                if distFromCached > (isDriving and 12.0 or 5.5) then
+                    recalcDetected = true
+                end
+            end
+        end
+
+        if not offRoadChanged and not modeChanged and not routeOptsChanged and not strayedOff and not needMoreWindow and not recalcDetected and not movingTargetRefresh then
+            return cached, nil, false, nil
+        end
+
+        local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving)
+        carryMovingState(fresh, cached, rawDest, raw.mappinPos)
+        if not useOffRoad and not offRoadChanged then
+            preserveLockedManeuvers(fresh, cached, isDriving)
+        end
+        -- Suppress recalc pulses while silently updating a moving objective.
+        local ev = (not cached.isMovingTarget) and (recalcDetected or strayedOff or offRoadChanged) and "recalc" or nil
+        return fresh, ev, true, nil
+    end
+
+    local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving)
+    return fresh, "new_route", true, nil
+end
+
+return Route

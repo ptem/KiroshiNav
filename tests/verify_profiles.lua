@@ -1,0 +1,665 @@
+-- LuaJIT 2.1 verification harness for KiroshiNav profiles, AudioXL voices, and UI draw.
+-- Usage: luajit tests/verify_profiles.lua [path/to/src]
+
+local scriptDir = (debug.getinfo(1, "S").source:gsub("^@", ""):match("^(.*)[/\\]") or ".")
+local MOD_DIR = arg[1] or (scriptDir .. "/../src")
+package.path = MOD_DIR .. "/?.lua;" .. package.path
+
+-- Minimal JSON encoder/decoder matching CET's global json table.
+local function jsonEncode(val)
+    local t = type(val)
+    if t == "nil" then return "null"
+    elseif t == "boolean" then return val and "true" or "false"
+    elseif t == "number" then
+        if val ~= val or val == math.huge or val == -math.huge then return "0" end
+        return string.format("%.6g", val)
+    elseif t == "string" then
+        return string.format("%q", val):gsub("\\\n", "\\n")
+    elseif t == "table" then
+        local isArr = true
+        local maxI = 0
+        local count = 0
+        for k, _ in pairs(val) do
+            count = count + 1
+            if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then
+                isArr = false
+            elseif k > maxI then
+                maxI = k
+            end
+        end
+        if count == 0 then return "{}" end
+        if isArr and maxI == count then
+            local parts = {}
+            for i = 1, maxI do parts[i] = jsonEncode(val[i]) end
+            return "[" .. table.concat(parts, ",") .. "]"
+        else
+            local parts = {}
+            for k, v in pairs(val) do
+                parts[#parts + 1] = jsonEncode(tostring(k)) .. ":" .. jsonEncode(v)
+            end
+            return "{" .. table.concat(parts, ",") .. "}"
+        end
+    end
+    error("Unsupported JSON type: " .. t)
+end
+
+-- Simple recursive-descent JSON decoder
+local function jsonDecode(str)
+    local pos = 1
+    local len = #str
+    local function skipWS()
+        while pos <= len do
+            local b = str:byte(pos)
+            if b == 32 or b == 9 or b == 10 or b == 13 then pos = pos + 1 else break end
+        end
+    end
+    local parseVal
+    local function parseStr()
+        pos = pos + 1 -- skip opening "
+        local out = {}
+        while pos <= len do
+            local c = str:sub(pos, pos)
+            if c == '"' then
+                pos = pos + 1
+                return table.concat(out)
+            elseif c == "\\" then
+                pos = pos + 1
+                local esc = str:sub(pos, pos)
+                if esc == '"' or esc == "\\" or esc == "/" then out[#out + 1] = esc
+                elseif esc == "n" then out[#out + 1] = "\n"
+                elseif esc == "r" then out[#out + 1] = "\r"
+                elseif esc == "t" then out[#out + 1] = "\t"
+                else out[#out + 1] = esc end
+                pos = pos + 1
+            else
+                out[#out + 1] = c
+                pos = pos + 1
+            end
+        end
+        error("Unterminated string")
+    end
+    local function parseNum()
+        local s, e = str:find("^-?%d+%.?%d*[eE]?[+-]?%d*", pos)
+        if not s then error("Invalid number at " .. pos) end
+        pos = e + 1
+        return tonumber(str:sub(s, e))
+    end
+    local function parseArr()
+        pos = pos + 1
+        local arr = {}
+        skipWS()
+        if str:sub(pos, pos) == "]" then pos = pos + 1; return arr end
+        while true do
+            skipWS()
+            arr[#arr + 1] = parseVal()
+            skipWS()
+            local c = str:sub(pos, pos)
+            if c == "]" then pos = pos + 1; return arr end
+            if c ~= "," then error("Expected ',' or ']' at " .. pos) end
+            pos = pos + 1
+        end
+    end
+    local function parseObj()
+        pos = pos + 1
+        local obj = {}
+        skipWS()
+        if str:sub(pos, pos) == "}" then pos = pos + 1; return obj end
+        while true do
+            skipWS()
+            if str:sub(pos, pos) ~= '"' then error("Expected string key at " .. pos) end
+            local k = parseStr()
+            skipWS()
+            if str:sub(pos, pos) ~= ":" then error("Expected ':' at " .. pos) end
+            pos = pos + 1
+            skipWS()
+            obj[k] = parseVal()
+            skipWS()
+            local c = str:sub(pos, pos)
+            if c == "}" then pos = pos + 1; return obj end
+            if c ~= "," then error("Expected ',' or '}' at " .. pos) end
+            pos = pos + 1
+        end
+    end
+    parseVal = function()
+        skipWS()
+        local c = str:sub(pos, pos)
+        if c == '"' then return parseStr()
+        elseif c == "[" then return parseArr()
+        elseif c == "{" then return parseObj()
+        elseif str:sub(pos, pos + 3) == "true" then pos = pos + 4; return true
+        elseif str:sub(pos, pos + 4) == "false" then pos = pos + 5; return false
+        elseif str:sub(pos, pos + 3) == "null" then pos = pos + 4; return nil
+        else return parseNum() end
+    end
+    local res = parseVal()
+    skipWS()
+    if pos <= len then error("Trailing garbage at " .. pos) end
+    return res
+end
+
+_G.json = { encode = jsonEncode, decode = jsonDecode }
+_G.spdlog = {
+    info = function() end,
+    warning = function() end,
+    error = function(m) print("SPDLOG ERROR:", m) end,
+}
+
+-- Mock AudioXL + World + ImGui for full pipeline verification
+local emittedVoices = 0
+local simClock = 0.0
+local simStartupLatency = 0.0
+local stopOnCalls = 0
+local spawnedVoices = {}
+local mockAxl = {
+    emitters = {},
+    Has = function(_, name) return name == "kiroshinav_chip_osc2" end,
+    HasEmitter = function(self, n) return self.emitters[n] == true end,
+    CreateEmitter = function(self, n) self.emitters[n] = true end,
+    MoveEmitter = function() end,
+    SetEmitterSpatial = function() end,
+    SetEmitterOcclusion = function() end,
+    SetEmitterReverb = function() end,
+    SetEmitterFilter = function() end,
+    PlayVoice = function(_, _snd, _em, gain, _from, fadeIn, pitch)
+        assert(gain == gain and gain >= 0.0 and gain <= 1.501, "Bad gain: " .. tostring(gain))
+        assert(fadeIn == fadeIn and fadeIn >= 0.0 and fadeIn <= 0.3, "Bad fadeIn: " .. tostring(fadeIn))
+        assert(pitch == pitch and pitch >= -2400 and pitch <= 2400, "Pitch outside AudioXL native [-2400, 2400]: " .. tostring(pitch))
+        emittedVoices = emittedVoices + 1
+        local v = {
+            createdAt = simClock,
+            startAt = simClock + simStartupLatency,
+            pitch = pitch,
+            gainEvents = {},
+            stopAt = nil,
+            stopFade = nil,
+        }
+        function v:Position()
+            if simClock < self.startAt then return 0.0 end
+            return simClock - self.startAt + 0.011
+        end
+        function v:SetGain(g, dur)
+            self.gainEvents[#self.gainEvents + 1] = { at = simClock, gain = g, dur = dur }
+        end
+        function v:SetPitch() end
+        function v:Stop(fo)
+            self.stopAt = simClock
+            self.stopFade = fo
+        end
+        spawnedVoices[#spawnedVoices + 1] = v
+        return v
+    end,
+    StopOn = function() stopOnCalls = stopOnCalls + 1 end,
+}
+_G.Game = {
+    GetScriptableSystemsContainer = function()
+        return { Get = function(_, name) if name == "AudioXL.AudioXLLua" then return mockAxl end end }
+    end,
+    GetCameraSystem = function()
+        return {
+            GetActiveCameraWorldTransform = function()
+                return { Position = { x = 0, y = 0, z = 1.6 } }
+            end,
+            GetActiveCameraForward = function() return { x = 0, y = 1, z = 0 } end,
+            GetActiveCameraRight = function() return { x = 1, y = 0, z = 0 } end,
+            GetActiveCameraUp = function() return { x = 0, y = 0, z = 1 } end,
+            GetActiveCameraFOV = function() return 80.0 end,
+        }
+    end,
+}
+_G.GetDisplayResolution = function() return 1920, 1080 end
+_G.ImGui = setmetatable({
+    ImDrawListAddRectFilled = function() end,
+    ImDrawListAddRect = function() end,
+    ImDrawListAddLine = function() end,
+    ImDrawListAddQuadFilled = function() end,
+    ImDrawListAddTriangleFilled = function() end,
+    ImDrawListAddCircleFilled = function() end,
+    ImDrawListAddCircle = function() end,
+    ImDrawListAddText = function() end,
+}, {
+    __index = function() return function() end end
+})
+
+local Config = require("config")
+local World = require("world")
+World.captureView = function()
+    return {
+        origin = { x = 0, y = 0, z = 1.6 },
+        forward = { x = 0, y = 1, z = 0 },
+        right = { x = 1, y = 0, z = 0 },
+        up = { x = 0, y = 0, z = 1 },
+        w = 1920, h = 1080,
+    }
+end
+local Audio = require("audio")
+local Previews = require("previews")
+local Profiles = require("profiles")
+
+local function inSet(val, list)
+    for _, v in ipairs(list) do if v == val then return true end end
+    return false
+end
+
+local function checkRange(ctx, key, val, lo, hi, isInt)
+    assert(type(val) == "number" and val == val, ctx .. "." .. key .. " not number: " .. tostring(val))
+    assert(val >= lo - 1e-6 and val <= hi + 1e-6, string.format("%s.%s = %s out of [%s, %s]", ctx, key, tostring(val), tostring(lo), tostring(hi)))
+    if isInt then
+        assert(math.floor(val + 0.5) == val, ctx .. "." .. key .. " must be integer, got " .. tostring(val))
+    end
+end
+
+local function validateDriving(name, d)
+    local ctx = "driving/" .. name
+    checkRange(ctx, "timeHorizon", d.timeHorizon, 3.0, 12.0)
+    checkRange(ctx, "minHorizon", d.minHorizon, 35.0, 150.0)
+    checkRange(ctx, "maxHorizon", d.maxHorizon, 100.0, 350.0)
+    assert(d.minHorizon <= d.maxHorizon, ctx .. " minHorizon > maxHorizon")
+    checkRange(ctx, "turnAngleThreshold", d.turnAngleThreshold, 15.0, 60.0)
+    checkRange(ctx, "turnLeadIn", d.turnLeadIn, 8.0, 45.0)
+    checkRange(ctx, "turnLeadOut", d.turnLeadOut, 6.0, 35.0)
+    assert(d.steadyScope == "full" or d.steadyScope == "turns", ctx .. " bad steadyScope")
+    for _, bk in ipairs({ "separateLayerFades", "separateLayerLuminosity", "separateLayerDecay", "showCallout", "showChainedHint" }) do
+        assert(type(d[bk]) == "boolean", ctx .. "." .. bk .. " not bool")
+    end
+    checkRange(ctx, "nearFade", d.nearFade, 0.0, 30.0)
+    checkRange(ctx, "farFade", d.farFade, 5.0, 300.0)
+    assert(d.nearFade <= d.farFade, ctx .. " nearFade > farFade")
+    checkRange(ctx, "steadyLuminosity", d.steadyLuminosity, 0.0, 1.60)
+    checkRange(ctx, "pulseLuminosity", d.pulseLuminosity, 0.0, 1.60)
+    checkRange(ctx, "pulseDecay", d.pulseDecay, 0.15, 5.0)
+    for _, p in ipairs({ "core", "shell", "ribbon" }) do
+        local cap = p:sub(1, 1):upper() .. p:sub(2)
+        checkRange(ctx, p .. "Width", d[p .. "Width"], 0.0, 4.0)
+        checkRange(ctx, p .. "Luminosity", d[p .. "Luminosity"], 0.0, 1.60)
+        checkRange(ctx, p .. "NearFade", d[p .. "NearFade"], 0.0, 30.0)
+        checkRange(ctx, p .. "FarFade", d[p .. "FarFade"], 5.0, 300.0)
+        assert(d[p .. "NearFade"] <= d[p .. "FarFade"], ctx .. " " .. p .. " nearFade > farFade")
+        checkRange(ctx, "pulse" .. cap .. "Width", d["pulse" .. cap .. "Width"], 0.0, 4.0)
+        checkRange(ctx, "pulse" .. cap .. "Luminosity", d["pulse" .. cap .. "Luminosity"], 0.0, 1.60)
+        checkRange(ctx, "pulse" .. cap .. "Decay", d["pulse" .. cap .. "Decay"], 0.15, 5.0)
+    end
+    checkRange(ctx, "ribbonRadius", d.ribbonRadius, 0.10, 2.50)
+    checkRange(ctx, "pulseRibbonRadius", d.pulseRibbonRadius, 0.10, 2.50)
+    checkRange(ctx, "groundOffset", d.groundOffset, 0.04, 0.35)
+    assert(d.calloutStyle == "ground" or d.calloutStyle == "icon", ctx .. " bad calloutStyle")
+    checkRange(ctx, "calloutHeight", d.calloutHeight, 0.25, 3.5)
+    checkRange(ctx, "calloutIconScale", d.calloutIconScale, 0.0, 3.0)
+    checkRange(ctx, "calloutTextScale", d.calloutTextScale, 0.0, 3.0)
+    checkRange(ctx, "calloutLuminosity", d.calloutLuminosity, 0.0, 1.60)
+    checkRange(ctx, "calloutPulseLuminosity", d.calloutPulseLuminosity, 0.0, 1.60)
+    checkRange(ctx, "calloutPulseDecay", d.calloutPulseDecay, 0.15, 6.0)
+    checkRange(ctx, "chainedMaxGap", d.chainedMaxGap, 20.0, 90.0)
+    checkRange(ctx, "destinationRadius", d.destinationRadius, 0.0, 5.0)
+    checkRange(ctx, "pulseReach", d.pulseReach, 80.0, 320.0)
+    checkRange(ctx, "pulseSpeed", d.pulseSpeed, 25.0, 320.0)
+end
+
+local function validateWalking(name, w)
+    local ctx = "walking/" .. name
+    checkRange(ctx, "timeHorizon", w.timeHorizon, 1.5, 10.0)
+    checkRange(ctx, "minHorizon", w.minHorizon, 10.0, 60.0)
+    checkRange(ctx, "maxHorizon", w.maxHorizon, 20.0, 120.0)
+    assert(w.minHorizon <= w.maxHorizon, ctx .. " minHorizon > maxHorizon")
+    checkRange(ctx, "turnAngleThreshold", w.turnAngleThreshold, 18.0, 65.0)
+    checkRange(ctx, "turnLeadIn", w.turnLeadIn, 1.5, 10.0)
+    checkRange(ctx, "turnLeadOut", w.turnLeadOut, 1.5, 10.0)
+    assert(w.steadyScope == "full" or w.steadyScope == "turns", ctx .. " bad steadyScope")
+    for _, bk in ipairs({ "separateLayerFades", "separateLayerLuminosity", "separateLayerDecay", "showCallout" }) do
+        assert(type(w[bk]) == "boolean", ctx .. "." .. bk .. " not bool")
+    end
+    checkRange(ctx, "nearFade", w.nearFade, 0.0, 30.0)
+    checkRange(ctx, "farFade", w.farFade, 3.0, 120.0)
+    assert(w.nearFade <= w.farFade, ctx .. " nearFade > farFade")
+    checkRange(ctx, "steadyLuminosity", w.steadyLuminosity, 0.0, 1.60)
+    checkRange(ctx, "pulseLuminosity", w.pulseLuminosity, 0.0, 1.60)
+    checkRange(ctx, "pulseDecay", w.pulseDecay, 0.15, 5.0)
+    for _, p in ipairs({ "core", "shell", "ribbon" }) do
+        local cap = p:sub(1, 1):upper() .. p:sub(2)
+        checkRange(ctx, p .. "Width", w[p .. "Width"], 0.0, 4.0)
+        checkRange(ctx, p .. "Luminosity", w[p .. "Luminosity"], 0.0, 1.60)
+        checkRange(ctx, p .. "NearFade", w[p .. "NearFade"], 0.0, 30.0)
+        checkRange(ctx, p .. "FarFade", w[p .. "FarFade"], 3.0, 120.0)
+        assert(w[p .. "NearFade"] <= w[p .. "FarFade"], ctx .. " " .. p .. " nearFade > farFade")
+        checkRange(ctx, "pulse" .. cap .. "Width", w["pulse" .. cap .. "Width"], 0.0, 4.0)
+        checkRange(ctx, "pulse" .. cap .. "Luminosity", w["pulse" .. cap .. "Luminosity"], 0.0, 1.60)
+        checkRange(ctx, "pulse" .. cap .. "Decay", w["pulse" .. cap .. "Decay"], 0.15, 5.0)
+    end
+    checkRange(ctx, "ribbonRadius", w.ribbonRadius, 0.05, 1.00)
+    checkRange(ctx, "pulseRibbonRadius", w.pulseRibbonRadius, 0.05, 1.00)
+    checkRange(ctx, "groundOffset", w.groundOffset, 0.03, 0.25)
+    assert(w.calloutStyle == "ground" or w.calloutStyle == "icon", ctx .. " bad calloutStyle")
+    checkRange(ctx, "calloutHeight", w.calloutHeight, 0.20, 2.40)
+    checkRange(ctx, "calloutIconScale", w.calloutIconScale, 0.0, 3.0)
+    checkRange(ctx, "calloutTextScale", w.calloutTextScale, 0.0, 3.0)
+    checkRange(ctx, "calloutLuminosity", w.calloutLuminosity, 0.0, 1.60)
+    checkRange(ctx, "calloutPulseLuminosity", w.calloutPulseLuminosity, 0.0, 1.60)
+    checkRange(ctx, "calloutPulseDecay", w.calloutPulseDecay, 0.15, 6.0)
+    checkRange(ctx, "elevationThreshold", w.elevationThreshold, 1.5, 6.0)
+    checkRange(ctx, "destinationRadius", w.destinationRadius, 0.0, 3.0)
+    checkRange(ctx, "pulseReach", w.pulseReach, 25.0, 120.0)
+    checkRange(ctx, "pulseSpeed", w.pulseSpeed, 6.0, 100.0)
+end
+
+local function validateCue(ctx, c, kind)
+    assert(type(c.enabled) == "boolean", ctx .. ".enabled not bool")
+    checkRange(ctx, "volume", c.volume, 0.0, 1.5)
+    checkRange(ctx, "cooldown", c.cooldown, 0.0, kind == "turn" and 20.0 or 30.0)
+    if kind == "turn" then
+        assert(type(c.syncWithPulse) == "boolean", ctx .. ".syncWithPulse")
+        assert(type(c.playOnEveryPulse) == "boolean", ctx .. ".playOnEveryPulse")
+        checkRange(ctx, "segDuration", c.segDuration, 0.12, 0.85)
+        checkRange(ctx, "pipsPerSeg", c.pipsPerSeg, 1, 4, true)
+        checkRange(ctx, "sBendPipsPerSeg", c.sBendPipsPerSeg, 1, 3, true)
+        assert(inSet(c.extraTone, Audio.EXTRA_TONE_KEYS), ctx .. " bad extraTone: " .. tostring(c.extraTone))
+    elseif kind == "uTurn" then
+        checkRange(ctx, "segDuration", c.segDuration, 0.12, 0.85)
+        checkRange(ctx, "pipsPerSeg", c.pipsPerSeg, 1, 3, true)
+    elseif kind == "arrive" then
+        checkRange(ctx, "segDuration", c.segDuration, 0.08, 0.60)
+        checkRange(ctx, "pipsPerSeg", c.pipsPerSeg, 1, 2, true)
+        assert(c.extraTone == "none" or inSet(c.extraTone, Audio.EXTRA_TONE_KEYS), ctx .. " bad extraTone: " .. tostring(c.extraTone))
+    end
+    checkRange(ctx, "reverb", c.reverb, 0.0, 1.0)
+    checkRange(ctx, "note", c.note, 0, 11, true)
+    checkRange(ctx, "octave", c.octave, 1, 7, true)
+    assert(inSet(c.melody, Audio.MELODY_KEYS), ctx .. " bad melody: " .. tostring(c.melody))
+    assert(c.melodyDir == "up" or c.melodyDir == "down", ctx .. " bad melodyDir")
+    assert(inSet(c.harmony, Audio.HARMONY_KEYS), ctx .. " bad harmony: " .. tostring(c.harmony))
+    assert(inSet(c.harmonyMode, Audio.HARMONY_MODE_KEYS), ctx .. " bad harmonyMode: " .. tostring(c.harmonyMode))
+    checkRange(ctx, "arpStep", c.arpStep, 0.025, 0.160)
+    checkRange(ctx, "attack", c.attack, 0.0, 0.150)
+    checkRange(ctx, "peakHold", c.peakHold, 0.035, 0.250)
+    checkRange(ctx, "decay", c.decay, 0.0, 0.400)
+    checkRange(ctx, "sustain", c.sustain, 0.0, 1.0)
+    checkRange(ctx, "hold", c.hold, 0.010, 0.400)
+    checkRange(ctx, "release", c.release, 0.020, 0.800)
+end
+
+local function validateAudio(name, a)
+    local ctx = "audio/" .. name
+    checkRange(ctx, "drivingLeadTime", a.drivingLeadTime, 2.0, 8.0)
+    checkRange(ctx, "walkingLeadTime", a.walkingLeadTime, 1.5, 8.0)
+    assert(type(a.occlusion) == "boolean", ctx .. ".occlusion not bool")
+    validateCue(ctx .. ".turn", a.turn, "turn")
+    validateCue(ctx .. ".uTurn", a.uTurn, "uTurn")
+    validateCue(ctx .. ".arrive", a.arrive, "arrive")
+end
+
+-- Built-in catalog across all 3 scopes
+local storePath = "/tmp/kiroshinav_test_profiles.json"
+os.remove(storePath)
+local store = Profiles.loadStore(storePath)
+
+for _, scope in ipairs({ "driving", "walking", "audio" }) do
+    local list = Profiles.list(scope, store)
+    assert(#list == 9, scope .. " expected 9 built-in profiles (Default + 3 Minimalist + 5 Style), got " .. #list)
+    print(string.format("[%s] %d built-in profiles:", scope, #list))
+    for _, entry in ipairs(list) do
+        assert(entry.builtin == true, "expected builtin=true")
+        assert(type(entry.name) == "string" and #entry.name > 0)
+        assert(entry.description == nil or type(entry.description) == "string")
+        local cfg = Config.reset()
+        -- Verify protected fields remain untouched
+        if scope == "driving" then cfg.driving.enabled = false
+        elseif scope == "walking" then cfg.walking.enabled = false
+        elseif scope == "audio" then
+            cfg.audio.enabled = false
+            cfg.audio.masterVolume = 1.23
+            cfg.audio.drivingEnabled = false
+            cfg.audio.drivingVolume = 0.44
+            cfg.audio.walkingEnabled = false
+            cfg.audio.walkingVolume = 0.33
+        end
+
+        local ok, snap = Profiles.apply(scope, entry, cfg)
+        assert(ok and snap ~= nil, "Profiles.apply failed for " .. entry.name)
+
+        if scope == "driving" then
+            assert(cfg.driving.enabled == false, "driving.enabled was clobbered")
+            validateDriving(entry.name, cfg.driving)
+            for pm = 0, 2 do
+                Previews.drawBeamPreview({}, 0, 0, 390, 104, {
+                    rgb = { 96, 220, 245 }, profile = cfg.driving, cfg = cfg, isDriving = true, previewMode = pm, timeSec = 1.25,
+                })
+            end
+        elseif scope == "walking" then
+            assert(cfg.walking.enabled == false, "walking.enabled was clobbered")
+            validateWalking(entry.name, cfg.walking)
+            for pm = 0, 2 do
+                Previews.drawBeamPreview({}, 0, 0, 390, 104, {
+                    rgb = { 96, 220, 245 }, profile = cfg.walking, cfg = cfg, isDriving = false, previewMode = pm, timeSec = 1.25,
+                })
+            end
+        elseif scope == "audio" then
+            assert(cfg.audio.enabled == false, "audio.enabled was clobbered")
+            assert(math.abs(cfg.audio.masterVolume - 1.23) < 1e-6, "masterVolume clobbered")
+            assert(cfg.audio.drivingEnabled == false and math.abs(cfg.audio.drivingVolume - 0.44) < 1e-6, "driving mix clobbered")
+            assert(cfg.audio.walkingEnabled == false and math.abs(cfg.audio.walkingVolume - 0.33) < 1e-6, "walking mix clobbered")
+            validateAudio(entry.name, cfg.audio)
+            -- Audition simulation across all cue types with 110ms Wwise startup delay.
+            cfg.audio.enabled = true
+            cfg.audio.drivingEnabled = true
+            simStartupLatency = 0.110
+            for _, ev in ipairs({ "left", "sbend", "uturn_left", "arrive" }) do
+                spawnedVoices = {}
+                simClock = 0.0
+                local played = Audio.auditionTrace(ev, cfg, true)
+                assert(played == true, "auditionTrace failed for " .. entry.name .. " / " .. ev)
+                for _ = 1, 140 do
+                    simClock = simClock + 0.016
+                    Audio.update(0.016, { x = 0, y = 0, z = 0 }, cfg)
+                end
+                assert(#spawnedVoices > 0, "No voices spawned for " .. entry.name .. " / " .. ev)
+                for _, v in ipairs(spawnedVoices) do
+                    assert(v.stopAt ~= nil, "Voice never received Stop() for " .. entry.name .. " / " .. ev)
+                    local audibleBeforeStop = v.stopAt - v.startAt
+                    assert(audibleBeforeStop >= 0.075, string.format(
+                        "Voice stopped too early after Wwise start for %s/%s: %.3fs (stop=%.3f start=%.3f)",
+                        entry.name, ev, audibleBeforeStop, v.stopAt, v.startAt))
+                    for _, ge in ipairs(v.gainEvents) do
+                        assert(ge.at >= v.startAt + 0.025, string.format(
+                            "VoiceSetGain fired before Wwise start for %s/%s: at=%.3f start=%.3f",
+                            entry.name, ev, ge.at, v.startAt))
+                    end
+                end
+            end
+            -- Non-sweep stopTrace must not call StopOn across idle emitters.
+            stopOnCalls = 0
+            Audio.stopTrace(0.03)
+            assert(stopOnCalls == 0, "stopTrace(0.03) without sweepAll should not call StopOn on idle emitters")
+            simStartupLatency = 0.0
+            for _, ck in ipairs({ "turn", "uTurn", "arrive" }) do
+                Previews.drawEnvelopePreview({}, 0, 0, 390, 88, {
+                    rgb = { 96, 220, 245 },
+                    cueCfg = cfg.audio[ck],
+                    patchTag = entry.name,
+                    showFinalGhost = (ck == "arrive"),
+                    playAge = 0.1,
+                    playIsFinal = false,
+                })
+            end
+        end
+
+        local matched = Profiles.detectMatch(scope, cfg, store)
+        assert(matched and matched.id == entry.id, "detectMatch mismatch for " .. scope .. "/" .. entry.name .. " -> " .. tostring(matched and matched.id))
+        if entry.description and entry.description ~= "" then
+            print("  OK: " .. entry.name .. " - " .. entry.description)
+        else
+            print("  OK: " .. entry.name)
+        end
+    end
+end
+
+-- Custom save / load / overwrite / revert / delete / corrupt-file handling
+local cfg = Config.reset()
+cfg.walking.coreWidth = 1.42
+cfg.walking.showCallout = false
+cfg.walking.calloutLuminosity = 0.0
+
+local saved, err = Profiles.saveCustom("walking", "My Walking Setup", "Personal stealth walking config", cfg, store, storePath)
+assert(saved and not err, "saveCustom failed: " .. tostring(err))
+assert(saved.builtin == false)
+
+-- Reload store from disk and verify round-trip
+local reloaded = Profiles.loadStore(storePath)
+local wList = Profiles.list("walking", reloaded)
+assert(#wList == 10, "Expected 10 walking profiles after custom save, got " .. #wList)
+local m = Profiles.detectMatch("walking", cfg, reloaded)
+assert(m and m.id == saved.id, "Reloaded custom profile failed to match")
+
+-- Apply a built-in preset, then revert to the previous custom setup.
+local okApply, prevSnap = Profiles.apply("walking", wList[2], cfg)
+assert(okApply and prevSnap)
+assert(math.abs(cfg.walking.coreWidth - 1.42) > 0.01 or cfg.walking.showCallout ~= false, "Built-in apply did not modify walking settings")
+assert(Profiles.applySnapshot("walking", prevSnap, cfg))
+assert(math.abs(cfg.walking.coreWidth - 1.42) < 1e-5, "Revert failed to restore coreWidth")
+assert(cfg.walking.showCallout == false, "Revert failed to restore showCallout")
+assert(cfg.walking.calloutLuminosity == 0.0, "Revert failed to restore calloutLuminosity")
+
+-- Overwrite custom profile in place
+cfg.walking.coreWidth = 1.77
+local updated = Profiles.overwriteCustom("walking", saved.id, cfg, reloaded, storePath)
+assert(updated == true, "overwriteCustom failed")
+local reloaded2 = Profiles.loadStore(storePath)
+local m2 = Profiles.detectMatch("walking", cfg, reloaded2)
+assert(m2 and m2.id == saved.id, "Overwritten custom profile failed to match")
+
+-- Cannot delete built-in
+assert(Profiles.deleteCustom("walking", wList[1].id, reloaded2, storePath) == false, "Should not delete builtin")
+-- Can delete custom
+assert(Profiles.deleteCustom("walking", saved.id, reloaded2, storePath) == true, "deleteCustom failed")
+local reloaded3 = Profiles.loadStore(storePath)
+assert(#Profiles.list("walking", reloaded3) == 9, "Expected 9 profiles after delete")
+
+-- Corrupt profiles.json resilience
+local f = io.open(storePath, "w"); f:write("{corrupt json"); f:close()
+local recovered = Profiles.loadStore(storePath)
+assert(#Profiles.list("driving", recovered) == 9, "Corrupt profiles.json should still provide builtins")
+
+os.remove(storePath)
+
+-- Smoke-test init.lua UI draw path (all tabs, profile bar, save/load/revert).
+local hooks = {}
+_G.registerForEvent = function(ev, fn) hooks[ev] = fn end
+_G.registerInput = function() end
+_G.ImGuiCond = { FirstUseEver = 4, Always = 1 }
+_G.ImGuiCol = { Text = 0 }
+_G.ImGuiWindowFlags = { AlwaysAutoResize = 64 }
+local origSave = Config.save
+Config.save = function() return true end
+_G.ImGui = setmetatable({
+    Begin = function() return true end,
+    End = function() end,
+    BeginTabBar = function() return true end,
+    EndTabBar = function() end,
+    BeginTabItem = function() return true end,
+    EndTabItem = function() end,
+    CollapsingHeader = function() return true end,
+    Checkbox = function(_, v) return v, false end,
+    SliderFloat = function(_, v) return v, false end,
+    Combo = function(_, idx) return idx, false end,
+    Button = function() return false end,
+    SmallButton = function() return false end,
+    InputText = function(_, buf) return buf, false end,
+    IsItemHovered = function() return false end,
+    BeginPopupModal = function() return false end,
+    EndPopup = function() end,
+    OpenPopup = function() end,
+    CloseCurrentPopup = function() end,
+    GetCursorScreenPos = function() return 0, 0 end,
+    GetContentRegionAvail = function() return 400, 400 end,
+    GetWindowDrawList = function() return {} end,
+    InvisibleButton = function() return false end,
+    TextWrapped = function() end,
+    PushStyleColor = function() end,
+    PopStyleColor = function() end,
+}, {
+    __index = function() return function() end end
+})
+-- Run init.lua (test.sh isolates cwd in a temp dir so config.json/profiles.json stay clean).
+dofile(MOD_DIR .. "/init.lua")
+assert(hooks.onInit and hooks.onOverlayOpen and hooks.onDraw and hooks.onOverlayClose)
+hooks.onInit()
+hooks.onOverlayOpen()
+hooks.onDraw()
+hooks.onOverlayClose()
+Config.save = origSave
+
+-- Smoke-test Callouts and Audio table-based APIs directly.
+local Callouts = require("callouts")
+local smokeCfg = Config.reset()
+smokeCfg.audio.enabled = true
+smokeCfg.audio.drivingEnabled = true
+smokeCfg.driving.calloutLuminosity = 1.0
+local mockView = {
+    origin = { x = 0, y = 0, z = 1.8 },
+    forward = { x = 0, y = 1, z = 0 },
+    right = { x = 1, y = 0, z = 0 },
+    up = { x = 0, y = 0, z = 1 },
+    tanHalfFov = 0.577,
+    aspect = 16 / 9,
+    w = 1920,
+    h = 1080,
+}
+local mockSamples = {
+    { x = 0, y = 0, z = 0, s = 0, arc = 0 },
+    { x = 0, y = 12, z = 0, s = 12, arc = 12 },
+    { x = 0, y = 24, z = 0, s = 24, arc = 24 },
+    { x = -12, y = 32, z = 0, s = 38, arc = 38 },
+}
+local turnM = { kind = "turn", dir = "left", severity = "turn", angle = 90, angleDeg = 90, bendTightness = 0.7, s = 24, idx = 3, pos = { x = 0, y = 24, z = 0 }, tx = 0, ty = 1 }
+local destM = { kind = "dest", dir = "none", angle = 0, s = 14, idx = 4, pos = { x = -12, y = 32, z = 0 }, tx = -1, ty = 0 }
+local portalM = { kind = "portal", dir = "none", angle = 0, s = 14, idx = 4, pos = { x = -12, y = 32, z = 0 }, tx = -1, ty = 0 }
+for _, style in ipairs({ "icon", "ground" }) do
+    smokeCfg.driving.calloutStyle = style
+    for _, mItem in ipairs({ turnM, destM, portalM }) do
+        Callouts.drawTurnCallout({}, mockView, mItem, {
+            rgb = { 96, 220, 245 },
+            alpha = 0.9,
+            isDriving = true,
+            playerPos = { x = 0, y = 0, z = 0 },
+            cfg = smokeCfg,
+            pulseBoost = 0.5,
+            samples = mockSamples,
+            occMap = {},
+            timeSec = 1.2,
+            urgency = 0.2,
+            lumBoost = 1.0,
+        })
+    end
+end
+Callouts.drawDestinationRing({}, mockView, destM.pos, { radius = 2.0, zOffset = 0.08, rgb = { 96, 220, 245 }, alpha = 0.85, timeSec = 1.2 })
+Callouts.drawPortalThreshold({}, mockView, portalM, { radius = 1.8, zOffset = 0.08, rgb = { 96, 220, 245 }, alpha = 0.85, timeSec = 1.2 })
+Callouts.drawUTurnIndicator({}, mockView, { rgb = { 96, 220, 245 }, alpha = 0.9, pulseBoost = true, timeSec = 1.2, lumBoost = 1.0, cfg = smokeCfg })
+
+Audio.resetRouteMemory()
+spawnedVoices = {}
+simClock = 10.0
+Audio.onPulse({
+    maneuver = turnM,
+    routeSamples = mockSamples,
+    playerPos = { x = 0, y = 0, z = 0 },
+    isDriving = true,
+    speed = 15.0,
+    cfg = smokeCfg,
+    now = simClock,
+    pulseReach = 120.0,
+    urgency = 0.0,
+})
+assert(#spawnedVoices > 0, "Audio.onPulse did not emit any voices")
+spawnedVoices = {}
+simClock = 25.0
+Audio.checkManeuver({
+    maneuver = turnM,
+    destManeuver = destM,
+    routeSamples = mockSamples,
+    playerPos = { x = 0, y = 0, z = 0 },
+    isDriving = true,
+    speed = 15.0,
+    cfg = smokeCfg,
+    now = simClock,
+    urgency = 0.0,
+})
+assert(#spawnedVoices > 0, "Audio.checkManeuver did not emit arrival voices")
+
+print(string.format("\nAll verification checks passed (%d AudioXL voices simulated; UI draw pass OK)", emittedVoices))

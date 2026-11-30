@@ -1,0 +1,13 @@
+{
+  "sounds": [
+    {
+      "name": "kiroshinav_chip_osc2",
+      "type": "mod_sfx_occlusion",
+      "file": "chip_osc.wav",
+      "gain": 1.0,
+      "loop": true,
+      "fadeCurve": "easeOut",
+      "maxVoices": 32
+    }
+  ]
+}
