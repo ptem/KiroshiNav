@@ -14,6 +14,11 @@ local drawShadowText = Render.drawShadowText
 local getBaseFontSize = Render.getBaseFontSize
 local estimateTextWidth = Render.estimateTextWidth
 
+local ringP0 = { x = 0.0, y = 0.0, z = 0.0 }
+local ringP1 = { x = 0.0, y = 0.0, z = 0.0 }
+local ringQ0 = { x = 0.0, y = 0.0, z = 0.0 }
+local ringQ1 = { x = 0.0, y = 0.0, z = 0.0 }
+
 function Callouts.drawDestinationRing(list, view, pos, opts)
     if not opts then return end
     local alpha = opts.alpha or 0.0
@@ -27,17 +32,22 @@ function Callouts.drawDestinationRing(list, view, pos, opts)
     local segs = 24
     local coreCol = abgr(brighten(rgb, 0.14), alpha * 0.76 * pulse)
     local outerCol = abgr(rgb, alpha * 0.26 * pulse)
+    local px, py, pz = pos.x, pos.y, pos.z + zOffset
+    ringP0.z, ringP1.z, ringQ0.z, ringQ1.z = pz, pz, pz, pz
+    local stepA = (math.pi * 2.0) / segs
+    local c0, s0 = 1.0, 0.0
 
-    for i = 0, segs - 1 do
-        local a0 = (i / segs) * math.pi * 2.0
-        local a1 = ((i + 1) / segs) * math.pi * 2.0
-        local p0 = { x = pos.x + math.cos(a0) * radius, y = pos.y + math.sin(a0) * radius, z = pos.z + zOffset }
-        local p1 = { x = pos.x + math.cos(a1) * radius, y = pos.y + math.sin(a1) * radius, z = pos.z + zOffset }
-        drawWorldLine(list, view, p0, p1, coreCol, 1.8)
+    for i = 1, segs do
+        local a1 = i * stepA
+        local c1, s1 = math.cos(a1), math.sin(a1)
+        ringP0.x, ringP0.y = px + c0 * radius, py + s0 * radius
+        ringP1.x, ringP1.y = px + c1 * radius, py + s1 * radius
+        drawWorldLine(list, view, ringP0, ringP1, coreCol, 1.8)
 
-        local q0 = { x = pos.x + math.cos(a0) * rOuter, y = pos.y + math.sin(a0) * rOuter, z = pos.z + zOffset }
-        local q1 = { x = pos.x + math.cos(a1) * rOuter, y = pos.y + math.sin(a1) * rOuter, z = pos.z + zOffset }
-        drawWorldLine(list, view, q0, q1, outerCol, 3.0)
+        ringQ0.x, ringQ0.y = px + c0 * rOuter, py + s0 * rOuter
+        ringQ1.x, ringQ1.y = px + c1 * rOuter, py + s1 * rOuter
+        drawWorldLine(list, view, ringQ0, ringQ1, outerCol, 3.0)
+        c0, s0 = c1, s1
     end
 end
 
@@ -471,42 +481,72 @@ local function evalPointOccMult(sVal, idx, occMap, cfg)
     return 1.0
 end
 
-local function sampleSplinePose(samples, targetS, isDriving)
+local function interpSplineAt(samples, n, sVal)
+    if sVal <= samples[1].s then return samples[1].x, samples[1].y, samples[1].z, 1 end
+    if sVal >= samples[n].s then return samples[n].x, samples[n].y, samples[n].z, n end
+    for i = 1, n - 1 do
+        local a, b = samples[i], samples[i + 1]
+        if sVal >= a.s and sVal <= b.s then
+            local span = b.s - a.s
+            local t = span > 1e-4 and ((sVal - a.s) / span) or 0.0
+            return a.x + (b.x - a.x) * t,
+                   a.y + (b.y - a.y) * t,
+                   a.z + (b.z - a.z) * t,
+                   (t < 0.5) and i or (i + 1)
+        end
+    end
+    return samples[n].x, samples[n].y, samples[n].z, n
+end
+
+local function sampleSplinePoseInto(out, samples, targetS, isDriving)
     if not samples or #samples < 2 then return nil end
     local n = #samples
     if targetS < samples[1].s or targetS > samples[n].s then return nil end
 
-    local function interpAt(sVal)
-        if sVal <= samples[1].s then return samples[1].x, samples[1].y, samples[1].z, 1 end
-        if sVal >= samples[n].s then return samples[n].x, samples[n].y, samples[n].z, n end
-        for i = 1, n - 1 do
-            local a, b = samples[i], samples[i + 1]
-            if sVal >= a.s and sVal <= b.s then
-                local span = b.s - a.s
-                local t = span > 1e-4 and ((sVal - a.s) / span) or 0.0
-                return a.x + (b.x - a.x) * t,
-                       a.y + (b.y - a.y) * t,
-                       a.z + (b.z - a.z) * t,
-                       (t < 0.5) and i or (i + 1)
-            end
-        end
-        return samples[n].x, samples[n].y, samples[n].z, n
-    end
-
-    local x, y, z, idx = interpAt(targetS)
+    local x, y, z, idx = interpSplineAt(samples, n, targetS)
     local tanSpan = isDriving and 2.6 or 0.9
-    local bx, by = interpAt(math.max(samples[1].s, targetS - tanSpan))
-    local fx, fy = interpAt(math.min(samples[n].s, targetS + tanSpan))
+    local bx, by = interpSplineAt(samples, n, math.max(samples[1].s, targetS - tanSpan))
+    local fx, fy = interpSplineAt(samples, n, math.min(samples[n].s, targetS + tanSpan))
     local tx, ty = fx - bx, fy - by
     local tLen = math.sqrt(tx * tx + ty * ty)
     if tLen < 1e-4 then
         return nil
     end
-    return {
-        x = x, y = y, z = z,
-        tx = tx / tLen, ty = ty / tLen,
-        s = targetS, idx = idx,
-    }
+    out.x = x
+    out.y = y
+    out.z = z
+    out.tx = tx / tLen
+    out.ty = ty / tLen
+    out.s = targetS
+    out.idx = idx
+    return out
+end
+
+local chevPoseMain = { x = 0, y = 0, z = 0, tx = 0, ty = 1, s = 0, idx = 1 }
+local chevPoseFT   = { x = 0, y = 0, z = 0, tx = 0, ty = 1, s = 0, idx = 1 }
+local chevPoseBT   = { x = 0, y = 0, z = 0, tx = 0, ty = 1, s = 0, idx = 1 }
+local chevPoseFW   = { x = 0, y = 0, z = 0, tx = 0, ty = 1, s = 0, idx = 1 }
+local chevPoseBW   = { x = 0, y = 0, z = 0, tx = 0, ty = 1, s = 0, idx = 1 }
+local chevProjPt   = { x = 0, y = 0, z = 0 }
+local chevFillRgb  = { 0, 0, 0 }
+
+local function resolveChevPose(out, samples, targetS, sOff, isDriving, fallbackPose)
+    if samples then
+        local p = sampleSplinePoseInto(out, samples, targetS + sOff, isDriving)
+        if p then return p end
+    end
+    if not fallbackPose then return nil end
+    out.x = fallbackPose.x + fallbackPose.tx * sOff
+    out.y = fallbackPose.y + fallbackPose.ty * sOff
+    out.z = fallbackPose.z
+    out.tx = fallbackPose.tx
+    out.ty = fallbackPose.ty
+    return out
+end
+
+local function projectChevPt(view, x, y, z)
+    chevProjPt.x, chevProjPt.y, chevProjPt.z = x, y, z
+    return World.project(view, chevProjPt)
 end
 
 -- Projects a ground chevron curved along the spline so it stays legible at low cockpit angles.
@@ -525,52 +565,28 @@ local function drawGroundChevron(list, view, geom, style)
     local rgb = style.rgb
     local coreRgb = style.coreRgb
 
-    local function poseAt(sOff)
-        local p = samples and sampleSplinePose(samples, targetS + sOff, isDriving) or nil
-        if p then return p end
-        if not fallbackPose then return nil end
-        return {
-            x = fallbackPose.x + fallbackPose.tx * sOff,
-            y = fallbackPose.y + fallbackPose.ty * sOff,
-            z = fallbackPose.z,
-            tx = fallbackPose.tx,
-            ty = fallbackPose.ty,
-        }
-    end
-
-    local pFrontTip  = poseAt( bandDepth * 0.55)
-    local pBackTip   = poseAt(-bandDepth * 0.45)
-    local pFrontWing = poseAt(-sweepBack + bandDepth * 0.55)
-    local pBackWing  = poseAt(-sweepBack - bandDepth * 0.45)
+    local pFrontTip  = resolveChevPose(chevPoseFT, samples, targetS,  bandDepth * 0.55, isDriving, fallbackPose)
+    local pBackTip   = resolveChevPose(chevPoseBT, samples, targetS, -bandDepth * 0.45, isDriving, fallbackPose)
+    local pFrontWing = resolveChevPose(chevPoseFW, samples, targetS, -sweepBack + bandDepth * 0.55, isDriving, fallbackPose)
+    local pBackWing  = resolveChevPose(chevPoseBW, samples, targetS, -sweepBack - bandDepth * 0.45, isDriving, fallbackPose)
     if not (pFrontTip and pBackTip and pFrontWing and pBackWing) then return end
 
-    local function lateralPt(p, sideMeters)
-        local rx, ry = p.ty, -p.tx
-        return {
-            x = p.x + rx * sideMeters,
-            y = p.y + ry * sideMeters,
-            z = p.z + zLift,
-        }
-    end
-
-    local fTip = { x = pFrontTip.x, y = pFrontTip.y, z = pFrontTip.z + zLift }
-    local bTip = { x = pBackTip.x,  y = pBackTip.y,  z = pBackTip.z + zLift }
-    local fL   = lateralPt(pFrontWing, -halfW)
-    local fR   = lateralPt(pFrontWing,  halfW)
-    local bL   = lateralPt(pBackWing,  -halfW)
-    local bR   = lateralPt(pBackWing,   halfW)
-
-    local xFT, yFT, dFT, okFT = World.project(view, fTip)
-    local xFL, yFL, _,   okFL = World.project(view, fL)
-    local xFR, yFR, _,   okFR = World.project(view, fR)
-    local xBT, yBT, _,   okBT = World.project(view, bTip)
-    local xBL, yBL, _,   okBL = World.project(view, bL)
-    local xBR, yBR, _,   okBR = World.project(view, bR)
+    local xFT, yFT, dFT, okFT = projectChevPt(view, pFrontTip.x, pFrontTip.y, pFrontTip.z + zLift)
+    local xBT, yBT, _,   okBT = projectChevPt(view, pBackTip.x, pBackTip.y, pBackTip.z + zLift)
+    local fwRx, fwRy = pFrontWing.ty * halfW, -pFrontWing.tx * halfW
+    local bwRx, bwRy = pBackWing.ty * halfW, -pBackWing.tx * halfW
+    local xFL, yFL, _,   okFL = projectChevPt(view, pFrontWing.x - fwRx, pFrontWing.y - fwRy, pFrontWing.z + zLift)
+    local xFR, yFR, _,   okFR = projectChevPt(view, pFrontWing.x + fwRx, pFrontWing.y + fwRy, pFrontWing.z + zLift)
+    local xBL, yBL, _,   okBL = projectChevPt(view, pBackWing.x - bwRx, pBackWing.y - bwRy, pBackWing.z + zLift)
+    local xBR, yBR, _,   okBR = projectChevPt(view, pBackWing.x + bwRx, pBackWing.y + bwRy, pBackWing.z + zLift)
 
     if not (xFT and xFL and xFR and xBT and xBL and xBR) then return end
     if not (okFT or okFL or okFR or okBT or okBL or okBR) then return end
 
-    local fillCol = abgr(brighten(rgb, 0.08), alpha * 0.56)
+    chevFillRgb[1] = rgb[1] + (255 - rgb[1]) * 0.08
+    chevFillRgb[2] = rgb[2] + (255 - rgb[2]) * 0.08
+    chevFillRgb[3] = rgb[3] + (255 - rgb[3]) * 0.08
+    local fillCol = abgr(chevFillRgb, alpha * 0.56)
     local track = Perf.enabled
     local emitted = 0
     if fillCol ~= 0 then
@@ -607,6 +623,78 @@ end
 
 local chevronGeom = {}
 local chevronStyle = {}
+local CHEV_OFF_DRV = { -17.0, -9.2, -1.6, 5.8 }
+local CHEV_OFF_WLK = { -3.6, -1.9, -0.35, 1.25 }
+local CHEV_OFF_CHAIN_DRV = { -5.5, 2.0 }
+local CHEV_OFF_CHAIN_WLK = { -1.4, 0.5 }
+local chevOffSBend = { 0, 0, 0, 0, 0 }
+local chevCoreRgb = { 0, 0, 0 }
+
+local function drawTurnChevronsAt(list, view, m, baseA, isChained, isDriving, iconScale, urg, tNow, samples, occMap, cfg)
+    if iconScale <= 0.02 then return end
+    local halfW = (isDriving and 1.55 or 0.46) * iconScale * (isChained and 0.78 or 1.0)
+    local sweep = (isDriving and 2.65 or 0.76) * iconScale * (isChained and 0.78 or 1.0)
+    local depth = (isDriving and 0.92 or 0.27) * iconScale * (isChained and 0.78 or 1.0)
+
+    local offsets, count
+    if isChained then
+        offsets = isDriving and CHEV_OFF_CHAIN_DRV or CHEV_OFF_CHAIN_WLK
+        count = 2
+    elseif m.severity == "sbend" and m.sEndApex then
+        local lead = isDriving and 12.0 or 2.8
+        local exit = isDriving and 6.0 or 1.4
+        local s0 = m.s - lead
+        local s1 = m.sEndApex + exit
+        count = 5
+        for k = 1, count do
+            chevOffSBend[k] = (s0 + (s1 - s0) * ((k - 1) / (count - 1))) - m.s
+        end
+        offsets = chevOffSBend
+    else
+        offsets = isDriving and CHEV_OFF_DRV or CHEV_OFF_WLK
+        count = 4
+    end
+
+    local minS = isDriving and 2.5 or 0.85
+    local cascadeHz = (isDriving and 1.85 or 1.45) + 3.4 * urg
+    local wavePos = (tNow * cascadeHz) % 1.0
+
+    for k = 1, count do
+        local targetS = m.s + offsets[k]
+        if targetS >= minS then
+            local pose = samples and sampleSplinePoseInto(chevPoseMain, samples, targetS, isDriving) or nil
+            if not pose and k == math.min(3, count) then
+                chevPoseMain.x = m.pos.x
+                chevPoseMain.y = m.pos.y
+                chevPoseMain.z = m.pos.z
+                chevPoseMain.tx = m.tx or 0.0
+                chevPoseMain.ty = m.ty or 1.0
+                chevPoseMain.s = m.s
+                chevPoseMain.idx = m.idx
+                pose = chevPoseMain
+            end
+            if pose then
+                local occMult = evalPointOccMult(pose.s, pose.idx, occMap, cfg)
+                if occMult > 0.01 then
+                    local slot = (count > 1) and ((k - 1) / (count - 1)) or 0.5
+                    local dWave = math.abs(wavePos - slot)
+                    if dWave > 0.5 then dWave = 1.0 - dWave end
+                    local crest = math.exp(-((dWave / (0.22 + 0.06 * urg)) ^ 2))
+                    local waveA = (0.52 + (0.48 + 0.14 * urg) * crest)
+                    local chevA = clamp(baseA * waveA * occMult, 0.0, 1.0)
+                    chevronGeom.samples = samples
+                    chevronGeom.targetS = targetS
+                    chevronGeom.fallbackPose = pose
+                    chevronGeom.halfW = halfW
+                    chevronGeom.sweepBack = sweep
+                    chevronGeom.bandDepth = depth
+                    chevronStyle.alpha = chevA
+                    drawGroundChevron(list, view, chevronGeom, chevronStyle)
+                end
+            end
+        end
+    end
+end
 
 local function drawGroundChevronCallout(list, view, maneuver, rgb, effAlpha, opts)
     local chainedNext = opts.chainedNext
@@ -624,77 +712,15 @@ local function drawGroundChevronCallout(list, view, maneuver, rgb, effAlpha, opt
     if iconScale <= 0.02 and textScale <= 0.02 then return end
 
     local zLift = (profile.groundOffset or (isDriving and 0.09 or 0.04)) + 0.03
-    local coreRgb = brighten(rgb, 0.16)
+    chevCoreRgb[1] = rgb[1] + (255 - rgb[1]) * 0.16
+    chevCoreRgb[2] = rgb[2] + (255 - rgb[2]) * 0.16
+    chevCoreRgb[3] = rgb[3] + (255 - rgb[3]) * 0.16
     local urg = clamp(urgency or 0.0, 0.0, 1.0)
     local tNow = timeSec or 0.0
     chevronGeom.zLift = zLift
     chevronGeom.isDriving = isDriving
     chevronStyle.rgb = rgb
-    chevronStyle.coreRgb = coreRgb
-
-    local function drawTurnChevronsAt(m, baseA, isChained)
-        if iconScale <= 0.02 then return end
-        local halfW = (isDriving and 1.55 or 0.46) * iconScale * (isChained and 0.78 or 1.0)
-        local sweep = (isDriving and 2.65 or 0.76) * iconScale * (isChained and 0.78 or 1.0)
-        local depth = (isDriving and 0.92 or 0.27) * iconScale * (isChained and 0.78 or 1.0)
-
-        local offsets
-        if isChained then
-            offsets = isDriving and { -5.5, 2.0 } or { -1.4, 0.5 }
-        elseif m.severity == "sbend" and m.sEndApex then
-            local lead = isDriving and 12.0 or 2.8
-            local exit = isDriving and 6.0 or 1.4
-            local s0 = m.s - lead
-            local s1 = m.sEndApex + exit
-            offsets = {}
-            local cnt = 5
-            for k = 0, cnt - 1 do
-                offsets[#offsets + 1] = (s0 + (s1 - s0) * (k / (cnt - 1))) - m.s
-            end
-        else
-            offsets = isDriving
-                and { -17.0, -9.2, -1.6, 5.8 }
-                or  { -3.6, -1.9, -0.35, 1.25 }
-        end
-
-        local minS = isDriving and 2.5 or 0.85
-        local count = #offsets
-        local cascadeHz = (isDriving and 1.85 or 1.45) + 3.4 * urg
-        local wavePos = (tNow * cascadeHz) % 1.0
-
-        for k = 1, count do
-            local targetS = m.s + offsets[k]
-            if targetS >= minS then
-                local pose = samples and sampleSplinePose(samples, targetS, isDriving) or nil
-                if not pose and k == math.min(3, count) then
-                    pose = {
-                        x = m.pos.x, y = m.pos.y, z = m.pos.z,
-                        tx = m.tx or 0.0, ty = m.ty or 1.0,
-                        s = m.s, idx = m.idx,
-                    }
-                end
-                if pose then
-                    local occMult = evalPointOccMult(pose.s, pose.idx, occMap, cfg)
-                    if occMult > 0.01 then
-                        local slot = (count > 1) and ((k - 1) / (count - 1)) or 0.5
-                        local dWave = math.abs(wavePos - slot)
-                        if dWave > 0.5 then dWave = 1.0 - dWave end
-                        local crest = math.exp(-((dWave / (0.22 + 0.06 * urg)) ^ 2))
-                        local waveA = (0.52 + (0.48 + 0.14 * urg) * crest)
-                        local chevA = clamp(baseA * waveA * occMult, 0.0, 1.0)
-                        chevronGeom.samples = samples
-                        chevronGeom.targetS = targetS
-                        chevronGeom.fallbackPose = pose
-                        chevronGeom.halfW = halfW
-                        chevronGeom.sweepBack = sweep
-                        chevronGeom.bandDepth = depth
-                        chevronStyle.alpha = chevA
-                        drawGroundChevron(list, view, chevronGeom, chevronStyle)
-                    end
-                end
-            end
-        end
-    end
+    chevronStyle.coreRgb = chevCoreRgb
 
     if maneuver.kind == "dest" then
         if iconScale > 0.02 then
@@ -709,7 +735,7 @@ local function drawGroundChevronCallout(list, view, maneuver, rgb, effAlpha, opt
                 local p2 = { x = maneuver.pos.x,     y = maneuver.pos.y - r, z = z }
                 local p3 = { x = maneuver.pos.x - r, y = maneuver.pos.y,     z = z }
                 local bloomC = abgr(rgb, a * 0.28 * pulse)
-                local coreC  = abgr(coreRgb, a * 0.92 * pulse)
+                local coreC  = abgr(chevCoreRgb, a * 0.92 * pulse)
                 drawWorldLine(list, view, p0, p1, bloomC, 4.2)
                 drawWorldLine(list, view, p1, p2, bloomC, 4.2)
                 drawWorldLine(list, view, p2, p3, bloomC, 4.2)
@@ -724,7 +750,7 @@ local function drawGroundChevronCallout(list, view, maneuver, rgb, effAlpha, opt
                 local q1 = { x = maneuver.pos.x + ri, y = maneuver.pos.y,      z = z }
                 local q2 = { x = maneuver.pos.x,      y = maneuver.pos.y - ri, z = z }
                 local q3 = { x = maneuver.pos.x - ri, y = maneuver.pos.y,      z = z }
-                local innerC = abgr(coreRgb, a * 0.65 * pulse)
+                local innerC = abgr(chevCoreRgb, a * 0.65 * pulse)
                 drawWorldLine(list, view, q0, q1, innerC, 1.4)
                 drawWorldLine(list, view, q1, q2, innerC, 1.4)
                 drawWorldLine(list, view, q2, q3, innerC, 1.4)
@@ -768,9 +794,9 @@ local function drawGroundChevronCallout(list, view, maneuver, rgb, effAlpha, opt
             end
         end
     else
-        drawTurnChevronsAt(maneuver, effAlpha, false)
+        drawTurnChevronsAt(list, view, maneuver, effAlpha, false, isDriving, iconScale, urg, tNow, samples, occMap, cfg)
         if isDriving and cfg.driving.showChainedHint and chainedNext and chainedNext.kind == "turn" then
-            drawTurnChevronsAt(chainedNext, effAlpha * 0.55, true)
+            drawTurnChevronsAt(list, view, chainedNext, effAlpha * 0.55, true, isDriving, iconScale, urg, tNow, samples, occMap, cfg)
         end
     end
 
@@ -778,19 +804,14 @@ local function drawGroundChevronCallout(list, view, maneuver, rgb, effAlpha, opt
         local occMult = evalPointOccMult(maneuver.s, maneuver.idx, occMap, cfg)
         local txtA = effAlpha * occMult
         if txtA > 0.02 then
-            local tagPt = {
-                x = maneuver.pos.x,
-                y = maneuver.pos.y,
-                z = maneuver.pos.z + zLift + (isDriving and 0.42 or 0.26),
-            }
-            local sx, sy, _, onScreen = World.project(view, tagPt)
+            local sx, sy, _, onScreen = projectChevPt(view, maneuver.pos.x, maneuver.pos.y, maneuver.pos.z + zLift + (isDriving and 0.42 or 0.26))
             if sx and onScreen then
                 local uiScale = math.max(0.75, view.h / 1440.0)
                 local baseFont = getBaseFontSize()
                 local fontSize = baseFont * (isDriving and 1.05 or 0.92) * uiScale * textScale
                 local label = formatDistance(maneuver.s)
                 local textW = estimateTextWidth(label, fontSize)
-                local coreCol = abgr(coreRgb, txtA * 0.94)
+                local coreCol = abgr(chevCoreRgb, txtA * 0.94)
                 local shadowCol = abgr({ 5, 9, 14 }, txtA * 0.84)
                 local tx = sx - textW * 0.5
                 local ty = sy - fontSize * 0.9

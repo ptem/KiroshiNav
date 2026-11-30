@@ -11,6 +11,21 @@ local math_max = math.max
 local math_min = math.min
 local math_tan = math.tan
 local math_rad = math.rad
+local math_floor = math.floor
+
+-- Reused CET userdata scratch objects (avoids thousands of C++ __gc finalizers per second).
+local camTransform = nil
+local rayFromVec = nil
+local rayToVec = nil
+local rayDynFromVec = nil
+local occFromVec = nil
+
+local function setVec4(v, x, y, z)
+    v.x = x
+    v.y = y
+    v.z = z
+    return v
+end
 
 -- Static pcall wrappers (avoids per-call FNEW closure allocations and LuaJIT trace aborts).
 local function callSyncRaycast(queries, from, to, group)
@@ -52,8 +67,8 @@ end
 local function captureViewInner(out)
     local cs = Game.GetCameraSystem()
     if not IsDefined(cs) then return nil end
-    local t = Transform.new()
-    if not cs:GetActiveCameraWorldTransform(t) then return nil end
+    if not camTransform then camTransform = Transform.new() end
+    if not cs:GetActiveCameraWorldTransform(camTransform) then return nil end
     local w, h = GetDisplayResolution()
     if not w or w <= 0 or not h or h <= 0 then return nil end
     local fov = cs:GetActiveCameraFOV()
@@ -61,7 +76,7 @@ local function captureViewInner(out)
     local aspect = cs:GetAspectRatio()
     if not aspect or aspect <= 0 then aspect = w / h end
 
-    local pos = t:GetPosition()
+    local pos = camTransform:GetPosition()
     local r = cs:GetActiveCameraRight()
     local u = cs:GetActiveCameraUp()
     local f = cs:GetActiveCameraForward()
@@ -162,10 +177,15 @@ end
 
 -- Downward Static raycast; returns (hitZ, startedInside).
 local function castDownwardGround(x, y, fromZ, toZ, minNormalZ, queries)
-    local from = Vector4.new(x, y, fromZ, 1.0)
-    local to = Vector4.new(x, y, toZ, 1.0)
+    if not rayFromVec then
+        rayFromVec = Vector4.new(x, y, fromZ, 1.0)
+        rayToVec = Vector4.new(x, y, toZ, 1.0)
+    else
+        setVec4(rayFromVec, x, y, fromZ)
+        setVec4(rayToVec, x, y, toZ)
+    end
     if Perf.enabled then Perf.curRayGround = Perf.curRayGround + 1 end
-    local ok, hit, trace = pcall(callSyncRaycast, queries, from, to, "Static")
+    local ok, hit, trace = pcall(callSyncRaycast, queries, rayFromVec, rayToVec, "Static")
     if not (ok and hit and trace and trace.position) then
         return nil, false
     end
@@ -262,10 +282,23 @@ local function isOccludedXYZ(camOrigin, tx, ty, tz, queries, dynOpts, fromStatic
     if pullback > 0.20 then pullback = 0.20 end
     local endDist = dist - pullback
     local stopFrac = endDist / dist
-    local to = Vector4.new(cx + dx * stopFrac, cy + dy * stopFrac, cz + dz * stopFrac, 1.0)
-    local fromStatic = fromStaticCached or Vector4.new(cx, cy, cz, 1.0)
+    local toX, toY, toZ = cx + dx * stopFrac, cy + dy * stopFrac, cz + dz * stopFrac
+    if not rayToVec then
+        rayToVec = Vector4.new(toX, toY, toZ, 1.0)
+    else
+        setVec4(rayToVec, toX, toY, toZ)
+    end
+    local fromStatic = fromStaticCached
+    if not fromStatic then
+        if not rayFromVec then
+            rayFromVec = Vector4.new(cx, cy, cz, 1.0)
+        else
+            setVec4(rayFromVec, cx, cy, cz)
+        end
+        fromStatic = rayFromVec
+    end
     if Perf.enabled then Perf.curRayOccS = Perf.curRayOccS + 1 end
-    local okS, hitS = pcall(callSyncRaycast, queries, fromStatic, to, "Static")
+    local okS, hitS = pcall(callSyncRaycast, queries, fromStatic, rayToVec, "Static")
     if okS and hitS == true then
         return true
     end
@@ -275,16 +308,25 @@ local function isOccludedXYZ(camOrigin, tx, ty, tz, queries, dynOpts, fromStatic
         local ux, uy, uz = dx * invD, dy * invD, dz * invD
         local tStart = computeSelfClearT(camOrigin, ux, uy, uz, dynOpts.selfCenter, dynOpts.selfRadius)
         if tStart < (endDist - 0.15) then
-            local fromDyn = (tStart > 0.01)
-                and Vector4.new(cx + ux * tStart, cy + uy * tStart, cz + uz * tStart, 1.0)
-                or fromStatic
+            local fromDyn
+            if tStart > 0.01 then
+                local fx, fy, fz = cx + ux * tStart, cy + uy * tStart, cz + uz * tStart
+                if not rayDynFromVec then
+                    rayDynFromVec = Vector4.new(fx, fy, fz, 1.0)
+                else
+                    setVec4(rayDynFromVec, fx, fy, fz)
+                end
+                fromDyn = rayDynFromVec
+            else
+                fromDyn = fromStatic
+            end
             if Perf.enabled then Perf.curRayOccV = Perf.curRayOccV + 1 end
-            local okV, hitV = pcall(callSyncRaycast, queries, fromDyn, to, "Vehicle")
+            local okV, hitV = pcall(callSyncRaycast, queries, fromDyn, rayToVec, "Vehicle")
             if okV and hitV == true then
                 return true
             end
             if Perf.enabled then Perf.curRayOccD = Perf.curRayOccD + 1 end
-            local okD, hitD = pcall(callSyncRaycast, queries, fromDyn, to, "Dynamic")
+            local okD, hitD = pcall(callSyncRaycast, queries, fromDyn, rayToVec, "Dynamic")
             if okD and hitD == true then
                 return true
             end
@@ -311,10 +353,15 @@ function World.hasClearLOS(a, b, queries)
     queries = queries or Game.GetSpatialQueriesSystem()
     if not IsDefined(queries) then return true end
 
-    local from = Vector4.new(a.x, a.y, a.z, 1.0)
-    local to = Vector4.new(b.x, b.y, b.z, 1.0)
+    if not rayFromVec then
+        rayFromVec = Vector4.new(a.x, a.y, a.z, 1.0)
+        rayToVec = Vector4.new(b.x, b.y, b.z, 1.0)
+    else
+        setVec4(rayFromVec, a.x, a.y, a.z)
+        setVec4(rayToVec, b.x, b.y, b.z)
+    end
     if Perf.enabled then Perf.curRayLos = Perf.curRayLos + 1 end
-    local ok, hit = pcall(callSyncRaycast, queries, from, to, "Static")
+    local ok, hit = pcall(callSyncRaycast, queries, rayFromVec, rayToVec, "Static")
     return not (ok and hit == true)
 end
 
@@ -377,8 +424,27 @@ local function refineOccEdge(viewOrigin, samples, idxA, occA, lift, queries, dyn
     occEdgesBuf[idxA] = (lo + hi) * 0.5
 end
 
+local function resolveOccSpan(camOrigin, samples, iA, occA, iB, occB, lift, queries, dynOpts, bisectSteps, fromStatic)
+    if occA == occB then
+        for k = iA + 1, iB - 1 do
+            occMapBuf[k] = occA
+        end
+        return
+    end
+    if (iB - iA) == 1 then
+        refineOccEdge(camOrigin, samples, iA, occA, lift, queries, dynOpts, bisectSteps, fromStatic)
+        return
+    end
+    local mid = math_floor((iA + iB) * 0.5)
+    local ms = samples[mid]
+    local occM = isOccludedXYZ(camOrigin, ms.x, ms.y, ms.z + lift, queries, dynOpts, fromStatic)
+    occMapBuf[mid] = occM
+    resolveOccSpan(camOrigin, samples, iA, occA, mid, occM, lift, queries, dynOpts, bisectSteps, fromStatic)
+    resolveOccSpan(camOrigin, samples, mid, occM, iB, occB, lift, queries, dynOpts, bisectSteps, fromStatic)
+end
+
 -- Per-sample route occlusion with frustum culling, hidden-beam narrowing,
--- bisected edge fractions (occMap.edges), and dilated arc intervals (occMap.intervals).
+-- distance-adaptive stride (stride 4 beyond 95m driving), bisected edge fractions, and dilated arc intervals.
 function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     clearOccBuffers()
     if cfg.occlusionMode == "off" or not view or not route or not route.samples then
@@ -444,15 +510,22 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     local limitXScale = tanHalf * aspect * 1.65
     local limitYScale = tanHalf * 1.55
     local camOrigin = view.origin
-    local fromStatic = Vector4.new(camOrigin.x, camOrigin.y, camOrigin.z, 1.0)
+    if not occFromVec then
+        occFromVec = Vector4.new(camOrigin.x, camOrigin.y, camOrigin.z, 1.0)
+    else
+        setVec4(occFromVec, camOrigin.x, camOrigin.y, camOrigin.z)
+    end
+    local fromStatic = occFromVec
 
     local firstIdx = nil
     local lastIdx = nil
     local prevIdx = nil
     local prevOcc = nil
 
-    for i = 1, n, stride do
+    local i = 1
+    while i <= n do
         local s = samples[i]
+        local step = (isDriving and s.s > 95.0) and 4 or stride
         if s.s >= minCheckS then
             if s.s > maxCheckS then break end
             if isSampleNearFrustum(view, s.x, s.y, s.z + lift, limitXScale, limitYScale) then
@@ -462,27 +535,7 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
                 occMapBuf[i] = occ
 
                 if prevIdx ~= nil then
-                    if stride == 1 then
-                        if occ ~= prevOcc then
-                            refineOccEdge(camOrigin, samples, prevIdx, prevOcc, lift, queries, dynOpts, bisectSteps, fromStatic)
-                        end
-                    else
-                        -- Stride 2: only check midpoint and bisect when endpoints disagree.
-                        local midIdx = prevIdx + 1
-                        if occ == prevOcc then
-                            occMapBuf[midIdx] = occ
-                        else
-                            local ms = samples[midIdx]
-                            local midOcc = isOccludedXYZ(camOrigin, ms.x, ms.y, ms.z + lift, queries, dynOpts, fromStatic)
-                            occMapBuf[midIdx] = midOcc
-                            if midOcc ~= prevOcc then
-                                refineOccEdge(camOrigin, samples, prevIdx, prevOcc, lift, queries, dynOpts, bisectSteps, fromStatic)
-                            end
-                            if occ ~= midOcc then
-                                refineOccEdge(camOrigin, samples, midIdx, midOcc, lift, queries, dynOpts, bisectSteps, fromStatic)
-                            end
-                        end
-                    end
+                    resolveOccSpan(camOrigin, samples, prevIdx, prevOcc, i, occ, lift, queries, dynOpts, bisectSteps, fromStatic)
                 end
                 prevIdx = i
                 prevOcc = occ
@@ -491,18 +544,17 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
                 prevOcc = nil
             end
         end
+        i = i + step
     end
 
-    -- Cover final sample if stride 2 stopped at n - 1.
-    if stride == 2 and prevIdx == n - 1 and samples[n].s <= maxCheckS then
+    -- Cover final sample if stride stepped past n.
+    if prevIdx ~= nil and prevIdx < n and samples[n].s <= maxCheckS then
         local sn = samples[n]
         if isSampleNearFrustum(view, sn.x, sn.y, sn.z + lift, limitXScale, limitYScale) then
             local lastOcc = isOccludedXYZ(camOrigin, sn.x, sn.y, sn.z + lift, queries, dynOpts, fromStatic)
             occMapBuf[n] = lastOcc
             lastIdx = n
-            if lastOcc ~= prevOcc then
-                refineOccEdge(camOrigin, samples, n - 1, prevOcc, lift, queries, dynOpts, bisectSteps, fromStatic)
-            end
+            resolveOccSpan(camOrigin, samples, prevIdx, prevOcc, n, lastOcc, lift, queries, dynOpts, bisectSteps, fromStatic)
         end
     end
 

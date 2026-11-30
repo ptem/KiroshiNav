@@ -83,6 +83,24 @@ local QUEST_VARIANTS = {
     "DefaultQuest", "ExclamationMark", "Quest", "Story", "ImportantInteraction",
 }
 
+local METRO_VARIANTS = { "NCART", "Metro" }
+local RELIC_VARIANTS = { "RelicDevice", "Relic" }
+
+local function readMappinVariantInfo(mappin)
+    local variant = mappin:GetVariant()
+    if not variant then return "", "" end
+    local rv = tostring(variant)
+    local wsOut = ""
+    local group = MappinUtils.GetMappinsGroup(variant)
+    if IsDefined(group) then
+        local ws = NameToString(group:WidgetState())
+        if ws and ws ~= "" and ws ~= "None" then
+            wsOut = ws
+        end
+    end
+    return rv, wsOut
+end
+
 -- Checks specific mappin variants before WidgetState() so NCPD scanner hustles
 -- (which share the Quest track slot) are not classified as Quests.
 -- Returns: categoryKey, rawVariantStr, rawWidgetStateStr
@@ -91,25 +109,17 @@ local function resolveMappinCategory(mappin, fallbackState, kind)
     local rawWidgetState = ""
 
     if IsDefined(mappin) then
-        pcall(function()
-            local variant = mappin:GetVariant()
-            if variant then
-                rawVariant = tostring(variant)
-                local group = MappinUtils.GetMappinsGroup(variant)
-                if IsDefined(group) then
-                    local ws = NameToString(group:WidgetState())
-                    if ws and ws ~= "" and ws ~= "None" then
-                        rawWidgetState = ws
-                    end
-                end
-            end
-        end)
+        local ok, rv, ws = pcall(readMappinVariantInfo, mappin)
+        if ok then
+            rawVariant = rv or ""
+            rawWidgetState = ws or ""
+        end
     end
 
     if rawVariant ~= "" then
-        if matchAny(rawVariant, { "NCART", "Metro" }) then
+        if matchAny(rawVariant, METRO_VARIANTS) then
             return "metro", rawVariant, rawWidgetState
-        elseif matchAny(rawVariant, { "RelicDevice", "Relic" }) then
+        elseif matchAny(rawVariant, RELIC_VARIANTS) then
             return "relic", rawVariant, rawWidgetState
         elseif matchAny(rawVariant, NCPD_VARIANTS) then
             return "ncpd", rawVariant, rawWidgetState
@@ -162,84 +172,107 @@ function Route.colorForState(stateName, cfg)
     return (defPalette and (defPalette[cat] or defPalette.other)) or { 96, 220, 245 }
 end
 
+local rawPtsPool = {}
+local rawPtsBuf = {}
+local lastRawPtsCount = 0
+local rawResBuf = {}
+
+local function readMappinWorldPos(mappin)
+    return mappin:GetWorldPosition()
+end
+
+local function readRawInner(cfg)
+    local iwn = InWorldNavigation.GetInstance()
+    if not IsDefined(iwn) then return nil end
+    local mmcc = iwn.mmcc
+    if not IsDefined(mmcc) then return nil end
+
+    local poiMappin = mmcc:GetPOIMappin()
+    local questMappin = mmcc:GetQuestMappin()
+    local hasPoiPin = IsDefined(poiMappin)
+    local hasQuestPin = IsDefined(questMappin)
+    local poiPts = hasPoiPin and mmcc.poiPoints or nil
+    local questPts = hasQuestPin and mmcc.questPoints or nil
+
+    local hasPoiPath = poiPts ~= nil and #poiPts >= 2
+    local hasQuestPath = questPts ~= nil and #questPts >= 2
+
+    local chosenPts, kind, mappin, fallback
+    if cfg.prioritizePoi and (hasPoiPath or (hasPoiPin and not hasQuestPath)) then
+        chosenPts = poiPts
+        kind = "poi"
+        mappin = poiMappin
+        fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
+    elseif hasQuestPath or (hasQuestPin and not hasPoiPath) then
+        chosenPts = questPts
+        kind = "quest"
+        mappin = questMappin
+        fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
+    elseif hasPoiPath or hasPoiPin then
+        chosenPts = poiPts
+        kind = "poi"
+        mappin = poiMappin
+        fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
+    else
+        return nil
+    end
+
+    local nPts = 0
+    if chosenPts and #chosenPts >= 2 then
+        nPts = #chosenPts
+        for i = 1, nPts do
+            local p = chosenPts[i]
+            local slot = rawPtsPool[i]
+            if not slot then
+                slot = { x = p.x, y = p.y, z = p.z }
+                rawPtsPool[i] = slot
+            else
+                slot.x = p.x
+                slot.y = p.y
+                slot.z = p.z
+            end
+            rawPtsBuf[i] = slot
+        end
+    end
+    for i = nPts + 1, lastRawPtsCount do
+        rawPtsBuf[i] = nil
+    end
+    lastRawPtsCount = nPts
+
+    local category, rawVariant, rawWidgetState = resolveMappinCategory(mappin, fallback, kind)
+
+    local mappinPos = nil
+    if IsDefined(mappin) then
+        local okPos, mp = pcall(readMappinWorldPos, mappin)
+        if okPos and mp then
+            mappinPos = { x = mp.x, y = mp.y, z = mp.z }
+        end
+    end
+
+    local hasGpsPath = (nPts >= 2)
+    if not hasGpsPath and not mappinPos then
+        return nil
+    end
+
+    rawResBuf.points = rawPtsBuf
+    rawResBuf.hasGpsPath = hasGpsPath
+    rawResBuf.kind = kind
+    rawResBuf.state = category
+    rawResBuf.rawVariant = rawVariant
+    rawResBuf.rawWidgetState = rawWidgetState
+    rawResBuf.color = Route.colorForState(category, cfg)
+    rawResBuf.mappinPos = mappinPos
+    rawResBuf.mappinHint = rawVariant
+    return rawResBuf
+end
+
 -- Reads GPS points from MinimapContainerController, or returns mappin-only metadata
 -- (hasGpsPath = false) when a tracked waypoint has no road path.
 function Route.readRaw(cfg)
     if not InWorldNavigation then
         return nil, "Missing dependency: In-World Navigation (in_world_navigation.dll)"
     end
-    local ok, result = pcall(function()
-        local iwn = InWorldNavigation.GetInstance()
-        if not IsDefined(iwn) then return nil end
-        local mmcc = iwn.mmcc
-        if not IsDefined(mmcc) then return nil end
-
-        local poiMappin = mmcc:GetPOIMappin()
-        local questMappin = mmcc:GetQuestMappin()
-        local hasPoiPin = IsDefined(poiMappin)
-        local hasQuestPin = IsDefined(questMappin)
-        local poiPts = hasPoiPin and mmcc.poiPoints or nil
-        local questPts = hasQuestPin and mmcc.questPoints or nil
-
-        local hasPoiPath = poiPts ~= nil and #poiPts >= 2
-        local hasQuestPath = questPts ~= nil and #questPts >= 2
-
-        local chosenPts, kind, mappin, fallback
-        if cfg.prioritizePoi and (hasPoiPath or (hasPoiPin and not hasQuestPath)) then
-            chosenPts = poiPts
-            kind = "poi"
-            mappin = poiMappin
-            fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
-        elseif hasQuestPath or (hasQuestPin and not hasPoiPath) then
-            chosenPts = questPts
-            kind = "quest"
-            mappin = questMappin
-            fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
-        elseif hasPoiPath or hasPoiPin then
-            chosenPts = poiPts
-            kind = "poi"
-            mappin = poiMappin
-            fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
-        else
-            return nil
-        end
-
-        local pts = {}
-        if chosenPts and #chosenPts >= 2 then
-            for i = 1, #chosenPts do
-                local p = chosenPts[i]
-                pts[i] = { x = p.x, y = p.y, z = p.z }
-            end
-        end
-
-        local category, rawVariant, rawWidgetState = resolveMappinCategory(mappin, fallback, kind)
-
-        local mappinPos = nil
-        if IsDefined(mappin) then
-            local okPos, mp = pcall(function() return mappin:GetWorldPosition() end)
-            if okPos and mp then
-                mappinPos = { x = mp.x, y = mp.y, z = mp.z }
-            end
-        end
-
-        local hasGpsPath = (#pts >= 2)
-        if not hasGpsPath and not mappinPos then
-            return nil
-        end
-
-        return {
-            points = pts,
-            hasGpsPath = hasGpsPath,
-            kind = kind,
-            state = category,
-            rawVariant = rawVariant,
-            rawWidgetState = rawWidgetState,
-            color = Route.colorForState(category, cfg),
-            mappinPos = mappinPos,
-            mappinHint = rawVariant,
-        }
-    end)
-
+    local ok, result = pcall(readRawInner, cfg)
     if not ok then
         return nil, result
     end
@@ -1982,8 +2015,20 @@ function Route.sync(cfg, playerPos, isDriving, cached)
         local pinStep = (cached.lastMappinPos and raw.mappinPos) and dist3D(cached.lastMappinPos, raw.mappinPos) or 0.0
         local maxStep = math.max(destStep, pinStep)
 
-        cached.lastRawDest = { x = rawDest.x, y = rawDest.y, z = rawDest.z }
-        cached.lastMappinPos = raw.mappinPos and { x = raw.mappinPos.x, y = raw.mappinPos.y, z = raw.mappinPos.z } or nil
+        if cached.lastRawDest then
+            cached.lastRawDest.x, cached.lastRawDest.y, cached.lastRawDest.z = rawDest.x, rawDest.y, rawDest.z
+        else
+            cached.lastRawDest = { x = rawDest.x, y = rawDest.y, z = rawDest.z }
+        end
+        if raw.mappinPos then
+            if cached.lastMappinPos then
+                cached.lastMappinPos.x, cached.lastMappinPos.y, cached.lastMappinPos.z = raw.mappinPos.x, raw.mappinPos.y, raw.mappinPos.z
+            else
+                cached.lastMappinPos = { x = raw.mappinPos.x, y = raw.mappinPos.y, z = raw.mappinPos.z }
+            end
+        else
+            cached.lastMappinPos = nil
+        end
 
         local kindChanged = (cached.kind ~= raw.kind)
         local teleported = (maxStep > 45.0)
