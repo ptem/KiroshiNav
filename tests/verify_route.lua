@@ -1,0 +1,667 @@
+-- LuaJIT 2.1 verification harness for KiroshiNav Route.sync and mount/dismount GPS handling.
+-- Usage: luajit tests/verify_route.lua [path/to/src]
+
+local scriptDir = (debug.getinfo(1, "S").source:gsub("^@", ""):match("^(.*)[/\\]") or ".")
+local MOD_DIR = arg[1] or (scriptDir .. "/../src")
+package.path = MOD_DIR .. "/?.lua;" .. package.path
+
+-- Minimal CET globals required by config.lua, world.lua, route.lua, and init.lua.
+json = {
+    encode = function() return "{}" end,
+    decode = function() return {} end,
+}
+
+spdlog = {
+    info = function() end,
+    warning = function() end,
+    error = function() end,
+}
+
+function IsDefined(obj)
+    return obj ~= nil
+end
+
+function NameToString(name)
+    return tostring(name or "")
+end
+
+CName = {
+    new = function(s) return tostring(s) end,
+}
+
+Vector4 = {
+    new = function(x, y, z, w)
+        return { x = x or 0.0, y = y or 0.0, z = z or 0.0, w = w or 1.0 }
+    end,
+}
+
+Transform = {
+    new = function()
+        local pos = { x = 0.0, y = 0.0, z = 0.0 }
+        return {
+            GetPosition = function() return pos end,
+        }
+    end,
+}
+
+function EnumInt(v)
+    return tonumber(v) or 0
+end
+
+gamePSMVision = { Default = 0 }
+gamePSMVehicle = { Transition = 4 }
+gamePSMUpperBodyStates = { Aim = 6 }
+vehicleEState = { On = 2 }
+
+-- Flat ground at Z = 0.0 with unobstructed LOS.
+local mockSpatialQueries = {
+    SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" and from.z > 0.0 and to.z < 0.0 then
+            return true, {
+                position = { x = from.x, y = from.y, z = 0.0 },
+                normal = { x = 0.0, y = 0.0, z = 1.0 },
+            }
+        end
+        return false, nil
+    end,
+}
+
+local mockCameraSystem = {
+    GetActiveCameraWorldTransform = function() return true end,
+    GetActiveCameraFOV = function() return 80.0 end,
+    GetAspectRatio = function() return 16.0 / 9.0 end,
+    GetActiveCameraRight = function() return { x = 1.0, y = 0.0, z = 0.0 } end,
+    GetActiveCameraUp = function() return { x = 0.0, y = 0.0, z = 1.0 } end,
+    GetActiveCameraForward = function() return { x = 0.0, y = 1.0, z = 0.0 } end,
+}
+
+function GetDisplayResolution()
+    return 1920, 1080
+end
+
+local mockQuestMappin = {
+    GetVariant = function() return "DefaultQuestVariant" end,
+    GetWorldPosition = function(self) return self.pos end,
+    pos = { x = 0.0, y = 235.0, z = 0.0 },
+}
+
+local mockMMCC = {
+    questPoints = nil,
+    poiPoints = nil,
+    GetQuestMappin = function() return mockQuestMappin end,
+    GetPOIMappin = function() return nil end,
+}
+
+local mockIWN = {
+    mmcc = mockMMCC,
+    questState = "Quest",
+    poiState = "Gigs",
+}
+
+InWorldNavigation = {
+    GetInstance = function() return mockIWN end,
+}
+
+local mockBlackboardState = {
+    inMenu = false,
+    vision = 0,
+    vehicle = 0,
+    sceneTier = 1,
+    upperBody = 0,
+    autodrive = false,
+}
+
+local mockDefs = {
+    UI_System = { IsInMenu = "IsInMenu" },
+    PlayerStateMachine = {
+        Vision = "Vision",
+        Vehicle = "Vehicle",
+        SceneTier = "SceneTier",
+        UpperBody = "UpperBody",
+    },
+    UI_AutodriveData = { AutoDriveEnabled = "AutoDriveEnabled" },
+}
+
+local mockUIBB = {
+    GetBool = function(_, key)
+        if key == "IsInMenu" then return mockBlackboardState.inMenu end
+        if key == "AutoDriveEnabled" then return mockBlackboardState.autodrive end
+        return false
+    end,
+}
+
+local mockPSMBB = {
+    GetInt = function(_, key)
+        if key == "Vision" then return mockBlackboardState.vision end
+        if key == "Vehicle" then return mockBlackboardState.vehicle end
+        if key == "SceneTier" then return mockBlackboardState.sceneTier end
+        if key == "UpperBody" then return mockBlackboardState.upperBody end
+        return 0
+    end,
+}
+
+local mockVehicle = {
+    speed = 0.0,
+    powered = true,
+    GetCurrentSpeed = function(self) return self.speed end,
+    GetWorldForward = function() return { x = 0.0, y = 1.0, z = 0.0 } end,
+    IsEngineTurnedOn = function(self) return self.powered end,
+}
+
+local mockPlayer = {
+    pos = { x = 0.0, y = 5.0, z = 0.0 },
+    mounted = false,
+    GetWorldPosition = function(self) return self.pos end,
+    GetMountedVehicle = function(self) return self.mounted and mockVehicle or nil end,
+    GetPlayerStateMachineBlackboard = function() return mockPSMBB end,
+    GetHudManager = function()
+        return { IsBraindanceActive = function() return false end }
+    end,
+    IsInCombat = function() return false end,
+}
+
+VehicleComponent = {
+    IsDriver = function() return true end,
+}
+
+StatusEffectSystem = {
+    ObjectHasStatusEffectWithTag = function() return false end,
+}
+
+Game = {
+    GetPlayer = function() return mockPlayer end,
+    GetAllBlackboardDefs = function() return mockDefs end,
+    GetSpatialQueriesSystem = function() return mockSpatialQueries end,
+    GetCameraSystem = function() return mockCameraSystem end,
+    GetBlackboardSystem = function()
+        return { Get = function() return mockUIBB end }
+    end,
+    GetPhotoModeSystem = function()
+        return { IsPhotoModeActive = function() return false end }
+    end,
+    GetTimeSystem = function()
+        return {
+            GetGameTime = function()
+                return { Hours = function() return 2 end, Minutes = function() return 0 end }
+            end,
+        }
+    end,
+    GetScriptableSystemsContainer = function() return nil end,
+    GetAudioSystem = function() return nil end,
+    IsEntityInInteriorArea = function() return false end,
+}
+
+local Config = require("config")
+local World = require("world")
+local Route = require("route")
+
+local cfg = Config.deepCopy(Config.DEFAULTS)
+
+local function makeLine(x, ys)
+    local pts = {}
+    for i = 1, #ys do
+        pts[i] = { x = x, y = ys[i], z = 0.0 }
+    end
+    return pts
+end
+
+local function avgAbsXInYRange(samples, yLo, yHi)
+    local sum, cnt = 0.0, 0
+    for i = 1, #samples do
+        local s = samples[i]
+        if s.y >= yLo and s.y <= yHi then
+            sum = sum + math.abs(s.x)
+            cnt = cnt + 1
+        end
+    end
+    assert(cnt > 0, "expected samples in Y range")
+    return sum / cnt
+end
+
+local function avgXInYRange(samples, yLo, yHi)
+    local sum, cnt = 0.0, 0
+    for i = 1, #samples do
+        local s = samples[i]
+        if s.y >= yLo and s.y <= yHi then
+            sum = sum + s.x
+            cnt = cnt + 1
+        end
+    end
+    assert(cnt > 0, "expected samples in Y range")
+    return sum / cnt
+end
+
+-- 1. Driving: parallel sidewalk (x=5.5) -> road lane (x=0.0) swap must rebuild silently.
+do
+    local sidewalkPts = makeLine(5.5, { 0, 25, 60, 120, 180, 228, 235 })
+    sidewalkPts[#sidewalkPts].x = 0.0 -- same destination pin
+    mockQuestMappin.pos = { x = 0.0, y = 235.0, z = 0.0 }
+    mockMMCC.questPoints = sidewalkPts
+
+    local playerPos = { x = 0.0, y = 5.0, z = 0.0 }
+    local cached, ev0, reb0 = Route.sync(cfg, playerPos, true, nil)
+    assert(cached and reb0 == true and ev0 == "new_route", "initial build should succeed")
+    assert(cached.rawPoints and #cached.rawPoints == #sidewalkPts, "cached.rawPoints snapshot missing")
+    assert(math.abs(avgXInYRange(cached.samples, 30, 160) - 5.5) < 0.4, "initial spline should sit on sidewalk x=5.5")
+
+    -- Switch GPSSystem to the parallel driving lane 5.5m away (well inside old 12m recalc / 18m lateral gates).
+    local roadPts = makeLine(0.0, { 0, 25, 60, 120, 180, 235 })
+    mockMMCC.questPoints = roadPts
+
+    local synced, ev1, reb1 = Route.sync(cfg, playerPos, true, cached)
+    assert(reb1 == true, "5.5m sidewalk->road switch while driving must trigger rebuild")
+    assert(ev1 == nil, "5.5m lane/sidewalk settle should rebuild silently without recalc event, got " .. tostring(ev1))
+    assert(avgAbsXInYRange(synced.samples, 30, 160) < 0.3, "rebuilt spline must sit on road lane x=0.0")
+    -- Verify pooled rawPtsBuf mutation did not alias old cached.rawPoints.
+    assert(math.abs(cached.rawPoints[2].x - 5.5) < 1e-4, "old cached.rawPoints must remain immutable after pooling")
+    print("[PASS] driving sidewalk -> road lane swap rebuilds silently")
+end
+
+-- 2. Walking (dismount reverse race): road lane (x=0.0) -> sidewalk (x=4.5) must rebuild silently.
+do
+    local roadPts = makeLine(0.0, { 0, 15, 35, 70, 120 })
+    mockQuestMappin.pos = { x = 0.0, y = 120.0, z = 0.0 }
+    mockMMCC.questPoints = roadPts
+
+    local playerPos = { x = 2.0, y = 5.0, z = 0.0 }
+    local cached, _, reb0 = Route.sync(cfg, playerPos, false, nil)
+    assert(cached and reb0 == true, "initial walking build failed")
+    assert(avgAbsXInYRange(cached.samples, 15, 60) < 0.3, "initial walking spline should start on road x=0")
+
+    -- GPSSystem pushes on-foot sidewalk path 4.5m sideways (< 5.5m walking recalc / < 7.0m lateral).
+    local sidewalkPts = makeLine(4.5, { 0, 15, 35, 70, 120 })
+    sidewalkPts[#sidewalkPts].x = 0.0
+    mockMMCC.questPoints = sidewalkPts
+
+    local synced, ev1, reb1 = Route.sync(cfg, playerPos, false, cached)
+    assert(reb1 == true, "4.5m road->sidewalk switch while walking must trigger rebuild")
+    assert(ev1 == nil, "4.5m walking mode-settle should be silent, got " .. tostring(ev1))
+    assert(math.abs(avgXInYRange(synced.samples, 15, 60) - 4.5) < 0.4, "rebuilt walking spline must sit on sidewalk x=4.5")
+    print("[PASS] walking road -> sidewalk swap rebuilds silently")
+end
+
+-- 3. Same road lane: points[1] per-frame slide, unclamped overshoot fold-back, and trimmed front nodes -> NO rebuilds.
+do
+    local basePts = makeLine(0.0, { 0, 25, 50, 100, 160, 235 })
+    mockQuestMappin.pos = { x = 0.0, y = 235.0, z = 0.0 }
+    mockMMCC.questPoints = basePts
+
+    local cached, _, reb0 = Route.sync(cfg, { x = 0.0, y = 4.0, z = 0.0 }, true, nil)
+    assert(cached and reb0 == true, "baseline driving build failed")
+
+    -- 3a: UpdateGPSPathFromPoints slides points[1] forward along segment 1.
+    local slidPts = makeLine(0.0, { 12, 25, 50, 100, 160, 235 })
+    mockMMCC.questPoints = slidPts
+    local s1, ev1, reb1 = Route.sync(cfg, { x = 0.0, y = 12.0, z = 0.0 }, true, cached)
+    assert(reb1 == false and ev1 == nil and s1 == cached, "normal points[1] slide must not trigger rebuild")
+
+    -- 3b: Unclamped UpdateGPSPathFromPoints slides points[1] past points[2] (y=36 > y=25) -> backward fold-back spur.
+    local overshotPts = makeLine(0.0, { 36, 25, 50, 100, 160, 235 })
+    mockMMCC.questPoints = overshotPts
+    local s2, ev2, reb2 = Route.sync(cfg, { x = 0.0, y = 36.0, z = 0.0 }, true, cached)
+    assert(reb2 == false and ev2 == nil and s2 == cached, "overshot points[1] fold-back must not trigger false rebuild")
+
+    -- 3c: GPSSystem trims passed front nodes (0, 25) on the same road lane.
+    local trimmedPts = makeLine(0.0, { 38, 50, 100, 160, 235 })
+    mockMMCC.questPoints = trimmedPts
+    local s3, ev3, reb3 = Route.sync(cfg, { x = 0.0, y = 40.0, z = 0.0 }, true, cached)
+    assert(reb3 == false and ev3 == nil and s3 == cached, "trimmed passed nodes on same lane must not trigger rebuild")
+
+    -- 3d: Player swerving 4m sideways while raw.points stays on the same lane must not trigger rebuild.
+    local s4, ev4, reb4 = Route.sync(cfg, { x = 4.0, y = 45.0, z = 0.0 }, true, cached)
+    assert(reb4 == false and ev4 == nil and s4 == cached, "player lane swerve with unchanged raw.points must not rebuild")
+    print("[PASS] points[1] slide, unclamped overshoot, trimmed nodes, and swerve do not cause false rebuilds")
+end
+
+-- 4. Genuine street-level reroute (>12m driving, >5.5m walking) still emits "recalc".
+do
+    mockQuestMappin.pos = { x = 0.0, y = 235.0, z = 0.0 }
+    mockMMCC.questPoints = makeLine(0.0, { 0, 30, 80, 150, 235 })
+    local cachedDrv = Route.sync(cfg, { x = 0.0, y = 5.0, z = 0.0 }, true, nil)
+
+    local rerouteDrv = makeLine(16.0, { 0, 30, 80, 150, 235 })
+    rerouteDrv[#rerouteDrv].x = 0.0
+    mockMMCC.questPoints = rerouteDrv
+    local _, evDrv, rebDrv = Route.sync(cfg, { x = 0.0, y = 8.0, z = 0.0 }, true, cachedDrv)
+    assert(rebDrv == true and evDrv == "recalc", "16m driving reroute must emit recalc, got " .. tostring(evDrv))
+
+    mockQuestMappin.pos = { x = 0.0, y = 100.0, z = 0.0 }
+    mockMMCC.questPoints = makeLine(0.0, { 0, 15, 40, 70, 100 })
+    local cachedWalk = Route.sync(cfg, { x = 0.0, y = 3.0, z = 0.0 }, false, nil)
+
+    local rerouteWalk = makeLine(8.0, { 0, 15, 40, 70, 100 })
+    rerouteWalk[#rerouteWalk].x = 0.0
+    mockMMCC.questPoints = rerouteWalk
+    local _, evWalk, rebWalk = Route.sync(cfg, { x = 0.0, y = 4.0, z = 0.0 }, false, cachedWalk)
+    assert(rebWalk == true and evWalk == "recalc", "8m walking reroute must emit recalc, got " .. tostring(evWalk))
+    print("[PASS] genuine street-level reroutes still emit recalc")
+end
+
+-- 5. Short route (<22m driving) still catches sidewalk -> road swap via near probe.
+do
+    mockQuestMappin.pos = { x = 0.0, y = 18.0, z = 0.0 }
+    local shortSidewalk = {
+        { x = 5.0, y = 0.0, z = 0.0 },
+        { x = 5.0, y = 14.0, z = 0.0 },
+        { x = 0.0, y = 18.0, z = 0.0 },
+    }
+    mockMMCC.questPoints = shortSidewalk
+    local cached = Route.sync(cfg, { x = 0.0, y = 2.0, z = 0.0 }, true, nil)
+    assert(cached and cached.totalDist < 22.0, "expected short driving route < 22m")
+
+    local shortRoad = {
+        { x = 0.0, y = 0.0, z = 0.0 },
+        { x = 0.0, y = 14.0, z = 0.0 },
+        { x = 0.0, y = 18.0, z = 0.0 },
+    }
+    mockMMCC.questPoints = shortRoad
+    local synced, ev, reb = Route.sync(cfg, { x = 0.0, y = 2.0, z = 0.0 }, true, cached)
+    assert(reb == true and ev == nil, "short driving route sidewalk->road swap must rebuild silently")
+    assert(avgAbsXInYRange(synced.samples, 4, 13) < 0.3, "short rebuilt spline must sit on road x=0")
+    print("[PASS] short driving route catches sidewalk -> road swap")
+end
+
+-- 6. End-to-end init.lua mount transition: do not burn modeChanged during "mounting" on stale sidewalk points.
+do
+    local events = {}
+    function registerForEvent(name, fn)
+        events[name] = fn
+    end
+    function registerInput() end
+
+    -- Spy on Route.sync calls driven by init.lua's onUpdate.
+    local origSync = Route.sync
+    local syncCalls = {}
+    Route.sync = function(c, pos, isDrv, prev, fwd)
+        local r, ev, reb, err = origSync(c, pos, isDrv, prev, fwd)
+        syncCalls[#syncCalls + 1] = {
+            isDriving = isDrv,
+            rebuilt = reb,
+            event = ev,
+            hasFwd = (fwd ~= nil),
+            avgX = (r and r.samples) and avgXInYRange(r.samples, 30, 150) or nil,
+        }
+        return r, ev, reb, err
+    end
+
+    local okLoad, errLoad = pcall(dofile, MOD_DIR .. "/init.lua")
+    assert(okLoad, "failed to load init.lua: " .. tostring(errLoad))
+    assert(type(events.onInit) == "function" and type(events.onUpdate) == "function", "init.lua events missing")
+
+    events.onInit()
+
+    -- Start on foot with sidewalk path.
+    mockPlayer.pos = { x = 5.0, y = 5.0, z = 0.0 }
+    mockPlayer.mounted = false
+    mockBlackboardState.vehicle = 0
+    mockQuestMappin.pos = { x = 0.0, y = 235.0, z = 0.0 }
+    local walkSidewalk = makeLine(5.5, { 0, 25, 60, 120, 180, 235 })
+    walkSidewalk[#walkSidewalk].x = 0.0
+    mockMMCC.questPoints = walkSidewalk
+
+    events.onUpdate(0.20)
+    assert(#syncCalls == 1 and syncCalls[1].isDriving == false and syncCalls[1].rebuilt == true and syncCalls[1].hasFwd,
+        "initial on-foot update should build walking sidewalk route with forward2D")
+
+    -- Frame 0 of mount: GetMountedVehicle() goes non-nil 1 frame BEFORE gamePSMVehicle.Transition.
+    -- routeTimer primed to 0.10 must NOT trigger a throwaway pre-transition rebuild on this 16ms frame.
+    mockPlayer.mounted = true
+    mockBlackboardState.vehicle = 0
+    events.onUpdate(0.016)
+    assert(#syncCalls == 1,
+        "init.lua must not fire a throwaway rebuild on the 1-frame pre-transition mount edge (calls=" .. #syncCalls .. ")")
+
+    -- Climb-in animation begins while mmcc.questPoints still holds stale sidewalk points.
+    mockBlackboardState.vehicle = gamePSMVehicle.Transition
+    for _ = 1, 5 do
+        events.onUpdate(0.20)
+    end
+    assert(#syncCalls == 1,
+        "init.lua must not call Route.sync during mounting transition on stale on-foot points (calls=" .. #syncCalls .. ")")
+
+    -- Finish mounting; GPSSystem switches mmcc.questPoints to the road lane.
+    mockBlackboardState.vehicle = 0
+    mockPlayer.pos = { x = 0.0, y = 5.0, z = 0.0 }
+    mockMMCC.questPoints = makeLine(0.0, { 0, 25, 60, 120, 180, 235 })
+    events.onUpdate(0.016)
+
+    assert(#syncCalls == 2, "first seated frame must trigger immediate Route.sync (calls=" .. #syncCalls .. ")")
+    assert(syncCalls[2].isDriving == true and syncCalls[2].rebuilt == true and syncCalls[2].hasFwd,
+        "first seated frame must rebuild driving route with forward2D")
+    assert(math.abs(syncCalls[2].avgX) < 0.3,
+        "first seated driving spline must land on road x=0, got " .. tostring(syncCalls[2].avgX))
+
+    -- Dismount while mmcc.questPoints still holds the driving road lane, then GPSSystem switches to sidewalk 0.15s later.
+    mockPlayer.mounted = false
+    mockPlayer.pos = { x = 5.0, y = 5.0, z = 0.0 }
+    events.onUpdate(0.016)
+    assert(#syncCalls == 3 and syncCalls[3].isDriving == false and syncCalls[3].rebuilt == true,
+        "dismount should trigger immediate walking Route.sync")
+
+    mockMMCC.questPoints = walkSidewalk
+    events.onUpdate(0.16)
+    assert(#syncCalls == 4 and syncCalls[4].isDriving == false and syncCalls[4].rebuilt == true and syncCalls[4].event == nil,
+        "post-dismount GPSSystem road->sidewalk push must silently rebuild walking route")
+    assert(syncCalls[4].avgX > 4.5,
+        "post-dismount walking spline must move onto sidewalk, got " .. tostring(syncCalls[4].avgX))
+
+    Route.sync = origSync
+    print("[PASS] init.lua avoids 1-frame pre-transition mount build, defers mounting, and catches delayed dismount swap")
+end
+
+local function countTurns(maneuvers)
+    local n = 0
+    for _, m in ipairs(maneuvers or {}) do
+        if m.kind == "turn" then n = n + 1 end
+    end
+    return n
+end
+
+-- 7. subdivideSparseCurves: straight street approaching a single bend must not bow; sweeping curve still curves; walking skips it.
+do
+    -- 7a: Straight 100m driving street ending in a single 30-deg right bend.
+    mockQuestMappin.pos = { x = 30.0, y = 152.0, z = 0.0 }
+    mockMMCC.questPoints = {
+        { x = 0.0, y = 0.0, z = 0.0 },
+        { x = 0.0, y = 100.0, z = 0.0 },
+        { x = 30.0, y = 152.0, z = 0.0 },
+    }
+    local straightApproach = Route.sync(cfg, { x = 0.0, y = 2.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(straightApproach, "straight approach driving route build failed")
+    local bowErr = avgAbsXInYRange(straightApproach.samples, 20.0, 80.0)
+    assert(bowErr < 0.25, "straight street before single bend must not bow into oncoming lane, got avgAbsX=" .. tostring(bowErr))
+
+    -- 7b: Multi-chord sweeping right highway curve (both ends bend right ~20 deg CW) must still curve smoothly.
+    local curvePts = {
+        { x = 14.5, y = -40.0, z = 0.0 },  -- enters toward (0,0) heading up-left
+        { x = 0.0, y = 0.0, z = 0.0 },     -- bends right ~20 deg onto (0,0)->(0,40)
+        { x = 0.0, y = 40.0, z = 0.0 },    -- 40m chord with same-sign right bends at both ends
+        { x = 14.5, y = 80.0, z = 0.0 },   -- bends right ~20 deg
+    }
+    mockQuestMappin.pos = { x = 14.5, y = 80.0, z = 0.0 }
+    mockMMCC.questPoints = curvePts
+    local curvedDrv = Route.sync(cfg, { x = 14.5, y = -40.0, z = 0.0 }, true, nil, { x = -0.34, y = 0.94 })
+    assert(curvedDrv, "sweeping curve driving route build failed")
+    local midCurveX = avgXInYRange(curvedDrv.samples, 15.0, 25.0)
+    assert(midCurveX < -0.5, "multi-chord sweeping right curve must still arc outward cleanly, got midCurveX=" .. tostring(midCurveX))
+
+    -- 7c: Same multi-chord bend on a walking route must skip subdivideSparseCurves (stay on chord x=0).
+    local walkCurve = Route.sync(cfg, { x = 14.5, y = -40.0, z = 0.0 }, false, nil, { x = -0.34, y = 0.94 })
+    assert(walkCurve, "walking route build failed")
+    local walkMidAbsX = avgAbsXInYRange(walkCurve.samples, 15.0, 25.0)
+    assert(walkMidAbsX < 0.15, "walking route must skip subdivideSparseCurves and stay on chord, got avgAbsX=" .. tostring(walkMidAbsX))
+    print("[PASS] straight street stays straight before single bend, sweeping driving curve still curves, walking skips curve subdivision")
+end
+
+-- 8. Walking ground snap never climbs a 2m brick wall and marks wall samples blocked (0 wasted refreshUnsnapped rays);
+--    driving Stage B still recovers unanchored +2.2m hill crests.
+do
+    local origRay = mockSpatialQueries.SyncRaycastByCollisionGroup
+    local rayCount = 0
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        rayCount = rayCount + 1
+        if group == "Static" then
+            -- 2.0m solid brick wall spanning y in [20, 35]: PhysX returns immediate hit at origin
+            -- when ray starts inside solid (< 2.0), or roof hit at z=2.0 when starting >= 2.0.
+            if math.abs(from.x) < 2.0 and from.y >= 20.0 and from.y <= 35.0 then
+                if from.z >= 2.0 and to.z <= 2.0 then
+                    return true, { position = { x = from.x, y = from.y, z = 2.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+                elseif from.z < 2.0 and from.z > 0.0 then
+                    return true, { position = { x = from.x, y = from.y, z = from.z }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+                end
+                return false, nil
+            end
+            -- 1.1m utility box at (-10, 10): Stage A starts at 1.35 above box and hits flat top at z=1.1 (> walking rise 0.75).
+            if math.abs(from.x + 10.0) < 2.0 and math.abs(from.y - 10.0) < 2.0 then
+                if from.z >= 1.1 and to.z <= 1.1 then
+                    return true, { position = { x = from.x, y = from.y, z = 1.1 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+                end
+                return false, nil
+            end
+            -- Unstreamed chunk at (100, 100): no Static collider loaded at all.
+            if math.abs(from.x - 100.0) < 2.0 and math.abs(from.y - 100.0) < 2.0 then
+                return false, nil
+            end
+            -- 2.2m driving hill crest at (50, 50): rays starting < 2.2 start inside terrain, >= 2.2 hit z=2.2.
+            if math.abs(from.x - 50.0) < 2.0 and math.abs(from.y - 50.0) < 2.0 then
+                if from.z >= 2.2 and to.z <= 2.2 then
+                    return true, { position = { x = from.x, y = from.y, z = 2.2 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+                elseif from.z < 2.2 and from.z > 0.0 then
+                    return true, { position = { x = from.x, y = from.y, z = from.z }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+                end
+                return false, nil
+            end
+            if from.z > 0.0 and to.z < 0.0 then
+                return true, { position = { x = from.x, y = from.y, z = 0.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+
+    -- Direct unit checks on World.snapGroundPoint.
+    local wz, wHit, wBlocked = World.snapGroundPoint(0.0, 25.0, 0.0, nil, 0.75, 1.05, mockSpatialQueries, 1.8)
+    assert(wHit == false and wBlocked == true and math.abs(wz) < 1e-4,
+        string.format("walking snap must reject 2m wall roof as blocked, got z=%.2f hit=%s blocked=%s", wz, tostring(wHit), tostring(wBlocked)))
+
+    local bz, bHit, bBlocked = World.snapGroundPoint(-10.0, 10.0, 0.0, nil, 0.75, 1.05, mockSpatialQueries, 1.8)
+    assert(bHit == false and bBlocked == true and math.abs(bz) < 1e-4,
+        string.format("walking snap must reject 1.1m utility box as blocked, got z=%.2f hit=%s blocked=%s", bz, tostring(bHit), tostring(bBlocked)))
+
+    local uz, uHit, uBlocked = World.snapGroundPoint(100.0, 100.0, 0.0, nil, 0.75, 1.05, mockSpatialQueries, 1.8)
+    assert(uHit == false and uBlocked == false and math.abs(uz) < 1e-4,
+        string.format("unstreamed chunk must remain unblocked for refreshUnsnapped, got z=%.2f hit=%s blocked=%s", uz, tostring(uHit), tostring(uBlocked)))
+
+    local dz, dHit, dBlocked = World.snapGroundPoint(50.0, 50.0, 0.0, nil, 1.25, 1.65, mockSpatialQueries, 3.2)
+    assert(dHit == true and dBlocked == false and math.abs(dz - 2.2) < 1e-4,
+        string.format("driving Stage B must still recover 2.2m hill crest, got z=%.2f hit=%s blocked=%s", dz, tostring(dHit), tostring(dBlocked)))
+
+    -- Full walking route across the 2m brick wall: samples stay at sidewalk z=0 and refreshUnsnapped fires 0 rays.
+    mockQuestMappin.pos = { x = 0.0, y = 60.0, z = 0.0 }
+    mockMMCC.questPoints = makeLine(0.0, { 0, 15, 30, 45, 60 })
+    local walkWall = Route.sync(cfg, { x = 0.0, y = 2.0, z = 0.0 }, false, nil, { x = 0.0, y = 1.0 })
+    assert(walkWall and #walkWall.samples > 20, "walking wall route build failed")
+    for _, s in ipairs(walkWall.samples) do
+        assert(s.z < 0.3, "walking route must never climb 2m brick wall roof, found z=" .. tostring(s.z) .. " at y=" .. tostring(s.y))
+        if s.y >= 20.0 and s.y <= 35.0 then
+            assert(s.unsnapped == false, "wall-blocked walking sample must not stay unsnapped at y=" .. tostring(s.y))
+        end
+    end
+    rayCount = 0
+    local refreshed = Route.refreshUnsnapped(walkWall, false)
+    assert(refreshed == 0 and rayCount == 0,
+        "refreshUnsnapped must fire 0 rays on blocked wall samples (refreshed=" .. refreshed .. ", rays=" .. rayCount .. ")")
+
+    mockSpatialQueries.SyncRaycastByCollisionGroup = origRay
+    print("[PASS] walking ground snap stays off 2m walls and skips refresh re-probes; driving Stage B hill crest preserved")
+end
+
+-- 9. anchorToPlayer start-entry stub trimming: trims Image 2 sideways L-hooks & >3.2m fold-backs, preserves real 90-deg corners.
+do
+    -- 9a: Image 2 perpendicular sideways lane-entry hook (car at x=-2.5 facing +Y, lane at x=0.5).
+    mockQuestMappin.pos = { x = 0.5, y = 175.0, z = 0.0 }
+    mockMMCC.questPoints = {
+        { x = -2.5, y = 0.0, z = 0.0 },
+        { x = 0.5, y = 0.0, z = 0.0 },
+        { x = 0.5, y = 175.0, z = 0.0 },
+    }
+    local hook90 = Route.sync(cfg, { x = -2.5, y = 0.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(hook90 and #hook90.samples > 10, "hook90 route build failed")
+    assert(math.abs(hook90.samples[1].x - 0.5) < 0.25,
+        "sideways L-hook must be trimmed onto lane x=0.5, got start x=" .. tostring(hook90.samples[1].x))
+    assert(countTurns(hook90.maneuvers) == 0,
+        "trimmed sideways L-hook must emit 0 turn maneuvers, got " .. tostring(countTurns(hook90.maneuvers)))
+
+    -- 9b: Angled rear-bumper hook (car at (-2.0, 2.0) facing +Y, GPS node behind at (0.5, 0.0)).
+    mockMMCC.questPoints = {
+        { x = -2.0, y = 2.0, z = 0.0 },
+        { x = 0.5, y = 0.0, z = 0.0 },
+        { x = 0.5, y = 175.0, z = 0.0 },
+    }
+    local hookAngled = Route.sync(cfg, { x = -2.0, y = 2.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(hookAngled and #hookAngled.samples > 10, "hookAngled route build failed")
+    assert(math.abs(hookAngled.samples[1].x - 0.5) < 0.25 and hookAngled.samples[1].y >= 1.5,
+        string.format("angled rear hook must project to (0.5, 2.0), got (%.2f, %.2f)", hookAngled.samples[1].x, hookAngled.samples[1].y))
+    assert(countTurns(hookAngled.maneuvers) == 0,
+        "trimmed angled rear hook must emit 0 turn maneuvers, got " .. tostring(countTurns(hookAngled.maneuvers)))
+
+    -- 9c: Real 90-deg left street corner 4.0m ahead (car facing +Y along first segment) MUST be preserved.
+    mockQuestMappin.pos = { x = -100.0, y = 4.0, z = 0.0 }
+    mockMMCC.questPoints = {
+        { x = 0.0, y = 0.0, z = 0.0 },
+        { x = 0.0, y = 4.0, z = 0.0 },
+        { x = -100.0, y = 4.0, z = 0.0 },
+    }
+    local realCorner = Route.sync(cfg, { x = 0.0, y = 0.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(realCorner and #realCorner.samples > 10, "realCorner route build failed")
+    assert(math.abs(realCorner.samples[1].x) < 0.25 and math.abs(realCorner.samples[1].y) < 0.5,
+        string.format("real 90-deg corner 4m ahead must keep start near (0,0), got (%.2f, %.2f)", realCorner.samples[1].x, realCorner.samples[1].y))
+    assert(countTurns(realCorner.maneuvers) >= 1,
+        "real 90-deg corner 4m ahead must keep its turn maneuver")
+
+    -- 9d: >3.2m unclamped UpdateGPSPathFromPoints front fold-back overshoot (6m past points[2]).
+    mockQuestMappin.pos = { x = 0.0, y = 175.0, z = 0.0 }
+    mockMMCC.questPoints = {
+        { x = 0.0, y = 6.0, z = 0.0 },
+        { x = 0.0, y = 0.0, z = 0.0 },
+        { x = 0.0, y = 175.0, z = 0.0 },
+    }
+    local foldBack = Route.sync(cfg, { x = 0.0, y = 6.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(foldBack and #foldBack.samples > 10, "foldBack route build failed")
+    assert(foldBack.samples[1].y >= 5.5,
+        "front fold-back overshoot must start near player y=6.0, got y=" .. tostring(foldBack.samples[1].y))
+    assert(countTurns(foldBack.maneuvers) == 0,
+        "front fold-back overshoot must emit 0 turn maneuvers, got " .. tostring(countTurns(foldBack.maneuvers)))
+    print("[PASS] sideways L-hooks and front fold-backs trimmed; real 90-deg street corners preserved")
+end
+
+-- 10. Walking occlusion uses stride 2 (probing every 2nd sample instead of every sample).
+do
+    local origRay = mockSpatialQueries.SyncRaycastByCollisionGroup
+    local staticRays = 0
+    local totalRays = 0
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, _, _, group)
+        totalRays = totalRays + 1
+        if group == "Static" then staticRays = staticRays + 1 end
+        return false, nil
+    end
+
+    local samples = {}
+    for i = 1, 40 do
+        samples[i] = { x = 0.0, y = 2.0 + i * 0.45, z = 0.0, s = i * 0.45 }
+    end
+    local view = World.captureView()
+    assert(view, "captureView failed")
+    view.pos = { x = 0.0, y = 0.0, z = 1.6 }
+    local occCfg = Config.deepCopy(cfg)
+    occCfg.occlusionMode = "full"
+    local st = { isDriving = false, horizon = 25.0, playerPos = { x = 0.0, y = 0.0, z = 0.0 } }
+    local pulse = { active = true, reach = 25.0 }
+    World.computeRouteOcclusion(view, { samples = samples }, st, pulse, occCfg)
+    -- With stride 2, 40 visible samples probe 21 indices (1,3..39,40) instead of 40 (nearly half the rays).
+    assert(staticRays == 21, "walking occlusion with stride 2 should probe 21 of 40 samples, got " .. tostring(staticRays))
+
+    mockSpatialQueries.SyncRaycastByCollisionGroup = origRay
+    print("[PASS] walking occlusion uses stride 2 (" .. staticRays .. " static / " .. totalRays .. " total rays for 40 samples)")
+end
+
+print("\nAll route sync, geometry, ground snap, and mount transition checks passed")

@@ -279,17 +279,49 @@ function Route.readRaw(cfg)
     return result, nil
 end
 
--- Anchors polyline start to playerPos and skips out-and-back GPS spurs when a later segment
--- returns close horizontally, on the same level (|dZ| < 1.8m), with clear Static LOS.
-local function anchorToPlayer(pts, playerPos, isDriving, queries, allowShortcut)
+-- Detects when CP2077's UpdateGPSPathFromPoints (unclamped points[1] projection) has slid
+-- points[1] past points[2], turning segment 1 into a backward fold-back spur.
+local function isFrontFoldBack(pts)
+    if not pts or #pts < 3 then return false end
+    local a, b, c = pts[1], pts[2], pts[3]
+    local ax, ay = b.x - a.x, b.y - a.y
+    local bx, by = c.x - b.x, c.y - b.y
+    local laSq = ax * ax + ay * ay
+    local lbSq = bx * bx + by * by
+    if laSq <= 1e-4 or lbSq <= 1e-4 then return false end
+    local dot = ax * bx + ay * by
+    return dot < 0.0 and (dot * dot) > (0.25 * laSq * lbSq)
+end
+
+local function projectPointToSeg(p, u, v)
+    local vx, vy = v.x - u.x, v.y - u.y
+    local lenSq = vx * vx + vy * vy
+    local t = 0.0
+    if lenSq > 1e-4 then
+        t = ((p.x - u.x) * vx + (p.y - u.y) * vy) / lenSq
+        if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
+    end
+    local proj = {
+        x = u.x + vx * t,
+        y = u.y + vy * t,
+        z = u.z + (v.z - u.z) * t,
+    }
+    return proj, dist2D(p, proj), t
+end
+
+-- Anchors polyline start to playerPos, skips unclamped front fold-backs and out-and-back GPS
+-- spurs (when a later segment returns close horizontally on the same level with clear Static LOS),
+-- and trims short sideways/backward lane-entry stubs near the player.
+local function anchorToPlayer(pts, playerPos, isDriving, queries, allowShortcut, forward2D)
     if #pts < 2 or not playerPos then return pts end
 
+    local firstIdx = isFrontFoldBack(pts) and 2 or 1
     local maxSearchArc = isDriving and 65.0 or 35.0
     local shortcutRadius = isDriving and 9.0 or 4.8
     local shortcutSq = shortcutRadius * shortcutRadius
     local maxAnchorSq = 22.0 * 22.0
 
-    local bestIdx = 1
+    local bestIdx = firstIdx
     local bestT = 0.0
     local bestDistSq = math.huge
     local bestScoreSq = math.huge
@@ -302,7 +334,7 @@ local function anchorToPlayer(pts, playerPos, isDriving, queries, allowShortcut)
     local cumArc = 0.0
     local searchLimit = #pts - 1
 
-    for i = 1, searchLimit do
+    for i = firstIdx, searchLimit do
         local a, b = pts[i], pts[i + 1]
         local vx, vy = b.x - a.x, b.y - a.y
         local lenSq = vx * vx + vy * vy
@@ -330,7 +362,7 @@ local function anchorToPlayer(pts, playerPos, isDriving, queries, allowShortcut)
 
         -- Skip out-and-back spur if a later segment loops back beside V.
         local detourExcess = isDriving and 8.0 or 4.5
-        if (allowShortcut ~= false) and cumArc <= maxSearchArc and i >= 2 and dSq <= shortcutSq and cumArc > (math.sqrt(dSq) + detourExcess) and math.abs(pz - playerPos.z) < 1.8 then
+        if (allowShortcut ~= false) and cumArc <= maxSearchArc and i >= (firstIdx + 1) and dSq <= shortcutSq and cumArc > (math.sqrt(dSq) + detourExcess) and math.abs(pz - playerPos.z) < 1.8 then
             local pFrom = { x = playerPos.x, y = playerPos.y, z = playerPos.z + 1.0 }
             local pTo = { x = px, y = py, z = pz + 1.0 }
             if World.hasClearLOS(pFrom, pTo, queries) then
@@ -369,18 +401,50 @@ local function anchorToPlayer(pts, playerPos, isDriving, queries, allowShortcut)
         end
     end
 
-    -- Drop near-player backtrack micro-kinks (< 3m).
+    -- Trim near-player entry stubs: backward fold-backs and sideways lane-entry hooks
+    -- where forward2D already aligns with out[2]->out[3] rather than out[1]->out[2].
     if #out >= 3 then
-        local d12 = dist2D(out[1], out[2])
-        if d12 < 3.2 then
-            local ax, ay = out[2].x - out[1].x, out[2].y - out[1].y
+        local ax, ay = out[2].x - out[1].x, out[2].y - out[1].y
+        local la = math.sqrt(ax * ax + ay * ay)
+        local maxStubLen = isDriving and 8.5 or 4.0
+        if la > 1e-3 and la <= maxStubLen then
             local bx, by = out[3].x - out[2].x, out[3].y - out[2].y
-            local la = math.sqrt(ax * ax + ay * ay)
             local lb = math.sqrt(bx * bx + by * by)
-            if la > 1e-3 and lb > 1e-3 then
-                local dot = (ax * bx + ay * by) / (la * lb)
-                if dot < -0.25 then
-                    table.remove(out, 2)
+            if lb > 1e-3 then
+                local s1x, s1y = ax / la, ay / la
+                local s2x, s2y = bx / lb, by / lb
+                local bendDot = s1x * s2x + s1y * s2y
+                local isBackward = (bendDot < -0.25)
+                local isSidewaysHook = false
+                if (not isBackward) and forward2D and bendDot < 0.45 then
+                    local fx, fy = forward2D.x or 0.0, forward2D.y or 0.0
+                    local fLen = math.sqrt(fx * fx + fy * fy)
+                    if fLen > 1e-4 then
+                        fx, fy = fx / fLen, fy / fLen
+                        if (fx * s2x + fy * s2y) > 0.60 and (fx * s1x + fy * s1y) < 0.35 then
+                            isSidewaysHook = true
+                        end
+                    end
+                end
+                if isBackward or isSidewaysHook then
+                    local proj, sep = projectPointToSeg(out[1], out[2], out[3])
+                    local maxSep = isDriving and 7.5 or 3.5
+                    if sep <= maxSep and math.abs(out[1].z - proj.z) < 1.5 then
+                        local losOk = true
+                        if sep > 1.5 then
+                            local pFrom = { x = out[1].x, y = out[1].y, z = out[1].z + 1.0 }
+                            local pTo = { x = proj.x, y = proj.y, z = proj.z + 1.0 }
+                            losOk = World.hasClearLOS(pFrom, pTo, queries)
+                        end
+                        if losOk then
+                            if dist2D(proj, out[2]) > 0.25 and dist2D(proj, out[3]) > 0.5 then
+                                out[1] = proj
+                                table.remove(out, 2)
+                            else
+                                table.remove(out, 1)
+                            end
+                        end
+                    end
                 end
             end
         end
@@ -464,8 +528,9 @@ local function dpSimplify(pts, eps)
     return out
 end
 
--- Subdivides long sparse chords (>= 18m) with a chord-weighted cubic Hermite curve when
--- neighboring segments curve in the same direction (2..38 deg), keeping sharp corners (> 38 deg) straight.
+-- Subdivides long sparse driving chords (>= 18m) with a chord-weighted cubic Hermite curve
+-- only when both neighboring segments bend in the same direction (2..38 deg), keeping straight
+-- approaches to single bends and sharp corners (> 38 deg) straight.
 local function subdivideSparseCurves(pts)
     local n = #pts
     if n < 3 then return pts end
@@ -488,98 +553,66 @@ local function subdivideSparseCurves(pts)
     for i = 1, n - 1 do
         local pA, pB = pts[i], pts[i + 1]
         local ux, uy, L = segDir2D(pA, pB)
-        local curved = false
 
-        if ux and L >= 18.0 then
-            local pPrev = i > 1 and pts[i - 1] or nil
-            local pNext = (i + 1) < n and pts[i + 2] or nil
-            local px, py, lPrev = nil, nil, 0.0
-            local nx, ny, lNext = nil, nil, 0.0
-            if pPrev then px, py, lPrev = segDir2D(pPrev, pA) end
-            if pNext then nx, ny, lNext = segDir2D(pB, pNext) end
-
-            local angA = px and signedBendDeg(px, py, ux, uy) or 0.0
-            local angB = nx and signedBendDeg(ux, uy, nx, ny) or 0.0
-            local useA = (px ~= nil and math.abs(angA) >= 2.0 and math.abs(angA) <= 38.0)
-            local useB = (nx ~= nil and math.abs(angB) >= 2.0 and math.abs(angB) <= 38.0)
-
-            if useA and useB and (angA * angB < 0.0) then
-                useA = false
-                useB = false
-            end
-
-            if useA or useB then
-                -- Inverse chord-length weighting approximates circular arcs under uneven node spacing.
-                local tAx, tAy = ux, uy
-                if useA then
+        if ux and L >= 18.0 and i > 1 and (i + 1) < n then
+            local px, py, lPrev = segDir2D(pts[i - 1], pA)
+            local nx, ny, lNext = segDir2D(pB, pts[i + 2])
+            if px and nx then
+                local angA = signedBendDeg(px, py, ux, uy)
+                local angB = signedBendDeg(ux, uy, nx, ny)
+                local absA, absB = math.abs(angA), math.abs(angB)
+                if absA >= 2.0 and absA <= 38.0 and absB >= 2.0 and absB <= 38.0 and (angA * angB > 0.0) then
+                    -- Inverse chord-length weighting approximates circular arcs under uneven node spacing.
+                    local tAx, tAy = ux, uy
                     local wPrev = L / (lPrev + L)
-                    local wCurr = lPrev / (lPrev + L)
-                    local tx = px * wPrev + ux * wCurr
-                    local ty = py * wPrev + uy * wCurr
-                    local tl = math.sqrt(tx * tx + ty * ty)
-                    if tl > 1e-4 then tAx, tAy = tx / tl, ty / tl end
-                end
+                    local wCurrA = lPrev / (lPrev + L)
+                    local txA = px * wPrev + ux * wCurrA
+                    local tyA = py * wPrev + uy * wCurrA
+                    local tlA = math.sqrt(txA * txA + tyA * tyA)
+                    if tlA > 1e-4 then tAx, tAy = txA / tlA, tyA / tlA end
 
-                local tBx, tBy = ux, uy
-                if useB then
+                    local tBx, tBy = ux, uy
                     local wNext = L / (lNext + L)
-                    local wCurr = lNext / (lNext + L)
-                    local tx = nx * wNext + ux * wCurr
-                    local ty = ny * wNext + uy * wCurr
-                    local tl = math.sqrt(tx * tx + ty * ty)
-                    if tl > 1e-4 then tBx, tBy = tx / tl, ty / tl end
-                end
+                    local wCurrB = lNext / (lNext + L)
+                    local txB = nx * wNext + ux * wCurrB
+                    local tyB = ny * wNext + uy * wCurrB
+                    local tlB = math.sqrt(txB * txB + tyB * tyB)
+                    if tlB > 1e-4 then tBx, tBy = txB / tlB, tyB / tlB end
 
-                local steps = math.max(3, math.min(16, math.floor(L / 6.0 + 0.5)))
-                local maxLat = math.min(L * 0.12, 6.0)
-                local normX, normY = -uy, ux
-                for s = 1, steps - 1 do
-                    local t = s / steps
-                    local t2 = t * t
-                    local t3 = t2 * t
-                    local h00 = 2.0 * t3 - 3.0 * t2 + 1.0
-                    local h10 = t3 - 2.0 * t2 + t
-                    local h01 = -2.0 * t3 + 3.0 * t2
-                    local h11 = t3 - t2
-                    local hx = h00 * pA.x + h10 * (tAx * L) + h01 * pB.x + h11 * (tBx * L)
-                    local hy = h00 * pA.y + h10 * (tAy * L) + h01 * pB.y + h11 * (tBy * L)
-                    local cx = pA.x + (pB.x - pA.x) * t
-                    local cy = pA.y + (pB.y - pA.y) * t
-                    local lat = (hx - cx) * normX + (hy - cy) * normY
-                    if math.abs(lat) > maxLat then
-                        local scale = maxLat / math.abs(lat)
-                        hx = cx + (hx - cx) * scale
-                        hy = cy + (hy - cy) * scale
+                    local steps = math.max(3, math.min(16, math.floor(L / 6.0 + 0.5)))
+                    local maxLat = math.min(L * 0.12, 6.0)
+                    local normX, normY = -uy, ux
+                    for s = 1, steps - 1 do
+                        local t = s / steps
+                        local t2 = t * t
+                        local t3 = t2 * t
+                        local h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+                        local h10 = t3 - 2.0 * t2 + t
+                        local h01 = -2.0 * t3 + 3.0 * t2
+                        local h11 = t3 - t2
+                        local hx = h00 * pA.x + h10 * (tAx * L) + h01 * pB.x + h11 * (tBx * L)
+                        local hy = h00 * pA.y + h10 * (tAy * L) + h01 * pB.y + h11 * (tBy * L)
+                        local cx = pA.x + (pB.x - pA.x) * t
+                        local cy = pA.y + (pB.y - pA.y) * t
+                        local lat = (hx - cx) * normX + (hy - cy) * normY
+                        if math.abs(lat) > maxLat then
+                            local scale = maxLat / math.abs(lat)
+                            hx = cx + (hx - cx) * scale
+                            hy = cy + (hy - cy) * scale
+                        end
+                        out[#out + 1] = {
+                            x = hx,
+                            y = hy,
+                            z = pA.z + (pB.z - pA.z) * t,
+                        }
                     end
-                    out[#out + 1] = {
-                        x = hx,
-                        y = hy,
-                        z = pA.z + (pB.z - pA.z) * t,
-                    }
                 end
-                curved = true
             end
         end
 
         out[#out + 1] = pB
     end
     return out
-end
-
-local function projectPointToSeg(p, u, v)
-    local vx, vy = v.x - u.x, v.y - u.y
-    local lenSq = vx * vx + vy * vy
-    local t = 0.0
-    if lenSq > 1e-4 then
-        t = ((p.x - u.x) * vx + (p.y - u.y) * vy) / lenSq
-        if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
-    end
-    local proj = {
-        x = u.x + vx * t,
-        y = u.y + vy * t,
-        z = u.z + (v.z - u.z) * t,
-    }
-    return proj, dist2D(p, proj), t
 end
 
 -- Removes 180-deg GPS backtrack spikes while keeping real hairpins/stairs (guarded by Static LOS).
@@ -814,7 +847,7 @@ local function smoothSampleZRange(samples, lo, hi)
 
     for i = math.max(2, lo), math.min(n - 1, hi) do
         local s = samples[i]
-        if not s.unsnapped and not samples[i - 1].unsnapped and not samples[i + 1].unsnapped then
+        if s.rawSnappedZ and samples[i - 1].rawSnappedZ and samples[i + 1].rawSnappedZ then
             local zL = samples[i - 1].z
             local zR = samples[i + 1].z
             if math.abs(zR - zL) < 0.35 and s.z > math.max(zL, zR) + 0.18 then
@@ -868,17 +901,17 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
         if i > 1 then
             cumS = cumS + dist3D(dense[i - 1], q)
         end
-        local snappedZ, didHit
+        local snappedZ, didHit, blocked
         if cumS <= initialSnapMax then
-            snappedZ, didHit = World.snapGroundPoint(q.x, q.y, q.z, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
+            snappedZ, didHit, blocked = World.snapGroundPoint(q.x, q.y, q.z, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
         else
-            snappedZ, didHit = q.z, false
+            snappedZ, didHit, blocked = q.z, false, false
         end
         if didHit then
             prevSnappedZ = snappedZ
         else
             -- Break height chain after consecutive misses so later probes use raw GPS Z.
-            if i > 2 and samples[i - 1] and samples[i - 1].unsnapped then
+            if i > 2 and samples[i - 1] and not samples[i - 1].rawSnappedZ then
                 prevSnappedZ = nil
             end
         end
@@ -888,7 +921,7 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
             z = didHit and snappedZ or q.z,
             rawZ = q.z,
             rawSnappedZ = didHit and snappedZ or nil,
-            unsnapped = not didHit,
+            unsnapped = (not didHit) and (not blocked),
             arc = cumS,
             s = cumS,
         }
@@ -898,16 +931,16 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
         end
     end
 
-    -- Interpolate isolated 1..3 sample seam misses between snapped neighbors.
+    -- Interpolate isolated 1..3 sample seam misses or wall-blocked corner clips between snapped neighbors.
     local n = #samples
     local i = 2
     while i <= n - 1 do
-        if samples[i].unsnapped and not samples[i - 1].unsnapped then
+        if (not samples[i].rawSnappedZ) and samples[i - 1].rawSnappedZ then
             local j = i
-            while j <= n - 1 and samples[j].unsnapped and (j - i) < 3 do
+            while j <= n - 1 and (not samples[j].rawSnappedZ) and (j - i) < 3 do
                 j = j + 1
             end
-            if not samples[j].unsnapped then
+            if samples[j].rawSnappedZ then
                 local z0 = samples[i - 1].z
                 local z1 = samples[j].z
                 local span = j - (i - 1)
@@ -1362,34 +1395,54 @@ local function extractTrajectoryShifts(samples, maneuvers, isDriving, profile)
     return shifts
 end
 
--- Z-weighted 3D distance to active route spline (separates stacked decks/floors).
-local function minDistToSamples(pt, samples, minS, maxS)
+-- Z-weighted 3D distance from pt to the nearest segment of a raw polyline.
+local function minDistToPolyline(pt, poly)
+    if not poly or #poly < 2 then return math.huge end
+    local firstIdx = isFrontFoldBack(poly) and 2 or 1
     local bestSq = math.huge
-    for i = 1, #samples do
-        local s = samples[i]
-        if s.s >= minS then
-            if s.s > maxS then break end
-            local dx = s.x - pt.x
-            local dy = s.y - pt.y
-            local dz = (s.z - pt.z) * 2.5
-            local dSq = dx * dx + dy * dy + dz * dz
-            if dSq < bestSq then
-                bestSq = dSq
-            end
+    for i = firstIdx, #poly - 1 do
+        local a, b = poly[i], poly[i + 1]
+        local vx, vy, vz = b.x - a.x, b.y - a.y, b.z - a.z
+        local lenSq = vx * vx + vy * vy + vz * vz
+        local t = 0.0
+        if lenSq > 1e-6 then
+            t = ((pt.x - a.x) * vx + (pt.y - a.y) * vy + (pt.z - a.z) * vz) / lenSq
+            if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
+        end
+        local dx = pt.x - (a.x + vx * t)
+        local dy = pt.y - (a.y + vy * t)
+        local dz = (pt.z - (a.z + vz * t)) * 2.5
+        local dSq = dx * dx + dy * dy + dz * dz
+        if dSq < bestSq then
+            bestSq = dSq
         end
     end
     return math.sqrt(bestSq)
 end
 
--- Samples rawPts at aheadDist meters ahead of playerPos (rawPts[1] often lags 20-60m behind V).
+local function copyRawPoints(pts)
+    if not pts or #pts < 2 then return nil end
+    local out = {}
+    for i = 1, #pts do
+        local p = pts[i]
+        out[i] = { x = p.x, y = p.y, z = p.z }
+    end
+    return out
+end
+
+local rawProbeBuf = { x = 0.0, y = 0.0, z = 0.0 }
+
+-- Samples rawPts at aheadDist meters ahead of playerPos (rawPts[1] often lags 20-60m behind V
+-- or slides past rawPts[2] via UpdateGPSPathFromPoints' unclamped projection).
 -- Uses Z-weighted matching so stacked decks anchor to V's level.
-local function sampleRawAheadOfPlayer(rawPts, playerPos, aheadDist)
+local function sampleRawAheadOfPlayer(rawPts, playerPos, aheadDist, outBuf)
     if #rawPts < 2 then return rawPts[1] end
-    local startIdx = 1
+    local firstIdx = isFrontFoldBack(rawPts) and 2 or 1
+    local startIdx = firstIdx
     local startT = 0.0
     if playerPos then
         local bestSq = math.huge
-        for i = 1, #rawPts - 1 do
+        for i = firstIdx, #rawPts - 1 do
             local a, b = rawPts[i], rawPts[i + 1]
             local vx, vy = b.x - a.x, b.y - a.y
             local lenSq = vx * vx + vy * vy
@@ -1413,27 +1466,34 @@ local function sampleRawAheadOfPlayer(rawPts, playerPos, aheadDist)
     end
 
     local a0, b0 = rawPts[startIdx], rawPts[startIdx + 1]
-    local cur = {
-        x = a0.x + (b0.x - a0.x) * startT,
-        y = a0.y + (b0.y - a0.y) * startT,
-        z = a0.z + (b0.z - a0.z) * startT,
-    }
+    local curX = a0.x + (b0.x - a0.x) * startT
+    local curY = a0.y + (b0.y - a0.y) * startT
+    local curZ = a0.z + (b0.z - a0.z) * startT
     local acc = 0.0
+    local dst = outBuf or { x = 0.0, y = 0.0, z = 0.0 }
     for i = startIdx, #rawPts - 1 do
-        local a = (i == startIdx) and cur or rawPts[i]
+        local ax, ay, az
+        if i == startIdx then
+            ax, ay, az = curX, curY, curZ
+        else
+            local p = rawPts[i]
+            ax, ay, az = p.x, p.y, p.z
+        end
         local b = rawPts[i + 1]
-        local seg = dist3D(a, b)
+        local dx, dy, dz = b.x - ax, b.y - ay, b.z - az
+        local seg = math.sqrt(dx * dx + dy * dy + dz * dz)
         if acc + seg >= aheadDist and seg > 1e-4 then
             local t = (aheadDist - acc) / seg
-            return {
-                x = a.x + (b.x - a.x) * t,
-                y = a.y + (b.y - a.y) * t,
-                z = a.z + (b.z - a.z) * t,
-            }
+            dst.x = ax + dx * t
+            dst.y = ay + dy * t
+            dst.z = az + dz * t
+            return dst
         end
         acc = acc + seg
     end
-    return rawPts[#rawPts]
+    local last = rawPts[#rawPts]
+    dst.x, dst.y, dst.z = last.x, last.y, last.z
+    return dst
 end
 
 -- Updates scalar progress (s = arc - playerArc) on the frozen spline using Z-weighted matching.
@@ -1588,13 +1648,13 @@ function Route.computeHeadingCue(samples, forward2D, isDriving, maneuvers)
     }
 end
 
-local function buildFresh(raw, cfg, playerPos, isDriving)
+local function buildFresh(raw, cfg, playerPos, isDriving, forward2D)
     local queries = Game.GetSpatialQueriesSystem()
 
     local profile = isDriving and cfg.driving or cfg.walking
     local doPrune = (cfg.pruneSpurs ~= false)
     local doCurveSparse = (cfg.curveSparseChords ~= false)
-    local anchored = anchorToPlayer(raw.points, playerPos, isDriving, queries, doPrune)
+    local anchored = anchorToPlayer(raw.points, playerPos, isDriving, queries, doPrune, forward2D)
     local pruned = anchored
     if doPrune then
         pruned = pruneDetourLoops(pruned, isDriving, queries)
@@ -1606,7 +1666,7 @@ local function buildFresh(raw, cfg, playerPos, isDriving)
         simplified = pruneBacktrackSpurs(simplified, isDriving, queries)
     end
     simplified = dpSimplify(simplified, isDriving and 1.0 or 0.75)
-    if doCurveSparse then
+    if isDriving and doCurveSparse then
         simplified = subdivideSparseCurves(simplified)
     end
     if #simplified < 2 then
@@ -1645,6 +1705,7 @@ local function buildFresh(raw, cfg, playerPos, isDriving)
         curveSparseChords = doCurveSparse,
         pruneSpurs = doPrune,
         samples = samples,
+        rawPoints = copyRawPoints(raw.points),
         maneuvers = maneuvers,
         pulseHints = pulseHints,
         baseTotalDist = reachedDest and windowEnd or totalDist,
@@ -1690,12 +1751,12 @@ function Route.refreshUnsnapped(route, isDriving)
             queries = queries or Game.GetSpatialQueriesSystem()
             if not IsDefined(queries) then break end
             local anchorZ = nil
-            if i > 1 and not samples[i - 1].unsnapped then
+            if i > 1 and samples[i - 1].rawSnappedZ then
                 anchorZ = samples[i - 1].z
-            elseif i < n and not samples[i + 1].unsnapped then
+            elseif i < n and samples[i + 1].rawSnappedZ then
                 anchorZ = samples[i + 1].z
             end
-            local hz, didHit = World.snapGroundPoint(s.x, s.y, s.rawZ or s.z, anchorZ, maxRise, maxDrop, queries, maxDrift)
+            local hz, didHit, blocked = World.snapGroundPoint(s.x, s.y, s.rawZ or s.z, anchorZ, maxRise, maxDrop, queries, maxDrift)
             budget = budget - 1
             if didHit then
                 s.z = hz
@@ -1704,6 +1765,8 @@ function Route.refreshUnsnapped(route, isDriving)
                 snappedCount = snappedCount + 1
                 if not firstChanged then firstChanged = i end
                 lastChanged = i
+            elseif blocked then
+                s.unsnapped = false
             end
             if budget <= 0 then break end
         end
@@ -1984,7 +2047,7 @@ end
 -- Syncs cached world-locked route; rebuilds only on destination change, GPS recalc, mode/off-road
 -- switch, or window exhaustion. Tracks moving objectives without firing "new_route" pulses.
 -- Returns: route, changeEvent ("new_route" | "recalc" | nil), rebuilt (bool), err
-function Route.sync(cfg, playerPos, isDriving, cached)
+function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
     local raw, err = Route.readRaw(cfg)
     if not raw then
         return nil, nil, false, err
@@ -2033,7 +2096,7 @@ function Route.sync(cfg, playerPos, isDriving, cached)
         local kindChanged = (cached.kind ~= raw.kind)
         local teleported = (maxStep > 45.0)
         if kindChanged or teleported then
-            local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving)
+            local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving, forward2D)
             return fresh, "new_route", true, nil
         end
 
@@ -2058,7 +2121,7 @@ function Route.sync(cfg, playerPos, isDriving, cached)
                 cached.isMovingTarget = true
                 cached.movingHoldSec = 3.5
             else
-                local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving)
+                local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving, forward2D)
                 return fresh, "new_route", true, nil
             end
         end
@@ -2066,7 +2129,7 @@ function Route.sync(cfg, playerPos, isDriving, cached)
         local offRoadChanged = ((cached.isOffRoad == true) ~= useOffRoad)
         local modeChanged = (cached.isDriving ~= isDriving)
         local routeOptsChanged = (not useOffRoad) and (
-            (cached.curveSparseChords ~= (cfg.curveSparseChords ~= false))
+            (isDriving and cached.curveSparseChords ~= (cfg.curveSparseChords ~= false))
             or (cached.pruneSpurs ~= (cfg.pruneSpurs ~= false))
         )
         local lateralThresh = useOffRoad and (isDriving and 12.0 or 5.0) or (isDriving and 18.0 or 7.0)
@@ -2083,24 +2146,45 @@ function Route.sync(cfg, playerPos, isDriving, cached)
         -- Refresh moving targets silently once endpoint drifts > 65m or spline runs out.
         local movingTargetRefresh = cached.isMovingTarget and (destDrift > 65.0 or (cached.totalDist < 15.0 and destDrift > 20.0))
 
-        -- Probe ahead of playerPos (not stale raw.points[1] behind player) to detect real street divergence.
+        -- Compare raw.points ahead of playerPos against cached.rawPoints so sidewalk <-> lane swaps
+        -- (4-9m) rebuild silently while "recalc" chimes stay gated on street-level reroutes.
+        local rawShiftDetected = false
         local recalcDetected = false
-        if (not useOffRoad) and (not cached.isMovingTarget) and not offRoadChanged and not modeChanged and not strayedOff and cached.totalDist > (isDriving and 22.0 or 9.0) then
-            local probeDist = isDriving and 35.0 or 12.0
-            local rawProbe = sampleRawAheadOfPlayer(raw.points, playerPos, probeDist)
-            if rawProbe then
-                local distFromCached = minDistToSamples(rawProbe, cached.samples, -15.0, isDriving and 130.0 or 50.0)
-                if distFromCached > (isDriving and 12.0 or 5.5) then
-                    recalcDetected = true
+        local minProbeTotal = isDriving and 10.0 or 5.0
+        if (not useOffRoad) and (not cached.isMovingTarget) and not offRoadChanged and not modeChanged and not strayedOff
+            and cached.totalDist > minProbeTotal and cached.rawPoints and #cached.rawPoints >= 2 then
+            local nearDist = isDriving
+                and math.max(6.0, math.min(15.0, cached.totalDist * 0.45))
+                or math.max(3.5, math.min(8.0, cached.totalDist * 0.45))
+            local farDist = nil
+            if isDriving and cached.totalDist > 22.0 then
+                farDist = 35.0
+            elseif (not isDriving) and cached.totalDist > 12.0 then
+                farDist = 18.0
+            end
+
+            local maxDiv = 0.0
+            local probe = sampleRawAheadOfPlayer(raw.points, playerPos, nearDist, rawProbeBuf)
+            if probe then
+                maxDiv = minDistToPolyline(probe, cached.rawPoints)
+            end
+            if farDist then
+                probe = sampleRawAheadOfPlayer(raw.points, playerPos, farDist, rawProbeBuf)
+                if probe then
+                    local d = minDistToPolyline(probe, cached.rawPoints)
+                    if d > maxDiv then maxDiv = d end
                 end
             end
+
+            rawShiftDetected = maxDiv > (isDriving and 2.5 or 1.8)
+            recalcDetected = maxDiv > (isDriving and 12.0 or 5.5)
         end
 
-        if not offRoadChanged and not modeChanged and not routeOptsChanged and not strayedOff and not needMoreWindow and not recalcDetected and not movingTargetRefresh then
+        if not offRoadChanged and not modeChanged and not routeOptsChanged and not strayedOff and not needMoreWindow and not rawShiftDetected and not recalcDetected and not movingTargetRefresh then
             return cached, nil, false, nil
         end
 
-        local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving)
+        local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving, forward2D)
         carryMovingState(fresh, cached, rawDest, raw.mappinPos)
         if not useOffRoad and not offRoadChanged then
             preserveLockedManeuvers(fresh, cached, isDriving)
@@ -2110,7 +2194,7 @@ function Route.sync(cfg, playerPos, isDriving, cached)
         return fresh, ev, true, nil
     end
 
-    local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving)
+    local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving, forward2D)
     return fresh, "new_route", true, nil
 end
 

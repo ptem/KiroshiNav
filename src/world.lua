@@ -175,7 +175,7 @@ function World.clipSegment(view, a, b)
     end
 end
 
--- Downward Static raycast; returns (hitZ, startedInside).
+-- Downward Static raycast; returns (hitZ, startedInside, hitAnyStatic).
 local function castDownwardGround(x, y, fromZ, toZ, minNormalZ, queries)
     if not rayFromVec then
         rayFromVec = Vector4.new(x, y, fromZ, 1.0)
@@ -187,43 +187,44 @@ local function castDownwardGround(x, y, fromZ, toZ, minNormalZ, queries)
     if Perf.enabled then Perf.curRayGround = Perf.curRayGround + 1 end
     local ok, hit, trace = pcall(callSyncRaycast, queries, rayFromVec, rayToVec, "Static")
     if not (ok and hit and trace and trace.position) then
-        return nil, false
+        return nil, false, false
     end
     local hz = trace.position.z
     if not hz or hz ~= hz then
-        return nil, false
+        return nil, false, false
     end
     -- Immediate hit at origin means fromZ started inside solid geometry.
     if hz >= (fromZ - 0.05) then
-        return nil, true
+        return nil, true, true
     end
     -- Reject steep walls, railings, and poles.
     local okN, nz = pcall(readTraceNormalZ, trace)
     if okN and type(nz) == "number" and nz == nz and nz < minNormalZ then
-        return nil, false
+        return nil, false, true
     end
-    return hz, false
+    return hz, false, true
 end
 
--- Two-stage neighbor-chained ground snap; returns (snappedZ, didHit).
--- Stage A starts at seedZ + 1.35m (under doorways/overpasses) and recovers to refZ if chained Z
--- drifts off a ramp or bridge. Stage B probes higher only if Stage A missed or started inside terrain.
--- Misses return didHit = false so unloaded streaming sectors can snap once loaded.
+-- Two-stage neighbor-chained ground snap; returns (snappedZ, didHit, blocked).
+-- Stage A starts at seedZ + 1.35m (under doorways/overpasses) and recovers to refZ on ramp drift.
+-- Stage B handles hill crests; walking (maxDrift <= 2.0) stays capped at rise. blocked = true on any
+-- Static hit so refreshUnsnapped only retries unstreamed chunks.
 function World.snapGroundPoint(x, y, refZ, anchorZ, maxRise, maxDrop, queries, maxDrift)
     queries = queries or Game.GetSpatialQueriesSystem()
     if not IsDefined(queries) then
-        return refZ, false
+        return refZ, false, false
     end
 
     local rise = maxRise or 1.25
     local drop = maxDrop or 1.80
     local driftLimit = maxDrift or 3.2
+    local isWalking = (driftLimit <= 2.0)
     local hasAnchor = (anchorZ ~= nil) and (math_abs(anchorZ - refZ) <= driftLimit)
     local seedZ = hasAnchor and anchorZ or refZ
 
     local fromA = seedZ + 1.35
     local toA = seedZ - math_max(2.6, drop + 0.6)
-    local hzA, insideA = castDownwardGround(x, y, fromA, toA, 0.50, queries)
+    local hzA, insideA, hitAnyA = castDownwardGround(x, y, fromA, toA, 0.50, queries)
     if hzA and hzA <= (seedZ + rise) and hzA >= (seedZ - drop) then
         if hasAnchor and driftLimit <= 4.0 then
             local errA = math_abs(hzA - refZ)
@@ -231,26 +232,26 @@ function World.snapGroundPoint(x, y, refZ, anchorZ, maxRise, maxDrop, queries, m
             if errA > recoverThresh then
                 local hzRef = castDownwardGround(x, y, refZ + 1.15, refZ - 1.40, 0.55, queries)
                 if hzRef and (math_abs(hzRef - refZ) + 0.45) < errA then
-                    return hzRef, true
+                    return hzRef, true, false
                 end
             end
         end
-        return hzA, true
+        return hzA, true, false
     end
 
     -- Stage B: hill-crest recovery when seedZ was buried >1.35m underground.
+    local hitAnyB = false
     if (not hzA) and (insideA or not hasAnchor) then
-        local upSpan = hasAnchor and math_max(2.4, rise + 0.6) or 3.6
-        local fromB = seedZ + upSpan
-        local toB = seedZ - 0.5
-        local hzB = castDownwardGround(x, y, fromB, toB, 0.58, queries)
-        local maxAllowed = hasAnchor and (seedZ + rise) or (refZ + 3.2)
+        local upSpan = isWalking and math_max(1.8, rise + 0.6) or (hasAnchor and math_max(2.4, rise + 0.6) or 3.6)
+        local hzB
+        hzB, _, hitAnyB = castDownwardGround(x, y, seedZ + upSpan, seedZ - 0.5, 0.58, queries)
+        local maxAllowed = (hasAnchor or isWalking) and (seedZ + rise) or (refZ + 3.2)
         if hzB and hzB <= maxAllowed and hzB >= (seedZ - drop) then
-            return hzB, true
+            return hzB, true, false
         end
     end
 
-    return refZ, false
+    return refZ, false, (hitAnyA or hitAnyB)
 end
 
 -- Distance past the player/vehicle exclusion sphere so Vehicle/Dynamic rays do not self-occlude.
@@ -465,7 +466,7 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     local prof = isDriving and cfg.driving or cfg.walking
     local zOff = prof.groundOffset or (isDriving and 0.14 or 0.08)
     local lift = zOff + 0.05
-    local stride = isDriving and 2 or 1
+    local stride = 2
 
     local maxFar = Config.maxFarFade(prof, isDriving)
     local minCheckS = -2.0

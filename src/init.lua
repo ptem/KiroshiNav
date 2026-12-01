@@ -418,7 +418,9 @@ local function updateContext()
         if cfg.pulse.onMount then
             state.mountPulsePending = true
         end
-        routeTimer = 0.15 -- trigger immediate walking->driving spline rebuild
+        -- Prime near threshold without firing immediately: GetMountedVehicle() goes non-nil
+        -- ~1 frame before gamePSMVehicle.Transition sets "mounting" (which primes 0.15).
+        routeTimer = 0.10
     elseif not mounted and state.prevIsDriving then
         state.mountPulsePending = false
         state.mountWaitTimer = 0.0
@@ -713,14 +715,18 @@ registerForEvent("onUpdate", function(dt)
         state.uTurnChimed = false
         state.turnUrgency = 0.0
         if state.isDriving then
-            -- Pre-build driving spline while mounting or parked with ignition off so it is ready on frame 1.
-            if state.reason == "mounting" or state.reason == "vehicle_off" then
+            if state.reason == "mounting" then
+                -- Keep routeTimer primed without burning modeChanged on stale on-foot GPS points
+                -- while V is still climbing in; GPSSystem switches to road lanes once seated.
+                routeTimer = 0.15
+            elseif state.reason == "vehicle_off" then
+                -- Pre-build driving spline while seated with ignition off so it is ready on frame 1.
                 routeTimer = routeTimer + dt
                 if routeTimer >= 0.15 then
                     routeTimer = 0.0
                     routeTick = true
                     if prof then t0 = Perf.nowSec() end
-                    local synced, _, rebuilt, err = Route.sync(cfg, state.playerPos, true, currentRoute)
+                    local synced, _, rebuilt, err = Route.sync(cfg, state.playerPos, true, currentRoute, state.forward2D)
                     if prof then routeMs = (Perf.nowSec() - t0) * 1000.0 end
                     lastError = err
                     currentRoute = synced
@@ -877,7 +883,7 @@ registerForEvent("onUpdate", function(dt)
         routeTimer = 0.0
         routeTick = true
         if prof then t0 = Perf.nowSec() end
-        local synced, changeEvent, rebuilt, err = Route.sync(cfg, state.playerPos, state.isDriving, currentRoute)
+        local synced, changeEvent, rebuilt, err = Route.sync(cfg, state.playerPos, state.isDriving, currentRoute, state.forward2D)
         lastError = err
         currentRoute = synced
         if rebuilt then

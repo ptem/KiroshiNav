@@ -32,3 +32,4 @@ trap 'rm -rf "${TMP_WORKDIR}"' EXIT
 
 cd "${TMP_WORKDIR}"
 "${LUAJIT_BIN}" "${REPO_ROOT}/tests/verify_profiles.lua" "${REPO_ROOT}/src"
+"${LUAJIT_BIN}" "${REPO_ROOT}/tests/verify_route.lua" "${REPO_ROOT}/src"
