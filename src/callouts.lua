@@ -376,7 +376,8 @@ local function signedArea2D(sPts)
 end
 
 -- Clamped-miter closed polygon stroke; outwardOnly = true avoids bowtie folds on concave elbows.
-local function strokeClosedPolyMitered(list, sPts, col, width, outwardOnly)
+-- Optional maxEdges limits emitted edge quads to the first N edges while preserving full-polygon miters.
+local function strokeClosedPolyMitered(list, sPts, col, width, outwardOnly, maxEdges)
     local m = #sPts
     if m < 3 or col == 0 or width <= 0.1 then return end
 
@@ -432,13 +433,14 @@ local function strokeClosedPolyMitered(list, sPts, col, width, outwardOnly)
         miterInY[i]  = curr.y - by * effIn
     end
 
-    for i = 1, m do
+    local emitCount = (maxEdges and maxEdges < m) and maxEdges or m
+    for i = 1, emitCount do
         local j = (i % m) + 1
         ImGui.ImDrawListAddQuadFilled(list,
             miterInX[i], miterInY[i], miterOutX[i], miterOutY[i],
             miterOutX[j], miterOutY[j], miterInX[j], miterInY[j], col)
     end
-    if Perf.enabled then Perf.curDrawOps = Perf.curDrawOps + m end
+    if Perf.enabled then Perf.curDrawOps = Perf.curDrawOps + emitCount end
 end
 
 local function strokeClosedNeon(list, sPts, rgb, coreRgb, effAlpha, coreW, bloomScale)
@@ -505,119 +507,107 @@ local function sampleSplinePoseInto(out, samples, targetS, isDriving)
 
     local x, y, z, idx = interpSplineAt(samples, n, targetS)
     local tanSpan = isDriving and 2.6 or 0.9
-    local bx, by = interpSplineAt(samples, n, math.max(samples[1].s, targetS - tanSpan))
-    local fx, fy = interpSplineAt(samples, n, math.min(samples[n].s, targetS + tanSpan))
+    local sB = math.max(samples[1].s, targetS - tanSpan)
+    local sF = math.min(samples[n].s, targetS + tanSpan)
+    local bx, by, bz = interpSplineAt(samples, n, sB)
+    local fx, fy, fz = interpSplineAt(samples, n, sF)
     local tx, ty = fx - bx, fy - by
     local tLen = math.sqrt(tx * tx + ty * ty)
     if tLen < 1e-4 then
         return nil
     end
+    local sSpan = sF - sB
     out.x = x
     out.y = y
     out.z = z
     out.tx = tx / tLen
     out.ty = ty / tLen
+    out.tz = (sSpan > 0.1) and clamp((fz - bz) / sSpan, -0.6, 0.6) or 0.0
     out.s = targetS
     out.idx = idx
     return out
 end
 
-local chevPoseMain = { x = 0, y = 0, z = 0, tx = 0, ty = 1, s = 0, idx = 1 }
-local chevPoseFT   = { x = 0, y = 0, z = 0, tx = 0, ty = 1, s = 0, idx = 1 }
-local chevPoseBT   = { x = 0, y = 0, z = 0, tx = 0, ty = 1, s = 0, idx = 1 }
-local chevPoseFW   = { x = 0, y = 0, z = 0, tx = 0, ty = 1, s = 0, idx = 1 }
-local chevPoseBW   = { x = 0, y = 0, z = 0, tx = 0, ty = 1, s = 0, idx = 1 }
+local chevPoseMain = { x = 0, y = 0, z = 0, tx = 0, ty = 1, tz = 0, s = 0, idx = 1 }
 local chevProjPt   = { x = 0, y = 0, z = 0 }
 local chevFillRgb  = { 0, 0, 0 }
-
-local function resolveChevPose(out, samples, targetS, sOff, isDriving, fallbackPose)
-    if samples then
-        local p = sampleSplinePoseInto(out, samples, targetS + sOff, isDriving)
-        if p then return p end
-    end
-    if not fallbackPose then return nil end
-    out.x = fallbackPose.x + fallbackPose.tx * sOff
-    out.y = fallbackPose.y + fallbackPose.ty * sOff
-    out.z = fallbackPose.z
-    out.tx = fallbackPose.tx
-    out.ty = fallbackPose.ty
-    return out
-end
+-- Closed 6-vertex perimeter ordered { FL, FT, FR, BR, BT, BL } so edges 1..2 are the leading V.
+local chevPoly = {
+    { x = 0, y = 0 }, { x = 0, y = 0 }, { x = 0, y = 0 },
+    { x = 0, y = 0 }, { x = 0, y = 0 }, { x = 0, y = 0 },
+}
 
 local function projectChevPt(view, x, y, z)
     chevProjPt.x, chevProjPt.y, chevProjPt.z = x, y, z
     return World.project(view, chevProjPt)
 end
 
--- Projects a ground chevron curved along the spline so it stays legible at low cockpit angles.
+-- Projects a rigid, slope-aligned ground chevron with mitered perimeter strokes so tight turns
+-- and spline boundaries never pinch wings, invert quads, or leave butt-joint corner seams.
 local function drawGroundChevron(list, view, geom, style)
     local alpha = style.alpha
     if alpha <= 0.015 then return end
 
-    local samples = geom.samples
-    local targetS = geom.targetS
-    local fallbackPose = geom.fallbackPose
+    local pose = geom.pose
+    if not pose then return end
+
     local halfW = geom.halfW
     local sweepBack = geom.sweepBack
     local bandDepth = geom.bandDepth
     local zLift = geom.zLift
-    local isDriving = geom.isDriving
     local rgb = style.rgb
     local coreRgb = style.coreRgb
 
-    local pFrontTip  = resolveChevPose(chevPoseFT, samples, targetS,  bandDepth * 0.55, isDriving, fallbackPose)
-    local pBackTip   = resolveChevPose(chevPoseBT, samples, targetS, -bandDepth * 0.45, isDriving, fallbackPose)
-    local pFrontWing = resolveChevPose(chevPoseFW, samples, targetS, -sweepBack + bandDepth * 0.55, isDriving, fallbackPose)
-    local pBackWing  = resolveChevPose(chevPoseBW, samples, targetS, -sweepBack - bandDepth * 0.45, isDriving, fallbackPose)
-    if not (pFrontTip and pBackTip and pFrontWing and pBackWing) then return end
+    local tx, ty = pose.tx, pose.ty
+    local tz = pose.tz or 0.0
+    local rx, ry = ty * halfW, -tx * halfW
+    local dFront  =  bandDepth * 0.55
+    local dBack   = -bandDepth * 0.45
+    local dWFront = -sweepBack + dFront
+    local dWBack  = -sweepBack + dBack
+    local baseZ = pose.z + zLift
 
-    local xFT, yFT, dFT, okFT = projectChevPt(view, pFrontTip.x, pFrontTip.y, pFrontTip.z + zLift)
-    local xBT, yBT, _,   okBT = projectChevPt(view, pBackTip.x, pBackTip.y, pBackTip.z + zLift)
-    local fwRx, fwRy = pFrontWing.ty * halfW, -pFrontWing.tx * halfW
-    local bwRx, bwRy = pBackWing.ty * halfW, -pBackWing.tx * halfW
-    local xFL, yFL, _,   okFL = projectChevPt(view, pFrontWing.x - fwRx, pFrontWing.y - fwRy, pFrontWing.z + zLift)
-    local xFR, yFR, _,   okFR = projectChevPt(view, pFrontWing.x + fwRx, pFrontWing.y + fwRy, pFrontWing.z + zLift)
-    local xBL, yBL, _,   okBL = projectChevPt(view, pBackWing.x - bwRx, pBackWing.y - bwRy, pBackWing.z + zLift)
-    local xBR, yBR, _,   okBR = projectChevPt(view, pBackWing.x + bwRx, pBackWing.y + bwRy, pBackWing.z + zLift)
+    local xFT, yFT, dFT, okFT = projectChevPt(view, pose.x + tx * dFront,  pose.y + ty * dFront,  baseZ + tz * dFront)
+    local xBT, yBT, _,   okBT = projectChevPt(view, pose.x + tx * dBack,   pose.y + ty * dBack,   baseZ + tz * dBack)
+    local wfx, wfy, wfz = pose.x + tx * dWFront, pose.y + ty * dWFront, baseZ + tz * dWFront
+    local wbx, wby, wbz = pose.x + tx * dWBack,  pose.y + ty * dWBack,  baseZ + tz * dWBack
+    local xFL, yFL, _,   okFL = projectChevPt(view, wfx - rx, wfy - ry, wfz)
+    local xFR, yFR, _,   okFR = projectChevPt(view, wfx + rx, wfy + ry, wfz)
+    local xBL, yBL, _,   okBL = projectChevPt(view, wbx - rx, wby - ry, wbz)
+    local xBR, yBR, _,   okBR = projectChevPt(view, wbx + rx, wby + ry, wbz)
 
     if not (xFT and xFL and xFR and xBT and xBL and xBR) then return end
     if not (okFT or okFL or okFR or okBT or okBL or okBR) then return end
 
-    chevFillRgb[1] = rgb[1] + (255 - rgb[1]) * 0.08
-    chevFillRgb[2] = rgb[2] + (255 - rgb[2]) * 0.08
-    chevFillRgb[3] = rgb[3] + (255 - rgb[3]) * 0.08
-    local fillCol = abgr(chevFillRgb, alpha * 0.56)
-    local track = Perf.enabled
-    local emitted = 0
+    chevFillRgb[1] = rgb[1] + (255 - rgb[1]) * 0.10
+    chevFillRgb[2] = rgb[2] + (255 - rgb[2]) * 0.10
+    chevFillRgb[3] = rgb[3] + (255 - rgb[3]) * 0.10
+    local fillCol = abgr(chevFillRgb, alpha * 0.30)
     if fillCol ~= 0 then
         ImGui.ImDrawListAddQuadFilled(list, xFT, yFT, xFL, yFL, xBL, yBL, xBT, yBT, fillCol)
         ImGui.ImDrawListAddQuadFilled(list, xFT, yFT, xFR, yFR, xBR, yBR, xBT, yBT, fillCol)
-        if track then emitted = emitted + 2 end
+        if Perf.enabled then Perf.curDrawOps = Perf.curDrawOps + 2 end
     end
 
-    local distScale = clamp(22.0 / math.max(6.0, dFT), 0.72, 1.55)
-    local bloomCol = abgr(rgb, alpha * 0.30)
+    chevPoly[1].x, chevPoly[1].y = xFL, yFL
+    chevPoly[2].x, chevPoly[2].y = xFT, yFT
+    chevPoly[3].x, chevPoly[3].y = xFR, yFR
+    chevPoly[4].x, chevPoly[4].y = xBR, yBR
+    chevPoly[5].x, chevPoly[5].y = xBT, yBT
+    chevPoly[6].x, chevPoly[6].y = xBL, yBL
+
+    local distScale = clamp(22.0 / math.max(6.0, dFT), 0.72, 1.50)
+    local bloomCol = abgr(rgb, alpha * 0.18)
+    local rimCol   = abgr(rgb, alpha * 0.62)
     local ridgeCol = abgr(coreRgb, alpha * 0.96)
-    local tailCol  = abgr(rgb, alpha * 0.50)
     if bloomCol ~= 0 then
-        ImGui.ImDrawListAddLine(list, xFL, yFL, xFT, yFT, bloomCol, 4.6 * distScale)
-        ImGui.ImDrawListAddLine(list, xFT, yFT, xFR, yFR, bloomCol, 4.6 * distScale)
-        if track then emitted = emitted + 2 end
+        strokeClosedPolyMitered(list, chevPoly, bloomCol, 3.6 * distScale, true)
+    end
+    if rimCol ~= 0 then
+        strokeClosedPolyMitered(list, chevPoly, rimCol, 1.25 * distScale, false)
     end
     if ridgeCol ~= 0 then
-        ImGui.ImDrawListAddLine(list, xFL, yFL, xFT, yFT, ridgeCol, 2.0 * distScale)
-        ImGui.ImDrawListAddLine(list, xFT, yFT, xFR, yFR, ridgeCol, 2.0 * distScale)
-        if track then emitted = emitted + 2 end
-    end
-    if tailCol ~= 0 then
-        ImGui.ImDrawListAddLine(list, xBL, yBL, xBT, yBT, tailCol, 1.2 * distScale)
-        ImGui.ImDrawListAddLine(list, xBT, yBT, xBR, yBR, tailCol, 1.2 * distScale)
-        ImGui.ImDrawListAddLine(list, xFL, yFL, xBL, yBL, tailCol, 1.2 * distScale)
-        ImGui.ImDrawListAddLine(list, xFR, yFR, xBR, yBR, tailCol, 1.2 * distScale)
-        if track then emitted = emitted + 4 end
-    end
-    if track and emitted > 0 then
-        Perf.curDrawOps = Perf.curDrawOps + emitted
+        strokeClosedPolyMitered(list, chevPoly, ridgeCol, 1.85 * distScale, false, 2)
     end
 end
 
@@ -632,9 +622,9 @@ local chevCoreRgb = { 0, 0, 0 }
 
 local function drawTurnChevronsAt(list, view, m, baseA, isChained, isDriving, iconScale, urg, tNow, samples, occMap, cfg)
     if iconScale <= 0.02 then return end
-    local halfW = (isDriving and 1.55 or 0.46) * iconScale * (isChained and 0.78 or 1.0)
-    local sweep = (isDriving and 2.65 or 0.76) * iconScale * (isChained and 0.78 or 1.0)
-    local depth = (isDriving and 0.92 or 0.27) * iconScale * (isChained and 0.78 or 1.0)
+    local halfW = (isDriving and 1.45 or 0.44) * iconScale * (isChained and 0.78 or 1.0)
+    local sweep = (isDriving and 1.95 or 0.60) * iconScale * (isChained and 0.78 or 1.0)
+    local depth = (isDriving and 0.72 or 0.22) * iconScale * (isChained and 0.78 or 1.0)
 
     local offsets, count
     if isChained then
@@ -669,6 +659,7 @@ local function drawTurnChevronsAt(list, view, m, baseA, isChained, isDriving, ic
                 chevPoseMain.z = m.pos.z
                 chevPoseMain.tx = m.tx or 0.0
                 chevPoseMain.ty = m.ty or 1.0
+                chevPoseMain.tz = 0.0
                 chevPoseMain.s = m.s
                 chevPoseMain.idx = m.idx
                 pose = chevPoseMain
@@ -682,9 +673,7 @@ local function drawTurnChevronsAt(list, view, m, baseA, isChained, isDriving, ic
                     local crest = math.exp(-((dWave / (0.22 + 0.06 * urg)) ^ 2))
                     local waveA = (0.52 + (0.48 + 0.14 * urg) * crest)
                     local chevA = clamp(baseA * waveA * occMult, 0.0, 1.0)
-                    chevronGeom.samples = samples
-                    chevronGeom.targetS = targetS
-                    chevronGeom.fallbackPose = pose
+                    chevronGeom.pose = pose
                     chevronGeom.halfW = halfW
                     chevronGeom.sweepBack = sweep
                     chevronGeom.bandDepth = depth
@@ -718,7 +707,6 @@ local function drawGroundChevronCallout(list, view, maneuver, rgb, effAlpha, opt
     local urg = clamp(urgency or 0.0, 0.0, 1.0)
     local tNow = timeSec or 0.0
     chevronGeom.zLift = zLift
-    chevronGeom.isDriving = isDriving
     chevronStyle.rgb = rgb
     chevronStyle.coreRgb = chevCoreRgb
 
@@ -782,9 +770,7 @@ local function drawGroundChevronCallout(list, view, maneuver, rgb, effAlpha, opt
                     local dW = math.abs(wave - slot)
                     if dW > 0.5 then dW = 1.0 - dW end
                     local crest = math.exp(-((dW / 0.26) ^ 2))
-                    chevronGeom.samples = nil
-                    chevronGeom.targetS = 0.0
-                    chevronGeom.fallbackPose = pose
+                    chevronGeom.pose = pose
                     chevronGeom.halfW = halfW
                     chevronGeom.sweepBack = sweep
                     chevronGeom.bandDepth = depth

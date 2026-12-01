@@ -194,6 +194,7 @@ Game = {
 local Config = require("config")
 local World = require("world")
 local Route = require("route")
+local Callouts = require("callouts")
 
 local cfg = Config.deepCopy(Config.DEFAULTS)
 
@@ -662,6 +663,92 @@ do
 
     mockSpatialQueries.SyncRaycastByCollisionGroup = origRay
     print("[PASS] walking occlusion uses stride 2 (" .. staticRays .. " static / " .. totalRays .. " total rays for 40 samples)")
+end
+
+-- 11. Ground turn chevrons on a tight 90-deg corner near samples[1].s: symmetric non-inverted wings, mitered strokes.
+do
+    mockQuestMappin.pos = { x = 80.0, y = 13.0, z = 0.0 }
+    mockMMCC.questPoints = {
+        { x = 0.0, y = 0.0, z = 0.0 },
+        { x = 0.0, y = 13.0, z = 0.0 },
+        { x = 80.0, y = 13.0, z = 0.0 },
+    }
+    local cornerRoute = Route.sync(cfg, { x = 0.0, y = 0.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(cornerRoute and #cornerRoute.samples > 10, "tight corner route build failed")
+
+    local turnM = nil
+    for _, m in ipairs(cornerRoute.maneuvers) do
+        if m.kind == "turn" then turnM = m; break end
+    end
+    assert(turnM, "expected a turn maneuver on tight 90-deg corner")
+
+    local quads = {}
+    local lineCalls = 0
+    local origImGui = ImGui
+    ImGui = {
+        ImDrawListAddQuadFilled = function(_, x1, y1, x2, y2, x3, y3, x4, y4, col)
+            quads[#quads + 1] = { x1, y1, x2, y2, x3, y3, x4, y4, col }
+        end,
+        ImDrawListAddLine = function()
+            lineCalls = lineCalls + 1
+        end,
+        ImDrawListAddRectFilled = function() end,
+        ImDrawListAddText = function() end,
+        CalcTextSize = function() return 24, 14 end,
+    }
+
+    local chevCfg = Config.deepCopy(cfg)
+    chevCfg.driving.calloutStyle = "ground"
+    chevCfg.driving.calloutIconScale = 1.0
+    chevCfg.driving.calloutTextScale = 0.0
+
+    -- Top-down camera directly above the corner looking straight down (-Z) so screen areas reflect true road symmetry.
+    local topView = {
+        origin = { x = 4.0, y = 10.0, z = 45.0 },
+        right = { x = 1.0, y = 0.0, z = 0.0 },
+        up = { x = 0.0, y = 1.0, z = 0.0 },
+        forward = { x = 0.0, y = 0.0, z = -1.0 },
+        fov = 60.0,
+        aspect = 16.0 / 9.0,
+        tanHalfFov = math.tan(math.rad(30.0)),
+        w = 1920,
+        h = 1080,
+    }
+
+    Callouts.drawTurnCallout({}, topView, turnM, {
+        rgb = { 255, 204, 42 },
+        alpha = 0.9,
+        isDriving = true,
+        playerPos = { x = 0.0, y = 0.0, z = 0.0 },
+        cfg = chevCfg,
+        samples = cornerRoute.samples,
+        timeSec = 1.0,
+        urgency = 0.6,
+    })
+
+    ImGui = origImGui
+
+    -- Each chevron emits 2 fill quads + 6 bloom + 6 rim + 2 leading ridge = 16 quads and 0 unmitered AddLine calls.
+    assert(lineCalls == 0, "ground chevrons should use mitered quads instead of unmitered AddLine, got " .. tostring(lineCalls))
+    assert(#quads >= 48 and (#quads % 16) == 0, "expected >= 3 chevrons (16 quads each), got " .. tostring(#quads))
+
+    local function quadArea(q)
+        local x1, y1, x2, y2, x3, y3, x4, y4 = q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8]
+        local a1 = (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1)
+        local a2 = (x3 - x1) * (y4 - y1) - (y3 - y1) * (x4 - x1)
+        -- Both triangles of a convex non-bowtie quad must share the same sign.
+        assert(a1 * a2 > 0.0, string.format("bowtie/inverted chevron wing quad detected (a1=%.2f, a2=%.2f)", a1, a2))
+        return math.abs(a1 + a2) * 0.5
+    end
+
+    local chevCount = #quads / 16
+    for c = 0, chevCount - 1 do
+        local leftArea = quadArea(quads[c * 16 + 1])
+        local rightArea = quadArea(quads[c * 16 + 2])
+        local ratio = math.max(leftArea, rightArea) / math.max(1e-4, math.min(leftArea, rightArea))
+        assert(ratio < 1.15, string.format("chevron %d wings pinched/asymmetric (left=%.1f right=%.1f ratio=%.2f)", c + 1, leftArea, rightArea, ratio))
+    end
+    print("[PASS] ground chevrons on tight 90-deg corner keep symmetric non-bowtie wings and mitered strokes (" .. chevCount .. " chevrons)")
 end
 
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")
