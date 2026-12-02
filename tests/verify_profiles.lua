@@ -390,9 +390,12 @@ local storePath = "/tmp/kiroshinav_test_profiles.json"
 os.remove(storePath)
 local store = Profiles.loadStore(storePath)
 
+local EXPECTED_BUILTIN_COUNTS = { driving = 4, walking = 6, audio = 4 }
+
 for _, scope in ipairs({ "driving", "walking", "audio" }) do
     local list = Profiles.list(scope, store)
-    assert(#list == 9, scope .. " expected 9 built-in profiles (Default + 3 Minimalist + 5 Style), got " .. #list)
+    local expCount = EXPECTED_BUILTIN_COUNTS[scope]
+    assert(#list == expCount, scope .. " expected " .. expCount .. " built-in profiles, got " .. #list)
     print(string.format("[%s] %d built-in profiles:", scope, #list))
     for _, entry in ipairs(list) do
         assert(entry.builtin == true, "expected builtin=true")
@@ -400,8 +403,18 @@ for _, scope in ipairs({ "driving", "walking", "audio" }) do
         assert(entry.description == nil or type(entry.description) == "string")
         local cfg = Config.reset()
         -- Verify protected fields remain untouched
-        if scope == "driving" then cfg.driving.enabled = false
-        elseif scope == "walking" then cfg.walking.enabled = false
+        if scope == "driving" then
+            cfg.driving.enabled = false
+            cfg.driving.calloutStyle = "ground"
+            cfg.driving.showCallout = false
+            cfg.driving.calloutTextScale = 0.0
+            cfg.driving.destinationRadius = 0.0
+        elseif scope == "walking" then
+            cfg.walking.enabled = false
+            cfg.walking.calloutStyle = "ground"
+            cfg.walking.showCallout = false
+            cfg.walking.calloutTextScale = 1.25
+            cfg.walking.destinationRadius = 1.50
         elseif scope == "audio" then
             cfg.audio.enabled = false
             cfg.audio.masterVolume = 1.23
@@ -416,6 +429,10 @@ for _, scope in ipairs({ "driving", "walking", "audio" }) do
 
         if scope == "driving" then
             assert(cfg.driving.enabled == false, "driving.enabled was clobbered")
+            assert(cfg.driving.calloutStyle == "ground", "driving.calloutStyle was clobbered")
+            assert(cfg.driving.showCallout == false, "driving.showCallout was clobbered")
+            assert(math.abs(cfg.driving.calloutTextScale - 0.0) < 1e-6, "driving.calloutTextScale was clobbered")
+            assert(math.abs(cfg.driving.destinationRadius - 0.0) < 1e-6, "driving.destinationRadius was clobbered")
             validateDriving(entry.name, cfg.driving)
             for pm = 0, 2 do
                 Previews.drawBeamPreview({}, 0, 0, 390, 104, {
@@ -424,6 +441,10 @@ for _, scope in ipairs({ "driving", "walking", "audio" }) do
             end
         elseif scope == "walking" then
             assert(cfg.walking.enabled == false, "walking.enabled was clobbered")
+            assert(cfg.walking.calloutStyle == "ground", "walking.calloutStyle was clobbered")
+            assert(cfg.walking.showCallout == false, "walking.showCallout was clobbered")
+            assert(math.abs(cfg.walking.calloutTextScale - 1.25) < 1e-6, "walking.calloutTextScale was clobbered")
+            assert(math.abs(cfg.walking.destinationRadius - 1.50) < 1e-6, "walking.destinationRadius was clobbered")
             validateWalking(entry.name, cfg.walking)
             for pm = 0, 2 do
                 Previews.drawBeamPreview({}, 0, 0, 390, 104, {
@@ -503,17 +524,18 @@ assert(saved.builtin == false)
 -- Reload store from disk and verify round-trip
 local reloaded = Profiles.loadStore(storePath)
 local wList = Profiles.list("walking", reloaded)
-assert(#wList == 10, "Expected 10 walking profiles after custom save, got " .. #wList)
+assert(#wList == EXPECTED_BUILTIN_COUNTS.walking + 1, "Expected walking profiles + 1 after custom save, got " .. #wList)
 local m = Profiles.detectMatch("walking", cfg, reloaded)
 assert(m and m.id == saved.id, "Reloaded custom profile failed to match")
 
 -- Apply a built-in preset, then revert to the previous custom setup.
 local okApply, prevSnap = Profiles.apply("walking", wList[2], cfg)
 assert(okApply and prevSnap)
-assert(math.abs(cfg.walking.coreWidth - 1.42) > 0.01 or cfg.walking.showCallout ~= false, "Built-in apply did not modify walking settings")
+assert(math.abs(cfg.walking.coreWidth - 1.42) > 0.01, "Built-in apply did not modify walking beam settings")
+assert(cfg.walking.showCallout == false, "Built-in apply should preserve protected showCallout")
 assert(Profiles.applySnapshot("walking", prevSnap, cfg))
 assert(math.abs(cfg.walking.coreWidth - 1.42) < 1e-5, "Revert failed to restore coreWidth")
-assert(cfg.walking.showCallout == false, "Revert failed to restore showCallout")
+assert(cfg.walking.showCallout == false, "Revert failed to preserve showCallout")
 assert(cfg.walking.calloutLuminosity == 0.0, "Revert failed to restore calloutLuminosity")
 
 -- Overwrite custom profile in place
@@ -529,12 +551,12 @@ assert(Profiles.deleteCustom("walking", wList[1].id, reloaded2, storePath) == fa
 -- Can delete custom
 assert(Profiles.deleteCustom("walking", saved.id, reloaded2, storePath) == true, "deleteCustom failed")
 local reloaded3 = Profiles.loadStore(storePath)
-assert(#Profiles.list("walking", reloaded3) == 9, "Expected 9 profiles after delete")
+assert(#Profiles.list("walking", reloaded3) == EXPECTED_BUILTIN_COUNTS.walking, "Expected built-in walking profiles after delete")
 
 -- Corrupt profiles.json resilience
 local f = io.open(storePath, "w"); f:write("{corrupt json"); f:close()
 local recovered = Profiles.loadStore(storePath)
-assert(#Profiles.list("driving", recovered) == 9, "Corrupt profiles.json should still provide builtins")
+assert(#Profiles.list("driving", recovered) == EXPECTED_BUILTIN_COUNTS.driving, "Corrupt profiles.json should still provide builtins")
 
 os.remove(storePath)
 
@@ -772,11 +794,42 @@ assert(#csvLines == 22, "Expected 1 meta + 1 header + 20 data rows in CSV, got "
 assert(csvLines[1]:sub(1, 8) == "# clock=", "Missing CSV meta header")
 assert(csvLines[2]:find("frame_mod_ms", 1, true) ~= nil, "Missing frame_mod_ms header")
 
--- Verify UI.draw renders with Profiler enabled (smoke test Telemetry + Perf UI path)
+-- Verify UI.draw renders with Profiler enabled and exercises Setup/Audio/Advanced structure & controls
 local UI = require("ui")
-UI.draw({
-    cfg = smokeCfg,
-    onResetAll = function() return smokeCfg end,
+local seenTabs = {}
+local seenCheckboxes = {}
+local origBeginTabItem = ImGui.BeginTabItem
+local origCheckbox = ImGui.Checkbox
+local origCombo = ImGui.Combo
+local comboOverrides = {}
+local checkboxOverrides = {}
+
+ImGui.BeginTabItem = function(lbl)
+    seenTabs[lbl] = (seenTabs[lbl] or 0) + 1
+    return true
+end
+ImGui.Checkbox = function(lbl, v)
+    seenCheckboxes[lbl] = (seenCheckboxes[lbl] or 0) + 1
+    if checkboxOverrides[lbl] ~= nil then
+        local nv = checkboxOverrides[lbl]
+        checkboxOverrides[lbl] = nil
+        return nv, (nv ~= v)
+    end
+    return v, false
+end
+ImGui.Combo = function(lbl, idx)
+    if comboOverrides[lbl] ~= nil then
+        local nv = comboOverrides[lbl]
+        comboOverrides[lbl] = nil
+        return nv, true
+    end
+    return idx, false
+end
+
+local uiTestCfg = Config.reset()
+local uiCtx = {
+    cfg = uiTestCfg,
+    onResetAll = function() return uiTestCfg end,
     profileStore = Profiles.loadStore("test_profiles_perf.json"),
     state = {
         visible = true, reason = "ok", isDriving = true, speed = 22.0, moveSpeed = 22.0,
@@ -789,7 +842,60 @@ UI.draw({
     configPath = "test_cfg_perf.json",
     profilesPath = "test_profiles_perf.json",
     triggerPulse = function() return true end,
-})
+}
+
+UI.draw(uiCtx)
+assert(seenTabs["Setup"] == 1, "Expected top-level Setup tab")
+assert(seenTabs["Audio"] == 1, "Expected top-level Audio tab")
+assert(seenTabs["Advanced"] == 1, "Expected top-level Advanced tab")
+assert(seenTabs["Volume##aud_tab_vol"] == 1, "Expected Audio -> Volume sub-tab")
+assert(seenTabs["Cues##aud_tab_cues"] == 1, "Expected Audio -> Cues sub-tab")
+assert(seenTabs["Synth Designer##aud_tab_synth"] == 1, "Expected Audio -> Synth Designer sub-tab")
+assert(seenTabs["Driving##adv_drv"] == 1 and seenTabs["Walking##adv_wlk"] == 1 and seenTabs["Colors##adv_col"] == 1 and seenTabs["Pulse##adv_pls"] == 1 and seenTabs["Route##adv_route"] == 1 and seenTabs["Occlusion##adv_occ"] == 1 and seenTabs["Wrong Way##adv_uturn"] == 1, "Missing Advanced sub-tabs")
+for _, tag in ipairs({ "drv", "wlk" }) do
+    assert(seenTabs["Beam##mode_beam_" .. tag] == 1, "Missing Beam sub-tab for " .. tag)
+    assert(seenTabs["Beam Layers##mode_layers_" .. tag] == 1, "Missing Beam Layers sub-tab for " .. tag)
+    assert(seenTabs["Shared##lyr_shared_" .. tag] == 1, "Missing Shared layer sub-tab for " .. tag)
+    assert(seenTabs["Center Line##lyr_core_" .. tag] == 1, "Missing Center Line sub-tab for " .. tag)
+    assert(seenTabs["Center Glow##lyr_shell_" .. tag] == 1, "Missing Center Glow sub-tab for " .. tag)
+    assert(seenTabs["Outer Rails##lyr_rib_" .. tag] == 1, "Missing Outer Rails sub-tab for " .. tag)
+    assert(seenTabs["Callouts##mode_call_" .. tag] == 1, "Missing Callouts sub-tab for " .. tag)
+    assert(seenTabs["Icons##call_icons_" .. tag] == 1, "Missing Callouts Icons sub-tab for " .. tag)
+    assert(seenTabs["Behavior##call_beh_" .. tag] == 1, "Missing Callouts Behavior sub-tab for " .. tag)
+    assert(seenTabs["Pulse##mode_pls_" .. tag] == 1, "Missing Pulse sub-tab for " .. tag)
+end
+assert(seenCheckboxes["Event-Based Pulse"] == 1 and seenCheckboxes["Timer-Based Pulse"] == 1, "Missing simplified Pulse checkboxes")
+assert(seenCheckboxes["Shared Near/Far Fade##drv"] == 1 and seenCheckboxes["Shared Luminosity##drv"] == 1 and seenCheckboxes["Shared Pulse Decay##drv"] == 1, "Missing inverted Shared layer checkboxes")
+assert(seenCheckboxes["Color by Marker Type"] == 1, "Expected Color by Marker Type once in Advanced -> Colors")
+assert(seenCheckboxes["(Enhanced Vehicle System) Vehicle Off"] == 1, "Expected full EVS auto-hide label once")
+assert(seenCheckboxes["(Immersive Cyberware) No Radar Lens"] == 1, "Expected full IC auto-hide label once")
+assert(seenCheckboxes["Combat"] == 1, "Auto-Hide Combat must not be duplicated in Advanced")
+
+-- Verify unified Turn Indicator on Setup sets both Driving and Walking to Ground Chevrons (index 1)
+comboOverrides["Turn Indicator##setup_turn"] = 1
+UI.draw(uiCtx)
+assert(uiTestCfg.driving.showCallout == true and uiTestCfg.driving.calloutStyle == "ground", "Setup Turn Indicator failed to set driving ground chevrons")
+assert(uiTestCfg.walking.showCallout == true and uiTestCfg.walking.calloutStyle == "ground", "Setup Turn Indicator failed to set walking ground chevrons")
+
+-- Verify instant-apply Driving preset on Setup preserves protected ground chevrons
+comboOverrides["##setup_style_driving"] = 1 -- Thin Thread
+UI.draw(uiCtx)
+assert(uiTestCfg.driving.calloutStyle == "ground", "Instant-apply preset clobbered driving calloutStyle")
+assert(uiTestCfg.driving.coreLuminosity > 0.1, "Instant-apply preset did not load Thin Thread beam")
+
+-- Verify unified Distance Text toggle off -> on
+checkboxOverrides["Distance Text##setup_dist"] = false
+UI.draw(uiCtx)
+assert(uiTestCfg.driving.calloutTextScale == 0.0 and uiTestCfg.walking.calloutTextScale == 0.0, "Distance Text off did not zero both modes")
+checkboxOverrides["Distance Text##setup_dist"] = true
+UI.draw(uiCtx)
+assert(uiTestCfg.driving.calloutTextScale > 0.01 and uiTestCfg.walking.calloutTextScale > 0.01, "Distance Text on did not restore both modes")
+
+ImGui.BeginTabItem = origBeginTabItem
+ImGui.Checkbox = origCheckbox
+ImGui.Combo = origCombo
+os.remove("test_cfg_perf.json")
+os.remove("test_profiles_perf.json")
 
 -- Verify draw op counting works in Render + Callouts when enabled and stays zero when disabled.
 Perf.curDrawOps = 0

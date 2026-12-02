@@ -163,7 +163,7 @@ local function triggerPulse(reason, isManual, visualOnly)
     local isIntermittent = (reason == "intermittent")
 
     if isIntermittent then
-        if not cfg.pulse.enabled or not cfg.pulse.intermittentEnabled then return false end
+        if not cfg.pulse.intermittentEnabled then return false end
         pulse.intermittentTimer = 0.0
         if cfg.pulse.intermittentResetsAutoCd then
             pulse.lastAutoAt = runtimeSec
@@ -857,7 +857,7 @@ registerForEvent("onUpdate", function(dt)
     end
     state.isMoving = state.isDriving and (state.speed > 1.2 or state.moveSpeed > 1.2) or (state.moveSpeed > 0.75)
 
-    if cfg.pulse.enabled and cfg.pulse.intermittentEnabled and currentRoute then
+    if cfg.pulse.intermittentEnabled and currentRoute then
         local modeOk = (cfg.pulse.intermittentMode == "both")
             or (cfg.pulse.intermittentMode == "driving" and state.isDriving)
             or (cfg.pulse.intermittentMode == "walking" and not state.isDriving)
