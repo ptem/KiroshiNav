@@ -743,14 +743,20 @@ local function pruneDetourLoops(pts, isDriving, queries)
     return curr
 end
 
--- Clips polyline to maxDist; returns (clippedPts, totalLength, wasClipped).
-local function clipPolyline(pts, maxDist)
+-- Reusable ping-pong Structure-of-Arrays scratch buffers for spline building (avoids ~1.5 MB GC per rebuild).
+local spAx, spAy, spAz = {}, {}, {}
+local spBx, spBy, spBz = {}, {}, {}
+local smoothZBuf = {}
+
+-- Clips polyline to maxDist into SoA buffers; returns (nOut, totalLength, wasClipped).
+local function clipPolylineSoA(pts, maxDist, ox, oy, oz)
     local total = 0.0
     for i = 1, #pts - 1 do
         total = total + dist3D(pts[i], pts[i + 1])
     end
 
-    local out = { { x = pts[1].x, y = pts[1].y, z = pts[1].z } }
+    ox[1], oy[1], oz[1] = pts[1].x, pts[1].y, pts[1].z
+    local nOut = 1
     local acc = 0.0
     local wasClipped = false
     for i = 1, #pts - 1 do
@@ -759,81 +765,90 @@ local function clipPolyline(pts, maxDist)
         if seg > 1e-4 then
             if acc + seg >= maxDist then
                 local t = (maxDist - acc) / seg
-                out[#out + 1] = {
-                    x = a.x + (b.x - a.x) * t,
-                    y = a.y + (b.y - a.y) * t,
-                    z = a.z + (b.z - a.z) * t,
-                }
+                nOut = nOut + 1
+                ox[nOut] = a.x + (b.x - a.x) * t
+                oy[nOut] = a.y + (b.y - a.y) * t
+                oz[nOut] = a.z + (b.z - a.z) * t
                 wasClipped = true
                 break
             else
                 acc = acc + seg
-                out[#out + 1] = { x = b.x, y = b.y, z = b.z }
+                nOut = nOut + 1
+                ox[nOut], oy[nOut], oz[nOut] = b.x, b.y, b.z
             end
         end
     end
-    return out, total, wasClipped
+    return nOut, total, wasClipped
 end
 
-local function resampleUniform(pts, step)
-    if #pts < 2 then return pts end
-    local out = { { x = pts[1].x, y = pts[1].y, z = pts[1].z } }
+local function resampleUniformSoA(ix, iy, iz, nIn, step, ox, oy, oz)
+    if nIn < 2 then
+        if nIn == 1 then
+            ox[1], oy[1], oz[1] = ix[1], iy[1], iz[1]
+        end
+        return nIn
+    end
+    ox[1], oy[1], oz[1] = ix[1], iy[1], iz[1]
+    local nOut = 1
     local carry = 0.0
 
-    for i = 1, #pts - 1 do
-        local a, b = pts[i], pts[i + 1]
-        local seg = dist3D(a, b)
+    for i = 1, nIn - 1 do
+        local ax, ay, az = ix[i], iy[i], iz[i]
+        local dx, dy, dz = ix[i + 1] - ax, iy[i + 1] - ay, iz[i + 1] - az
+        local seg = math.sqrt(dx * dx + dy * dy + dz * dz)
         if seg > 1e-4 then
             local pos = step - carry
             while pos <= seg do
                 local t = pos / seg
-                out[#out + 1] = {
-                    x = a.x + (b.x - a.x) * t,
-                    y = a.y + (b.y - a.y) * t,
-                    z = a.z + (b.z - a.z) * t,
-                }
+                nOut = nOut + 1
+                ox[nOut] = ax + dx * t
+                oy[nOut] = ay + dy * t
+                oz[nOut] = az + dz * t
                 pos = pos + step
             end
             carry = seg - (pos - step)
         end
     end
 
-    local last = pts[#pts]
-    if dist3D(out[#out], last) > step * 0.25 then
-        out[#out + 1] = { x = last.x, y = last.y, z = last.z }
-    else
-        out[#out] = { x = last.x, y = last.y, z = last.z }
+    local lx, ly, lz = ix[nIn], iy[nIn], iz[nIn]
+    local edx, edy, edz = lx - ox[nOut], ly - oy[nOut], lz - oz[nOut]
+    if math.sqrt(edx * edx + edy * edy + edz * edz) > step * 0.25 then
+        nOut = nOut + 1
     end
-    return out
+    ox[nOut], oy[nOut], oz[nOut] = lx, ly, lz
+    return nOut
 end
 
--- Chaikin corner-cutting (quadratic B-spline) rounds corners without Catmull-Rom overshoot.
-local function chaikinSmooth(pts, passes)
-    local curr = pts
+-- Chaikin corner-cutting (quadratic B-spline) ping-ponged across flat SoA buffers.
+local function chaikinSmoothSoA(ix, iy, iz, nIn, passes, ox, oy, oz)
+    local cx, cy, cz, cn = ix, iy, iz, nIn
+    local nx, ny, nz = ox, oy, oz
     for _ = 1, passes do
-        if #curr < 3 then break end
-        local nxt = { curr[1] }
-        for i = 1, #curr - 1 do
-            local a, b = curr[i], curr[i + 1]
+        if cn < 3 then break end
+        nx[1], ny[1], nz[1] = cx[1], cy[1], cz[1]
+        local nOut = 1
+        for i = 1, cn - 1 do
+            local ax, ay, az = cx[i], cy[i], cz[i]
+            local bx, by, bz = cx[i + 1], cy[i + 1], cz[i + 1]
             if i > 1 then
-                nxt[#nxt + 1] = {
-                    x = a.x * 0.75 + b.x * 0.25,
-                    y = a.y * 0.75 + b.y * 0.25,
-                    z = a.z * 0.75 + b.z * 0.25,
-                }
+                nOut = nOut + 1
+                nx[nOut] = ax * 0.75 + bx * 0.25
+                ny[nOut] = ay * 0.75 + by * 0.25
+                nz[nOut] = az * 0.75 + bz * 0.25
             end
-            if i < #curr - 1 then
-                nxt[#nxt + 1] = {
-                    x = a.x * 0.25 + b.x * 0.75,
-                    y = a.y * 0.25 + b.y * 0.75,
-                    z = a.z * 0.25 + b.z * 0.75,
-                }
+            if i < cn - 1 then
+                nOut = nOut + 1
+                nx[nOut] = ax * 0.25 + bx * 0.75
+                ny[nOut] = ay * 0.25 + by * 0.75
+                nz[nOut] = az * 0.25 + bz * 0.75
             end
         end
-        nxt[#nxt + 1] = curr[#curr]
-        curr = nxt
+        nOut = nOut + 1
+        nx[nOut], ny[nOut], nz[nOut] = cx[cn], cy[cn], cz[cn]
+        cx, cy, cz, nx, ny, nz = nx, ny, nz, cx, cy, cz
+        cn = nOut
     end
-    return curr
+    return cx, cy, cz, cn, nx, ny, nz
 end
 
 -- Removes 1-sample prop spikes and applies 2-pass Z smoothing clamped >= rawSnappedZ - 0.02
@@ -858,7 +873,7 @@ local function smoothSampleZRange(samples, lo, hi)
         end
     end
 
-    local buf = {}
+    local buf = smoothZBuf
     for _ = 1, 2 do
         for i = math.max(2, lo), math.min(n - 1, hi) do
             buf[i] = samples[i - 1].z * 0.25 + samples[i].z * 0.50 + samples[i + 1].z * 0.25
@@ -880,13 +895,13 @@ end
 local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, queries, playerPos)
     if #pts < 2 then return {}, 0.0, true end
 
-    local clipped, totalRouteDist, wasClipped = clipPolyline(pts, maxDist + ctrlStep * 2.0)
-    if #clipped < 2 then return {}, totalRouteDist, true end
+    local nClip, totalRouteDist, wasClipped = clipPolylineSoA(pts, maxDist + ctrlStep * 2.0, spAx, spAy, spAz)
+    if nClip < 2 then return {}, totalRouteDist, true end
 
     -- Balance segment lengths before Chaikin so turn arcs have consistent radius.
-    local balanced = resampleUniform(clipped, ctrlStep)
-    local curved = chaikinSmooth(balanced, 3)
-    local dense = resampleUniform(curved, sampleStep)
+    local nBal = resampleUniformSoA(spAx, spAy, spAz, nClip, ctrlStep, spBx, spBy, spBz)
+    local cx, cy, cz, nCurv, dx, dy, dz = chaikinSmoothSoA(spBx, spBy, spBz, nBal, 3, spAx, spAy, spAz)
+    local nDense = resampleUniformSoA(cx, cy, cz, nCurv, sampleStep, dx, dy, dz)
 
     local maxRise = isDriving and 1.25 or 0.75
     local maxDrop = isDriving and 1.65 or 1.05
@@ -895,21 +910,25 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
     local samples = {}
     local cumS = 0.0
     local prevSnappedZ = nil
-    if playerPos and dense[1] and dist2D(dense[1], playerPos) <= 4.5 and math.abs(dense[1].z - playerPos.z) <= 2.5 then
-        prevSnappedZ = playerPos.z
+    if playerPos and nDense >= 1 then
+        local pdx, pdy = dx[1] - playerPos.x, dy[1] - playerPos.y
+        if (pdx * pdx + pdy * pdy) <= 4.5 * 4.5 and math.abs(dz[1] - playerPos.z) <= 2.5 then
+            prevSnappedZ = playerPos.z
+        end
     end
     local hitMaxDist = false
-    for i = 1, #dense do
-        local q = dense[i]
+    for i = 1, nDense do
+        local qx, qy, qz = dx[i], dy[i], dz[i]
         if i > 1 then
-            cumS = cumS + dist3D(dense[i - 1], q)
+            local sx, sy, sz = qx - dx[i - 1], qy - dy[i - 1], qz - dz[i - 1]
+            cumS = cumS + math.sqrt(sx * sx + sy * sy + sz * sz)
         end
         local didProbe = (cumS <= initialSnapMax)
         local snappedZ, didHit, blocked
         if didProbe then
-            snappedZ, didHit, blocked = World.snapGroundPoint(q.x, q.y, q.z, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
+            snappedZ, didHit, blocked = World.snapGroundPoint(qx, qy, qz, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
         else
-            snappedZ, didHit, blocked = q.z, false, false
+            snappedZ, didHit, blocked = qz, false, false
         end
         if didHit then
             prevSnappedZ = snappedZ
@@ -921,17 +940,17 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
         end
         local isUnsnapped = (not didHit) and (not blocked)
         samples[i] = {
-            x = q.x,
-            y = q.y,
-            z = didHit and snappedZ or q.z,
-            rawZ = q.z,
+            x = qx,
+            y = qy,
+            z = didHit and snappedZ or qz,
+            rawZ = qz,
             rawSnappedZ = didHit and snappedZ or nil,
             unsnapped = isUnsnapped,
             snapFailS = (didProbe and isUnsnapped) and cumS or nil,
             arc = cumS,
             s = cumS,
         }
-        if cumS >= maxDist and i < #dense then
+        if cumS >= maxDist and i < nDense then
             hitMaxDist = true
             break
         end
@@ -979,24 +998,28 @@ local function tangent2D(samples, idx)
     return dx / len, dy / len
 end
 
-local function sampleAtS(samples, targetS)
-    if #samples == 0 then return nil end
-    if targetS <= samples[1].s then return samples[1] end
-    if targetS >= samples[#samples].s then return samples[#samples] end
-    for i = 1, #samples - 1 do
-        local a, b = samples[i], samples[i + 1]
-        if targetS >= a.s and targetS <= b.s then
-            local span = b.s - a.s
-            local t = span > 1e-4 and ((targetS - a.s) / span) or 0.0
-            return {
-                x = a.x + (b.x - a.x) * t,
-                y = a.y + (b.y - a.y) * t,
-                z = a.z + (b.z - a.z) * t,
-                s = targetS,
-            }
+-- Binary-search sample lookup along monotonic s; returns scalar (x, y, z) with zero allocations.
+local function sampleCoordsAtS(samples, targetS)
+    local n = #samples
+    if n == 0 then return nil, nil, nil end
+    local first = samples[1]
+    if targetS <= first.s or n == 1 then return first.x, first.y, first.z end
+    local last = samples[n]
+    if targetS >= last.s then return last.x, last.y, last.z end
+    local lo, hi = 1, n - 1
+    while lo < hi do
+        local mid = math.floor((lo + hi + 1) * 0.5)
+        if samples[mid].s <= targetS then
+            lo = mid
+        else
+            hi = mid - 1
         end
     end
-    return samples[#samples]
+    local a, b = samples[lo], samples[lo + 1]
+    local span = b.s - a.s
+    local t = span > 1e-4 and ((targetS - a.s) / span) or 0.0
+    if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
+    return a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t
 end
 
 -- Sliding-window heading scan to extract turn/S-bend/destination maneuvers.
@@ -1015,12 +1038,12 @@ local function extractManeuvers(samples, totalDist, isDriving, profile, rawDest,
         local s = samples[i].arc
         if s > maxScan then break end
         if s >= (isDriving and 4.0 or 1.5) then
-            local pBefore = sampleAtS(samples, math.max(0.0, s - winDist))
+            local bx0, by0 = sampleCoordsAtS(samples, math.max(0.0, s - winDist))
             local pCurr = samples[i]
-            local pAfter = sampleAtS(samples, math.min(samples[#samples].arc, s + winDist))
-            if pBefore and pAfter then
-                local ax, ay = pCurr.x - pBefore.x, pCurr.y - pBefore.y
-                local bx, by = pAfter.x - pCurr.x, pAfter.y - pCurr.y
+            local ax0, ay0 = sampleCoordsAtS(samples, math.min(samples[#samples].arc, s + winDist))
+            if bx0 and ax0 then
+                local ax, ay = pCurr.x - bx0, pCurr.y - by0
+                local bx, by = ax0 - pCurr.x, ay0 - pCurr.y
                 local la = math.sqrt(ax * ax + ay * ay)
                 local lb = math.sqrt(bx * bx + by * by)
                 if la > 0.5 and lb > 0.5 then
@@ -1100,12 +1123,12 @@ local function extractManeuvers(samples, totalDist, isDriving, profile, rawDest,
                 local sInStart = math.max(0.0, sInEnd - spanDist)
                 local sOutStart = math.min(samples[#samples].arc, samples[eIdx].arc + padDist)
                 local sOutEnd = math.min(samples[#samples].arc, sOutStart + spanDist)
-                local pIn0 = sampleAtS(samples, sInStart) or samples[1]
-                local pIn1 = sampleAtS(samples, sInEnd) or samples[sIdx]
-                local pOut0 = sampleAtS(samples, sOutStart) or samples[eIdx]
-                local pOut1 = sampleAtS(samples, sOutEnd) or samples[#samples]
-                local ix, iy = pIn1.x - pIn0.x, pIn1.y - pIn0.y
-                local ox, oy = pOut1.x - pOut0.x, pOut1.y - pOut0.y
+                local pIn0x, pIn0y = sampleCoordsAtS(samples, sInStart)
+                local pIn1x, pIn1y = sampleCoordsAtS(samples, sInEnd)
+                local pOut0x, pOut0y = sampleCoordsAtS(samples, sOutStart)
+                local pOut1x, pOut1y = sampleCoordsAtS(samples, sOutEnd)
+                local ix, iy = (pIn1x or samples[sIdx].x) - (pIn0x or samples[1].x), (pIn1y or samples[sIdx].y) - (pIn0y or samples[1].y)
+                local ox, oy = (pOut1x or samples[#samples].x) - (pOut0x or samples[eIdx].x), (pOut1y or samples[#samples].y) - (pOut0y or samples[eIdx].y)
                 local il = math.sqrt(ix * ix + iy * iy)
                 local ol = math.sqrt(ox * ox + oy * oy)
                 if il > 0.30 and ol > 0.30 then
@@ -1309,8 +1332,8 @@ local function extractTrajectoryShifts(samples, maneuvers, isDriving, profile)
         return false
     end
 
-    local function dir2D(a, b)
-        local dx, dy = b.x - a.x, b.y - a.y
+    local function dir2D(ax, ay, bx, by)
+        local dx, dy = bx - ax, by - ay
         local l = math.sqrt(dx * dx + dy * dy)
         if l < 0.35 then return nil, nil end
         return dx / l, dy / l
@@ -1326,23 +1349,29 @@ local function extractTrajectoryShifts(samples, maneuvers, isDriving, profile)
     local s = math.max(startPad, win)
     while s <= totalArc - endPad do
         if (s - lastShiftArc) >= minSpacing and not nearAnyManeuver(s) then
-            local pCurr = sampleAtS(samples, s)
-            local pBack2 = (s >= win * 2.0) and sampleAtS(samples, s - win * 2.0) or nil
-            local pBack1 = sampleAtS(samples, s - win)
-            local pFwd1  = ((s + win) <= totalArc) and sampleAtS(samples, s + win) or nil
+            local cx, cy, cz = sampleCoordsAtS(samples, s)
+            local b2x, b2y = nil, nil
+            if s >= win * 2.0 then
+                b2x, b2y = sampleCoordsAtS(samples, s - win * 2.0)
+            end
+            local b1x, b1y = sampleCoordsAtS(samples, s - win)
+            local f1x, f1y = nil, nil
+            if (s + win) <= totalArc then
+                f1x, f1y = sampleCoordsAtS(samples, s + win)
+            end
 
             local reason = nil
-            if pCurr and pBack1 then
-                local ax, ay = dir2D(pBack1, pCurr)
+            if cx and b1x then
+                local ax, ay = dir2D(b1x, b1y, cx, cy)
                 local p0x, p0y = nil, nil
-                if pBack2 then p0x, p0y = dir2D(pBack2, pBack1) end
+                if b2x then p0x, p0y = dir2D(b2x, b2y, b1x, b1y) end
                 local bx, by = nil, nil
-                if pFwd1 then bx, by = dir2D(pCurr, pFwd1) end
+                if f1x then bx, by = dir2D(cx, cy, f1x, f1y) end
 
                 -- On a constant-radius curve bendBefore == degAhead, so comparing them isolates straight->bend onsets.
                 local bendBefore = (p0x and ax) and absAngleDeg(p0x, p0y, ax, ay) or 0.0
 
-                if ax and bx and pBack2 then
+                if ax and bx and b2x then
                     local deg = absAngleDeg(ax, ay, bx, by)
                     if deg >= minShiftAngle
                         and deg < (minTurnAngle + 2.0)
@@ -1353,17 +1382,17 @@ local function extractTrajectoryShifts(samples, maneuvers, isDriving, profile)
                 end
 
                 -- Off-ramp / lane peel-off: symmetric tangent at s gives perpAhead == perpBehind on circles.
-                if not reason and pBack2 and bendBefore < 7.5 and (s + lookAhead) <= totalArc and (s - lookAhead) >= 0.0 then
-                    local pTan0 = sampleAtS(samples, math.max(0.0, s - 4.0))
-                    local pTan1 = sampleAtS(samples, math.min(totalArc, s + 4.0))
-                    local pAhead = sampleAtS(samples, s + lookAhead)
-                    local pBehind = sampleAtS(samples, s - lookAhead)
-                    if pTan0 and pTan1 and pAhead and pBehind then
-                        local tx, ty = dir2D(pTan0, pTan1)
+                if not reason and b2x and bendBefore < 7.5 and (s + lookAhead) <= totalArc and (s - lookAhead) >= 0.0 then
+                    local t0x, t0y = sampleCoordsAtS(samples, math.max(0.0, s - 4.0))
+                    local t1x, t1y = sampleCoordsAtS(samples, math.min(totalArc, s + 4.0))
+                    local ahx, ahy = sampleCoordsAtS(samples, s + lookAhead)
+                    local bhx, bhy = sampleCoordsAtS(samples, s - lookAhead)
+                    if t0x and t1x and ahx and bhx then
+                        local tx, ty = dir2D(t0x, t0y, t1x, t1y)
                         if tx then
                             local rx, ry = -ty, tx
-                            local perpAhead  = math.abs((pAhead.x - pCurr.x) * rx + (pAhead.y - pCurr.y) * ry)
-                            local perpBehind = math.abs((pBehind.x - pCurr.x) * rx + (pBehind.y - pCurr.y) * ry)
+                            local perpAhead  = math.abs((ahx - cx) * rx + (ahy - cy) * ry)
+                            local perpBehind = math.abs((bhx - cx) * rx + (bhy - cy) * ry)
                             if perpAhead >= peelThresh and perpAhead >= (perpBehind * 2.2 + peelThresh * 0.5) then
                                 reason = "exit_ramp"
                             end
@@ -1372,11 +1401,11 @@ local function extractTrajectoryShifts(samples, maneuvers, isDriving, profile)
                 end
 
                 if not reason and (s + zSpan) <= totalArc then
-                    local pZBefore = sampleAtS(samples, math.max(0.0, s - zSpan * 0.6))
-                    local pZAhead  = sampleAtS(samples, s + zSpan)
-                    if pZBefore and pZAhead then
-                        local dzAhead  = math.abs(pZAhead.z - pCurr.z)
-                        local dzBefore = math.abs(pCurr.z - pZBefore.z)
+                    local _, _, zBefore = sampleCoordsAtS(samples, math.max(0.0, s - zSpan * 0.6))
+                    local _, _, zAhead  = sampleCoordsAtS(samples, s + zSpan)
+                    if zBefore and zAhead then
+                        local dzAhead  = math.abs(zAhead - cz)
+                        local dzBefore = math.abs(cz - zBefore)
                         if dzAhead >= zThresh and dzBefore < (dzAhead * 0.55) then
                             reason = "grade"
                         end
@@ -1389,7 +1418,7 @@ local function extractTrajectoryShifts(samples, maneuvers, isDriving, profile)
                         reason = reason,
                         arc = s,
                         s = s,
-                        pos = { x = pCurr.x, y = pCurr.y, z = pCurr.z },
+                        pos = { x = cx, y = cy, z = cz },
                     }
                     lastShiftArc = s
                 end
@@ -1610,14 +1639,14 @@ function Route.computeHeadingCue(samples, forward2D, isDriving, maneuvers)
 
     local lookS = math.min(remainingS, isDriving and 16.0 or 6.5)
     local localS = math.min(remainingS, isDriving and 5.0 or 2.4)
-    local p0 = sampleAtS(samples, 0.0)
-    local pLocal = sampleAtS(samples, localS)
-    local p1 = sampleAtS(samples, lookS)
-    if not p0 or not p1 then
+    local p0x, p0y = sampleCoordsAtS(samples, 0.0)
+    local pLx, pLy = sampleCoordsAtS(samples, localS)
+    local p1x, p1y = sampleCoordsAtS(samples, lookS)
+    if not p0x or not p1x then
         return { wrongWay = false, turningBack = false, dot = 1.0, dotLocal = 1.0, cross = 0.0, turnDir = "left" }
     end
 
-    local rx, ry = p1.x - p0.x, p1.y - p0.y
+    local rx, ry = p1x - p0x, p1y - p0y
     local rLen = math.sqrt(rx * rx + ry * ry)
     if rLen < 1.0 then
         return { wrongWay = false, turningBack = false, dot = 1.0, dotLocal = 1.0, cross = 0.0, turnDir = "left" }
@@ -1628,8 +1657,8 @@ function Route.computeHeadingCue(samples, forward2D, isDriving, maneuvers)
     local cross = fx * ry - fy * rx
 
     local dotLocal = dot
-    if pLocal then
-        local lx, ly = pLocal.x - p0.x, pLocal.y - p0.y
+    if pLx then
+        local lx, ly = pLx - p0x, pLy - p0y
         local lLen = math.sqrt(lx * lx + ly * ly)
         if lLen > 0.5 then
             dotLocal = (fx * lx + fy * ly) / lLen
