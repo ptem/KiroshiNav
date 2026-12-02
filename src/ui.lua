@@ -1378,7 +1378,7 @@ local function drawPulseTab(cfg, DEF)
         "intermittentMovingOnly", "intermittentResetOnPulse", "intermittentResetsAutoCd"
     }, "Reset event-based and timer-based pulse settings.") then changed = true end
 
-    local sliderColX = calcCheckboxColX("Event-Based Pulse")
+    local sliderColX = calcCheckboxColX(p.intermittentEnabled and "Timer Only While Moving" or "Event-Based Pulse")
     local function drawInlinePulseSlider(id, val, lo, hi, fmt, defVal, tipText)
         ImGui.SameLine(sliderColX)
         local pushedW = false
@@ -1413,6 +1413,28 @@ local function drawPulseTab(cfg, DEF)
         v, c = drawInlinePulseSlider("##pls_tmr_int", p.intermittentInterval, 0.5, 20.0, "Every %.1f s", pd.intermittentInterval,
             "Seconds between timer-based pulses.")
         if c then p.intermittentInterval = v; changed = true end
+
+        v, c = ImGui.Checkbox("Timer Only While Moving", p.intermittentMovingOnly)
+        if c then p.intermittentMovingOnly = v; changed = true end
+        tip("Pause the timer while stopped or parked.", pd.intermittentMovingOnly)
+
+        ImGui.SameLine(sliderColX)
+        local pushedW = false
+        if ImGui.PushItemWidth then
+            local availW = 200.0
+            if ImGui.GetContentRegionAvail then
+                local aw = ImGui.GetContentRegionAvail()
+                if aw and aw > 90.0 then availW = aw end
+            end
+            ImGui.PushItemWidth(math.max(90.0, availW - 4.0))
+            pushedW = true
+        end
+        local iIdx = p.intermittentMode == "both" and 0 or (p.intermittentMode == "driving" and 1 or 2)
+        local defIModeLabel = pd.intermittentMode == "both" and INTERMITTENT_LABELS[1] or (pd.intermittentMode == "driving" and INTERMITTENT_LABELS[2] or INTERMITTENT_LABELS[3])
+        local newIMode, ic = ImGui.Combo("##pls_mode", iIdx, INTERMITTENT_LABELS, 3)
+        if pushedW and ImGui.PopItemWidth then ImGui.PopItemWidth() end
+        if ic then p.intermittentMode = INTERMITTENT_MODES[newIMode + 1]; changed = true end
+        tip("Which locomotion modes run the timer-based pulse.", defIModeLabel)
     end
 
     if p.enabled then
@@ -1429,18 +1451,6 @@ local function drawPulseTab(cfg, DEF)
         v, c = ImGui.Checkbox("Timer-Based Pulse counts as an Event", p.intermittentResetsAutoCd)
         if c then p.intermittentResetsAutoCd = v; changed = true end
         tip("Restart the event cooldown whenever a timer-based pulse fires.", pd.intermittentResetsAutoCd)
-    end
-
-    if p.intermittentEnabled then
-        local iIdx = p.intermittentMode == "both" and 0 or (p.intermittentMode == "driving" and 1 or 2)
-        local defIModeLabel = pd.intermittentMode == "both" and INTERMITTENT_LABELS[1] or (pd.intermittentMode == "driving" and INTERMITTENT_LABELS[2] or INTERMITTENT_LABELS[3])
-        local newIMode, ic = ImGui.Combo("Timer Mode##pls_mode", iIdx, INTERMITTENT_LABELS, 3)
-        if ic then p.intermittentMode = INTERMITTENT_MODES[newIMode + 1]; changed = true end
-        tip("Which locomotion modes run the timer-based pulse.", defIModeLabel)
-
-        v, c = ImGui.Checkbox("Only while moving", p.intermittentMovingOnly)
-        if c then p.intermittentMovingOnly = v; changed = true end
-        tip("Pause the timer while stopped or parked.", pd.intermittentMovingOnly)
     end
 
     if p.enabled then
