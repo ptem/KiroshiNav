@@ -390,7 +390,7 @@ local storePath = "/tmp/kiroshinav_test_profiles.json"
 os.remove(storePath)
 local store = Profiles.loadStore(storePath)
 
-local EXPECTED_BUILTIN_COUNTS = { driving = 9, walking = 9, audio = 4 }
+local EXPECTED_BUILTIN_COUNTS = { driving = 10, walking = 10, audio = 4 }
 
 for _, scope in ipairs({ "driving", "walking", "audio" }) do
     local list = Profiles.list(scope, store)
@@ -1156,6 +1156,93 @@ do
     assert(maxRearRad < 0.20, string.format(
         "Behind-V rail flared/crossed during pulse: max radius=%.3fm (expected near 0.05m)",
         maxRearRad))
+end
+
+-- Regression test: when steadyLuminosity == 0 (Tracer Dart), pulse must still morph width/luminosity
+-- from pulse -> steady across pulseDecay and fade cleanly to 0 quads once decay finishes.
+do
+    local dartCfg = Config.reset()
+    local dPresets = Profiles.list("driving", store)
+    local dartEntry = nil
+    for _, e in ipairs(dPresets) do
+        if e.name == "Tracer Dart" then dartEntry = e; break end
+    end
+    assert(dartEntry ~= nil, "Missing Tracer Dart driving preset")
+    Profiles.apply("driving", dartEntry, dartCfg)
+    assert(Config.hasVisibleSteady(dartCfg.driving, true) == false, "Tracer Dart must be hidden at rest")
+
+    local samples = {}
+    for i = 0, 60 do
+        local y = i * 1.0
+        samples[#samples + 1] = { x = 0.0, y = y, z = 0.0, s = y, arc = y }
+    end
+    local route = { samples = samples, playerArc = 0.0 }
+    local view = {
+        origin = { x = 0.0, y = 0.0, z = 1.8 },
+        forward = { x = 0.0, y = 1.0, z = 0.0 },
+        right = { x = 1.0, y = 0.0, z = 0.0 },
+        up = { x = 0.0, y = 0.0, z = 1.0 },
+        tanHalfFov = 0.577,
+        aspect = 16 / 9,
+        w = 1920,
+        h = 1080,
+    }
+    -- Isolate Center Glow to inspect width bloom + alpha decay directly.
+    dartCfg.driving.pulseCoreWidth = 0.0
+    local function measureGlowAt(elapsed)
+        local waves = {{
+            elapsed = elapsed,
+            speed = dartCfg.driving.pulseSpeed,
+            reach = dartCfg.driving.pulseReach,
+            startS = 0.0,
+            route = route,
+            originArc = 0.0,
+            startArc = 0.0,
+            reachArc = dartCfg.driving.pulseReach,
+        }}
+        local maxSpanX, maxAlpha, count = 0.0, 0, 0
+        local origQuad = ImGui.ImDrawListAddQuadFilled
+        ImGui.ImDrawListAddQuadFilled = function(_, x1, y1, x2, y2, x3, y3, x4, y4, col)
+            local cy = (y1 + y2 + y3 + y4) * 0.25
+            local downNorm = (cy / view.h - 0.5) * 2.0
+            if downNorm > 0.02 then
+                local d = 1.70 / (view.tanHalfFov * downNorm)
+                if d >= 10.0 and d <= 20.0 then
+                    local span = math.max(math.abs(x1 - x2), math.abs(x3 - x4))
+                    local aByte = math.floor((col or 0) / 0x1000000) % 256
+                    if span > maxSpanX then maxSpanX = span end
+                    if aByte > maxAlpha then maxAlpha = aByte end
+                    count = count + 1
+                end
+            end
+        end
+        Render.drawSplineBeam({}, view, samples, {
+            rgb = { 96, 220, 245 }, zOffset = 0.10,
+            steadyMaskFn = nil,
+            pulseMaskFn = Render.makeLayerPulseMasks(waves, dartCfg.driving, 0.0, route, true),
+            occlusionMap = {}, cfg = dartCfg, profile = dartCfg.driving,
+            isDriving = true, lumBoost = 1.0, alphaMult = 1.0,
+            playerPos = { x = 0.0, y = 0.0, z = 0.0 }, speed = 0.0,
+        })
+        ImGui.ImDrawListAddQuadFilled = origQuad
+        return maxSpanX, maxAlpha, count
+    end
+
+    -- At 180 m/s, wave reaches y=15m at t=0.083s; pulseShellDecay=3.60s.
+    local wEarly, _,      cEarly = measureGlowAt(0.15)
+    local wPeak,  aPeak,  cPeak  = measureGlowAt(0.55)
+    local wMid,   aMid,   cMid   = measureGlowAt(1.60)
+    local wLate,  aLate,  cLate  = measureGlowAt(2.85)
+    local _,      aDone,  cDone  = measureGlowAt(3.85)
+    assert(cEarly > 0 and cPeak > 0 and cMid > 0 and cLate > 0, string.format(
+        "Expected glow quads across decay window (early=%d peak=%d mid=%d late=%d)", cEarly, cPeak, cMid, cLate))
+    assert(wMid > wEarly * 2.5 and wLate > wMid, string.format(
+        "Center Glow failed to bloom wider with steadyLuminosity=0: early=%.1fpx mid=%.1fpx late=%.1fpx", wEarly, wMid, wLate))
+    assert(aLate < aMid and aMid < aPeak, string.format(
+        "Center Glow alpha failed to decay monotonically with steadyLuminosity=0: peak=%d mid=%d late=%d",
+        aPeak, aMid, aLate))
+    assert(cDone == 0 and aDone == 0, string.format(
+        "Center Glow failed to fade to 0 after pulseDecay: count=%d alpha=%d", cDone, aDone))
 end
 
 -- Verify World.computeRouteOcclusion skips hidden-at-rest beams and culls behind-camera samples.

@@ -482,14 +482,12 @@ local function projectLayerRuns(view, ptsX, ptsY, ptsZ, alphas, blends, hardOcc,
     return runCount
 end
 
-local function evalLayerAlpha(smRaw, sm, pm, pmEnv, occ, masterOp)
+local function evalLayerAlpha(sm, pm, pmEnv, occ, masterOp)
     local effVis = sm * (1.0 - pm) + pm
     if effVis > 0.008 then
         local a = effVis * masterOp * occ
         if a > 0.008 then
-            local blendDen = smRaw * (1.0 - pmEnv) + pmEnv
-            local pb = (blendDen > 1e-6) and (pmEnv / blendDen) or 0.0
-            return a, pb
+            return a, pmEnv
         end
     end
     return 0.0, 0.0
@@ -573,7 +571,7 @@ local function projectMorphingRibbonRuns(
                             end
                             local pm, pmEnv = evalPulseScalar(ps1, arcV, pDRib, pRampRib, false, backFade)
                             local occV = occ0 + (occ1 - occ0) * t
-                            pa1, ppb1 = evalLayerAlpha(smRaw, sm, pm, pmEnv, occV, masterOp)
+                            pa1, ppb1 = evalLayerAlpha(sm, pm, pmEnv, occV, masterOp)
 
                             local rnx = nx0 + (nx1 - nx0) * t
                             local rny = ny0 + (ny1 - ny0) * t
@@ -1438,7 +1436,7 @@ function Render.drawSplineBeam(list, view, samples, opts)
                     pmCEnv = pmC
                 end
             end
-            ca, cpb = evalLayerAlpha(smCRaw, smC, pmC, pmCEnv, occ, masterOp)
+            ca, cpb = evalLayerAlpha(smC, pmC, pmCEnv, occ, masterOp)
             sCoreA[i] = ca
             sCorePb[i] = cpb
             if ca > 0.0 then anyCore = true; needCenter = true elseif onOccEdge then needCenter = true end
@@ -1472,7 +1470,7 @@ function Render.drawSplineBeam(list, view, samples, opts)
                         pmSEnv = pmS
                     end
                 end
-                sa, spb = evalLayerAlpha(smSRaw, smS, pmS, pmSEnv, occ, masterOp)
+                sa, spb = evalLayerAlpha(smS, pmS, pmSEnv, occ, masterOp)
             end
             sShellA[i] = sa
             sShellPb[i] = spb
@@ -1511,7 +1509,7 @@ function Render.drawSplineBeam(list, view, samples, opts)
                     pmREnv = pmR
                 end
             end
-            local ra, rpb = evalLayerAlpha(smRRaw, smR, pmR, pmREnv, occ, masterOp)
+            local ra, rpb = evalLayerAlpha(smR, pmR, pmREnv, occ, masterOp)
             sRibA[i] = ra
             sRibPb[i] = rpb
             if ra > 0.0 or onOccEdge then
@@ -1559,7 +1557,8 @@ function Render.drawSplineBeam(list, view, samples, opts)
             if shellPolyCount > 0 then
                 local shellMaxPx = isDriving and 26.0 or 14.0
                 local shellMinPx = isDriving and 2.4 or 1.8
-                drawShellPolys(list, shellPolyCount, rgbR, rgbG, rgbB, sShellW, pShellW, sShellL, pShellL, refPx, shellMinPx, shellMaxPx)
+                local effShellSL = wantShellSteady and sShellL or pShellL
+                drawShellPolys(list, shellPolyCount, rgbR, rgbG, rgbB, sShellW, pShellW, effShellSL, pShellL, refPx, shellMinPx, shellMaxPx)
             end
         end
     end
@@ -1578,7 +1577,8 @@ function Render.drawSplineBeam(list, view, samples, opts)
         if corePolyCount > 0 then
             local cLo = isDriving and 0.95 or 0.75
             local cHi = isDriving and 2.80 or 2.15
-            drawCorePolys(list, corePolyCount, rgbR, rgbG, rgbB, sCoreW, pCoreW, sCoreL, pCoreL, refPx, cLo, cHi)
+            local effCoreSL = wantCoreSteady and sCoreL or pCoreL
+            drawCorePolys(list, corePolyCount, rgbR, rgbG, rgbB, sCoreW, pCoreW, effCoreSL, pCoreL, refPx, cLo, cHi)
         end
     end
 
@@ -1586,6 +1586,7 @@ function Render.drawSplineBeam(list, view, samples, opts)
     if anyRib then
         local rLo = isDriving and 0.72 or 0.58
         local rHi = isDriving and 2.10 or 1.55
+        local effRibSL = wantRibbonSteady and sRibL or pRibL
         local morphRib = wantRibbonPulse and (pulseKind == "pulse_layers") and (math_abs(pRibR - sRibR) > 0.01)
         local rcL = morphRib
             and projectMorphingRibbonRuns(view, -1.0, sLx, sLy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult,
@@ -1595,7 +1596,7 @@ function Render.drawSplineBeam(list, view, samples, opts)
         if rcL > 0 then
             local pcL = buildDensePolysFromRuns(rcL, occIntervals, smoothCount, occFade, ghostMult, ribHasNear, ribLo, ribHi)
             if pcL > 0 then
-                drawRibbonPolys(list, pcL, rgbR, rgbG, rgbB, sRibW, pRibW, sRibL, pRibL, refPx, rLo, rHi)
+                drawRibbonPolys(list, pcL, rgbR, rgbG, rgbB, sRibW, pRibW, effRibSL, pRibL, refPx, rLo, rHi)
             end
         end
         local rcR = morphRib
@@ -1606,7 +1607,7 @@ function Render.drawSplineBeam(list, view, samples, opts)
         if rcR > 0 then
             local pcR = buildDensePolysFromRuns(rcR, occIntervals, smoothCount, occFade, ghostMult, ribHasNear, ribLo, ribHi)
             if pcR > 0 then
-                drawRibbonPolys(list, pcR, rgbR, rgbG, rgbB, sRibW, pRibW, sRibL, pRibL, refPx, rLo, rHi)
+                drawRibbonPolys(list, pcR, rgbR, rgbG, rgbB, sRibW, pRibW, effRibSL, pRibL, refPx, rLo, rHi)
             end
         end
     end
