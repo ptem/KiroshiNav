@@ -1168,7 +1168,7 @@ local function drawRouteTab(cfg, DEF)
     local v, c
 
     if sectionHeader("Route & Display:", "beh_core", cfg, DEF, {
-        "prioritizePoi", "offRoadFallback", "followFlightRoute", "flightZOffset", "overspeedWarn", "curveSparseChords", "pruneSpurs",
+        "prioritizePoi", "offRoadFallback", "followFlightRoute", "flightZOffset", "flightRangeScale", "overspeedWarn", "curveSparseChords", "pruneSpurs",
         "smoothFade", "recalcCrossFade", "recalcCrossFadeDuration", "autoExposure", "daylightBoost"
     }, "Reset route, GPS cleanup, fade, and daylight boost settings.") then changed = true end
 
@@ -1188,6 +1188,10 @@ local function drawRouteTab(cfg, DEF)
         v, c = ImGui.SliderFloat("Flight Beam Z Offset (m)", Config.flightZOffset(cfg), -4.0, 2.0, "%+.2f")
         if c then cfg.flightZOffset = v; changed = true end
         tip("Vertical offset for the aerial beam and callouts relative to Let There Be Flight's route line. Negative values lower the beam under the vehicle.", DEF.flightZOffset, "m")
+
+        v, c = ImGui.SliderFloat("Flight Beam Range", Config.flightRangeScale(cfg), 1.0, 10.0, "%.1fx")
+        if c then cfg.flightRangeScale = v; changed = true end
+        tip("Multiplier for steady beam distance and pulse reach while flying in Let There Be Flight. Scales further at high flight speeds.", DEF.flightRangeScale, "x")
     end
 
     v, c = ImGui.Checkbox("High-Speed Turn Warning", cfg.overspeedWarn)

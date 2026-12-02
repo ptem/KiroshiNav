@@ -1697,15 +1697,16 @@ function Render.makeLayerSteadyMasks(profile, totalDist, isDriving, farScale)
     local hShell = math_max(3.0, fShell)
     local hRib   = math_max(3.0, fRib)
 
+    local maxBand = 25.0 * clamp(scale, 1.0, 6.0)
     steadyLayerDesc.backFade  = isDriving and 3.0 or 1.2
     steadyLayerDesc.endFade   = isDriving and 3.0 or 1.2
     steadyLayerDesc.endCap    = (totalDist and totalDist > 0.0) and totalDist or math_max(hCore, hShell, hRib)
     steadyLayerDesc.coreH     = hCore
-    steadyLayerDesc.coreBand  = clamp(hCore * 0.24, 2.0, 25.0)
+    steadyLayerDesc.coreBand  = clamp(hCore * 0.24, 2.0, maxBand)
     steadyLayerDesc.shellH    = hShell
-    steadyLayerDesc.shellBand = clamp(hShell * 0.24, 2.0, 25.0)
+    steadyLayerDesc.shellBand = clamp(hShell * 0.24, 2.0, maxBand)
     steadyLayerDesc.ribH      = hRib
-    steadyLayerDesc.ribBand   = clamp(hRib * 0.24, 2.0, 25.0)
+    steadyLayerDesc.ribBand   = clamp(hRib * 0.24, 2.0, maxBand)
     return steadyLayerDesc
 end
 

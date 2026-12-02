@@ -1166,6 +1166,8 @@ do
     flPts = savedPts
 
     -- Long 2000m flight route builds a >=1400m window with coarser ~2.6m sampling and caps flight nearOffset <= 32m.
+    -- Long aerial route projects out >=1900m with lean sample count, extended far-fade band,
+    -- and adaptive-stride occlusion rays beyond 320m.
     local longFlPts = {}
     for i = 0, 200 do
         longFlPts[#longFlPts + 1] = { x = 0.0, y = i * 10.0, z = 80.0 }
@@ -1173,18 +1175,29 @@ do
     flPts = longFlPts
     flRev = 3
     local longFl = Route.sync(flCfg, { x = 0.0, y = 0.0, z = 80.0 }, true, nil, { x = 0.0, y = 1.0 })
-    assert(longFl and longFl.isFlight and longFl.cachedWindowEnd >= 1380.0 and #longFl.samples < 600,
-        string.format("long flight route must cover >=1380m with <600 samples, got end=%.1fm n=%d",
+    assert(longFl and longFl.isFlight and longFl.cachedWindowEnd >= 1950.0 and #longFl.samples < 600,
+        string.format("long flight route must cover >=1950m with <600 samples, got end=%.1fm n=%d",
             longFl and longFl.cachedWindowEnd or 0, longFl and #longFl.samples or 0))
     local flNear = Config.effectiveNearOffset(flCfg.driving, true, 180.0, true)
     assert(flNear <= 32.0, "flight nearOffset at 180 m/s must stay <= 32m, got " .. tostring(flNear))
+    local hoverScale = Config.flightFarScale(flCfg, 10.0)
+    local fastScale = Config.flightFarScale(flCfg, 140.0)
+    assert(hoverScale >= 3.9 and fastScale > hoverScale,
+        string.format("flightFarScale must project well ahead while hovering and boost at speed (hover=%.2f fast=%.2f)", hoverScale, fastScale))
+    local Render = require("render")
+    local flSteadyMask = Render.makeLayerSteadyMasks(flCfg.driving, longFl.totalDist, true, hoverScale)
+    assert(flSteadyMask.coreH >= 500.0 and flSteadyMask.coreBand > 60.0,
+        string.format("flight steady mask must project >=500m with smooth >60m fade band, got H=%.1f band=%.1f",
+            flSteadyMask.coreH, flSteadyMask.coreBand))
 
-    -- Occlusion rays during flight must target the configured flightZOffset plane.
+    -- Occlusion rays during flight must target the configured flightZOffset plane and reach past 320m with lean ray count.
     flCfg.flightZOffset = -0.85
     local occTargetZs = {}
+    local maxOccY = 0.0
     mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
         if group == "Static" then
             occTargetZs[#occTargetZs + 1] = to.z
+            if to.y > maxOccY then maxOccY = to.y end
         end
         return false, nil
     end
@@ -1197,11 +1210,14 @@ do
     }
     World.computeRouteOcclusion(flView, longFl, {
         isDriving = true,
+        speed = 120.0,
+        smoothSpeed = 120.0,
         horizon = 150.0,
         playerPos = { x = 0.0, y = 0.0, z = 80.0 },
         forward2D = { x = 0.0, y = 1.0 },
-    }, { active = true, reach = 150.0 }, flCfg)
-    assert(#occTargetZs > 0, "flight occlusion must fire rays along the aerial route")
+    }, { active = true, reach = 1000.0 }, flCfg)
+    assert(#occTargetZs > 0 and #occTargetZs < 95 and maxOccY > 900.0,
+        string.format("flight occlusion must cover >900m in <95 rays, got rays=%d maxY=%.1f", #occTargetZs, maxOccY))
     for _, tz in ipairs(occTargetZs) do
         assert(math.abs(tz - (80.0 - 0.85)) < 0.05,
             string.format("flight occlusion target Z must honor flightZOffset (-0.85), got %.3f", tz))

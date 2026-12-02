@@ -26,6 +26,7 @@ Config.DEFAULTS = {
     offRoadFallback = true,
     followFlightRoute = true,
     flightZOffset = -1.25,
+    flightRangeScale = 4.0,
     overspeedWarn = true,
     curveSparseChords = true,
     pruneSpurs = true,
@@ -382,6 +383,20 @@ function Config.flightZOffset(cfg)
         return cfg.flightZOffset
     end
     return Config.DEFAULTS.flightZOffset
+end
+
+function Config.flightRangeScale(cfg)
+    local v = (cfg and cfg.flightRangeScale ~= nil) and cfg.flightRangeScale or Config.DEFAULTS.flightRangeScale
+    if v < 1.0 then return 1.0 elseif v > 10.0 then return 10.0 end
+    return v
+end
+
+-- Effective steady/pulse range multiplier while flying (baseline scale + high-speed boost).
+function Config.flightFarScale(cfg, speed)
+    local base = Config.flightRangeScale(cfg)
+    local spd = speed or 0.0
+    local boost = 1.0 + math.max(0.0, math.min(0.65, (spd - 45.0) / 140.0))
+    return base * boost
 end
 
 -- Resolves U-turn screen position in integer pixels; negative/nil uses defaults.

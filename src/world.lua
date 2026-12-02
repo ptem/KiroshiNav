@@ -465,6 +465,10 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     local stride = 2
 
     local maxFar = Config.maxFarFade(prof, isDriving)
+    if isFlight then
+        local flSpd = math_max(state.speed or 0.0, state.smoothSpeed or 0.0)
+        maxFar = maxFar * Config.flightFarScale(cfg, flSpd)
+    end
     local minCheckS = isDriving and -3.5 or -2.0
     local maxCheckS = math_max(state.horizon or 0.0, maxFar) + 30.0
     if pulse and pulse.active then
@@ -481,8 +485,8 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
         minCheckS = math_max(minCheckS, m.s - padBefore)
         maxCheckS = math_min(maxCheckS, endS + padAfter)
     end
-    if isFlight and maxCheckS > 320.0 then
-        maxCheckS = 320.0
+    if isFlight and maxCheckS > 1400.0 then
+        maxCheckS = 1400.0
     end
 
     local camOrigin = view.origin
@@ -537,7 +541,16 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     local i = 1
     while i <= n do
         local s = samples[i]
-        local step = (isDriving and s.s > 95.0) and 4 or stride
+        local step = stride
+        if isFlight then
+            if s.s > 420.0 then
+                step = 8
+            elseif s.s > 140.0 then
+                step = 4
+            end
+        elseif isDriving and s.s > 95.0 then
+            step = 4
+        end
         if s.s >= minCheckS then
             if s.s > maxCheckS then break end
             if isSampleNearFrustum(view, s.x, s.y, s.z + lift, limitXScale, limitYScale) then

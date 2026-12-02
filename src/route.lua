@@ -1952,6 +1952,12 @@ function Route.computeHeadingCue(samples, forward2D, isDriving, maneuvers)
     }
 end
 
+local function flightReachTarget(cfg, profile)
+    local maxFar = Config.maxFarFade(profile, true)
+    local fScale = Config.flightRangeScale(cfg)
+    return math.min(2400.0, math.max(520.0, maxFar * fScale * 1.50, (profile.pulseReach or 166.0) * fScale * 1.35))
+end
+
 local function buildFresh(raw, cfg, playerPos, isDriving, forward2D)
     local isFlight = (raw.isFlight == true)
     local queries = isFlight and nil or Game.GetSpatialQueriesSystem()
@@ -1992,11 +1998,12 @@ local function buildFresh(raw, cfg, playerPos, isDriving, forward2D)
     )
     local buildWindow, ctrlStep, sampleStep
     if isFlight then
-        -- High-speed aerial routes (150-180 m/s) use coarser 2.6m spacing and a 1400m window
-        -- to keep curves smooth while cutting rebuild frequency, GC churn, and occ rays sharply.
-        buildWindow = math.max(1400.0, baseReach * 2.5 + 500.0)
-        ctrlStep = 6.0
-        sampleStep = 2.6
+        -- High-speed aerial routes use 3.5m spacing and a long horizon window so the beam can
+        -- project 1-2+ km across Night City without frequent rebuilds or heavy GC churn.
+        local flTarget = flightReachTarget(cfg, profile)
+        buildWindow = math.min(3200.0, math.max(2000.0, flTarget * 1.45 + 500.0))
+        ctrlStep = 7.5
+        sampleStep = 3.5
     else
         buildWindow = isDriving and math.max(440.0, baseReach + 160.0) or math.max(140.0, baseReach + 65.0)
         ctrlStep = isDriving and 3.5 or 1.5
@@ -2419,10 +2426,11 @@ local function computeMinAhead(cfg, isDriving, isFlight)
     local profile = isDriving and cfg.driving or cfg.walking
     local maxFar = Config.maxFarFade(profile, isDriving)
     local maxH = math.max(profile.maxHorizon or (isDriving and 240.0 or 60.0), maxFar)
+    local minFlight = isFlight and flightReachTarget(cfg, profile) or 0.0
     return math.max(
         maxH + (isDriving and 20.0 or 15.0),
         (profile.pulseReach or 60.0) + 10.0,
-        isFlight and 520.0 or 0.0
+        minFlight
     )
 end
 

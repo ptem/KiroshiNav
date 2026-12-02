@@ -229,9 +229,11 @@ local function triggerPulse(reason, isManual, visualOnly)
     local spd = math.max(2.0, prof.pulseSpeed or (state.isDriving and 125.0 or 30.0))
     local reach = prof.pulseReach or (state.isDriving and 210.0 or 58.0)
     if isFlight then
-        -- Keep flight pulses racing well ahead of 300-400 MPH flight speeds.
-        spd = math.max(spd, curSpd * 1.45 + 65.0)
-        reach = math.min(600.0, math.max(reach, curSpd * 2.2 + 120.0))
+        -- Scale aerial pulses across the extended flight sightline and keep them outrunning high-speed flight.
+        local fScale = Config.flightFarScale(cfg, curSpd)
+        reach = math.min(2400.0, math.max(reach * fScale, curSpd * 3.5 + 360.0))
+        local minSweepSpd = reach / 3.4
+        spd = math.max(spd * math.min(3.2, math.max(1.0, fScale * 0.55)), curSpd * 1.55 + 140.0, minSweepSpd)
     end
     local travelT = math.max(0.05, math.max(0.0, reach - startS) / spd)
     local life = math.min(14.0, travelT + decayT + 0.08)
@@ -1196,7 +1198,7 @@ end)
 local function computeFarScale(isFlight)
     if not isFlight then return 1.0 end
     local flSpd = math.max(state.speed or 0.0, state.smoothSpeed or 0.0)
-    return 1.0 + math.max(0.0, math.min(1.5, (flSpd - 50.0) / 100.0))
+    return Config.flightFarScale(cfg, flSpd)
 end
 
 local function computeRouteZOffset(isFlight, profile)
@@ -1329,11 +1331,11 @@ registerForEvent("onDraw", function()
             local u = fu * fu * (3.0 - 2.0 * fu)
             local curFar = Config.maxFarFade(profile, state.isDriving) * computeFarScale(isFlight)
             local oldFar = Config.maxFarFade(profile, state.isDriving) * computeFarScale(fadeRoute.isFlight == true)
-            local maxReach = math.max(curFar, oldFar, profile.pulseReach or 0.0, state.horizon or 0.0)
+            local maxReach = math.max(curFar, oldFar, (pulse.active and pulse.reach) or (profile.pulseReach or 0.0), state.horizon or 0.0)
             local maxS = math.max(fadeRoute.samples[#fadeRoute.samples].s or 0.0, currentRoute.samples[#currentRoute.samples].s or 0.0)
             local sweepReach = math.max(18.0, math.min(maxReach, maxS))
             if isFlight or fadeRoute.isFlight then
-                wipeBand = math.max(35.0, math.min(90.0, sweepReach * 0.22))
+                wipeBand = math.max(45.0, math.min(240.0, sweepReach * 0.22))
             elseif state.isDriving then
                 wipeBand = math.max(16.0, math.min(36.0, sweepReach * 0.22))
             else
