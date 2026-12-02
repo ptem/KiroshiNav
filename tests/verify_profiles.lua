@@ -390,7 +390,7 @@ local storePath = "/tmp/kiroshinav_test_profiles.json"
 os.remove(storePath)
 local store = Profiles.loadStore(storePath)
 
-local EXPECTED_BUILTIN_COUNTS = { driving = 4, walking = 6, audio = 4 }
+local EXPECTED_BUILTIN_COUNTS = { driving = 9, walking = 9, audio = 4 }
 
 for _, scope in ipairs({ "driving", "walking", "audio" }) do
     local list = Profiles.list(scope, store)
@@ -883,13 +883,14 @@ UI.draw(uiCtx)
 assert(uiTestCfg.driving.calloutStyle == "ground", "Instant-apply preset clobbered driving calloutStyle")
 assert(uiTestCfg.driving.coreLuminosity > 0.1, "Instant-apply preset did not load Thin Thread beam")
 
--- Verify unified Distance Text toggle off -> on
-checkboxOverrides["Distance Text##setup_dist"] = false
-UI.draw(uiCtx)
-assert(uiTestCfg.driving.calloutTextScale == 0.0 and uiTestCfg.walking.calloutTextScale == 0.0, "Distance Text off did not zero both modes")
+-- Verify Distance Text defaults off, and unified toggle turns both modes on -> off
+assert(uiTestCfg.driving.calloutTextScale == 0.0 and uiTestCfg.walking.calloutTextScale == 0.0, "Distance Text should default off for both modes")
 checkboxOverrides["Distance Text##setup_dist"] = true
 UI.draw(uiCtx)
 assert(uiTestCfg.driving.calloutTextScale > 0.01 and uiTestCfg.walking.calloutTextScale > 0.01, "Distance Text on did not restore both modes")
+checkboxOverrides["Distance Text##setup_dist"] = false
+UI.draw(uiCtx)
+assert(uiTestCfg.driving.calloutTextScale == 0.0 and uiTestCfg.walking.calloutTextScale == 0.0, "Distance Text off did not zero both modes")
 
 ImGui.BeginTabItem = origBeginTabItem
 ImGui.Checkbox = origCheckbox
@@ -928,6 +929,234 @@ Render.drawSplineBeam({}, mockView, mockSamples, {
     isDriving = true, lumBoost = 1.0, alphaMult = 1.0, playerPos = { x = 0, y = 0, z = 0 }, speed = 0.0,
 })
 assert(Perf.curDrawOps > 0, "Visible steady beam must emit draw ops")
+
+-- Regression test: near-fade zone must not flare/distort pulseRibbonRadius near the player.
+do
+    local shockCfg = Config.reset()
+    local wPresets = Profiles.list("walking", store)
+    local shockEntry = nil
+    for _, e in ipairs(wPresets) do
+        if e.name == "Shockwave" then shockEntry = e; break end
+    end
+    assert(shockEntry ~= nil, "Missing Shockwave walking preset")
+    Profiles.apply("walking", shockEntry, shockCfg)
+    -- Isolate ribbon layer only so every emitted quad belongs to left/right outer rails.
+    shockCfg.walking.coreWidth, shockCfg.walking.pulseCoreWidth = 0.0, 0.0
+    shockCfg.walking.shellWidth, shockCfg.walking.pulseShellWidth = 0.0, 0.0
+
+    local straightSamples = {}
+    for i = 0, 40 do
+        local y = i * 0.5
+        straightSamples[#straightSamples + 1] = { x = 0.0, y = y, z = 0.0, s = y, arc = y }
+    end
+    local straightRoute = { samples = straightSamples, playerArc = 0.0 }
+    local effOff = Config.effectiveNearOffset(shockCfg.walking, false, 0.0)
+    local waves = {{
+        elapsed = 0.12,
+        speed = shockCfg.walking.pulseSpeed,
+        reach = shockCfg.walking.pulseReach,
+        startS = effOff,
+        route = straightRoute,
+        originArc = 0.0,
+        startArc = effOff,
+        reachArc = shockCfg.walking.pulseReach,
+    }}
+
+    local straightView = {
+        origin = { x = 0.0, y = 0.0, z = 1.6 },
+        forward = { x = 0.0, y = 1.0, z = 0.0 },
+        right = { x = 1.0, y = 0.0, z = 0.0 },
+        up = { x = 0.0, y = 0.0, z = 1.0 },
+        tanHalfFov = 0.577,
+        aspect = 16 / 9,
+        w = 1920,
+        h = 1080,
+    }
+    local maxNearWorldRad = 0.0
+    local nearSamplesSeen = 0
+    local origQuad = ImGui.ImDrawListAddQuadFilled
+    ImGui.ImDrawListAddQuadFilled = function(_, x1, y1, x2, y2, x3, y3, x4, y4)
+        local cx = (x1 + x2 + x3 + x4) * 0.25
+        local cy = (y1 + y2 + y3 + y4) * 0.25
+        -- For camera looking +Y from z=1.6, ground z=0.05 projects to ny = -(1.55 / (d * tanHalfFov))
+        -- Screen y = h * (0.5 - 0.5 * ny) -> d = 1.55 / (tanHalfFov * ((cy / h - 0.5) * 2))
+        local downNorm = (cy / straightView.h - 0.5) * 2.0
+        if downNorm > 0.05 then
+            local d = 1.55 / (straightView.tanHalfFov * downNorm)
+            if d >= 2.0 and d <= 4.0 then
+                local nx = (cx / straightView.w - 0.5) * 2.0
+                local worldX = math.abs(nx) * d * straightView.tanHalfFov * straightView.aspect
+                nearSamplesSeen = nearSamplesSeen + 1
+                if worldX > maxNearWorldRad then maxNearWorldRad = worldX end
+            end
+        end
+    end
+
+    Render.drawSplineBeam({}, straightView, straightSamples, {
+        rgb = { 96, 220, 245 }, zOffset = 0.05,
+        steadyMaskFn = Render.makeLayerSteadyMasks(shockCfg.walking, 20.0, false),
+        pulseMaskFn = Render.makeLayerPulseMasks(waves, shockCfg.walking, effOff, straightRoute, false),
+        occlusionMap = {}, cfg = shockCfg, profile = shockCfg.walking,
+        isDriving = false, lumBoost = 1.0, alphaMult = 1.0,
+        playerPos = { x = 0.6, y = 0.0, z = 0.0 }, speed = 0.0,
+    })
+    ImGui.ImDrawListAddQuadFilled = origQuad
+    assert(nearSamplesSeen > 0, "Expected near-fade rail quads to be drawn")
+    assert(maxNearWorldRad < 0.20, string.format(
+        "Near-player rail flared outward during peak pulse: max radius=%.3fm (expected near pulseRibbonRadius=0.08m)",
+        maxNearWorldRad))
+end
+
+-- Regression test: slow morphing ribbon wavefront (Ridiculous Jellyfish) must glide smoothly
+-- sub-sample by sub-sample instead of freezing and jumping across 0.45m / 1.15m route vertices.
+do
+    local jellyCfg = Config.reset()
+    local wPresets = Profiles.list("walking", store)
+    local jellyEntry = nil
+    for _, e in ipairs(wPresets) do
+        if e.name == "Ridiculous Jellyfish" then jellyEntry = e; break end
+    end
+    assert(jellyEntry ~= nil, "Missing Ridiculous Jellyfish walking preset")
+    Profiles.apply("walking", jellyEntry, jellyCfg)
+    jellyCfg.walking.coreWidth, jellyCfg.walking.pulseCoreWidth = 0.0, 0.0
+    jellyCfg.walking.shellWidth, jellyCfg.walking.pulseShellWidth = 0.0, 0.0
+
+    -- Coarse 0.45m walking grid (same as Route buildSpline sampleStep).
+    local stepM = 0.45
+    local straightSamples = {}
+    for i = 0, 80 do
+        local y = i * stepM
+        straightSamples[#straightSamples + 1] = { x = 0.0, y = y, z = 0.0, s = y, arc = y }
+    end
+    local straightRoute = { samples = straightSamples, playerArc = 0.0 }
+    local straightView = {
+        origin = { x = 0.0, y = 0.0, z = 1.6 },
+        forward = { x = 0.0, y = 1.0, z = 0.0 },
+        right = { x = 1.0, y = 0.0, z = 0.0 },
+        up = { x = 0.0, y = 0.0, z = 1.0 },
+        tanHalfFov = 0.577,
+        aspect = 16 / 9,
+        w = 1920,
+        h = 1080,
+    }
+    local camH = 1.6 - jellyCfg.walking.groundOffset
+    local midRad = (jellyCfg.walking.ribbonRadius + jellyCfg.walking.pulseRibbonRadius) * 0.5
+
+    local midYs = {}
+    local origQuad = ImGui.ImDrawListAddQuadFilled
+    for k = 0, 8 do
+        local elapsed = 1.00 + k * 0.015 -- 0.12m advance per frame at 8 m/s (well inside 0.45m vertex spacing)
+        local waves = {{
+            elapsed = elapsed,
+            speed = jellyCfg.walking.pulseSpeed,
+            reach = jellyCfg.walking.pulseReach,
+            startS = 0.0,
+            route = straightRoute,
+            originArc = 0.0,
+            startArc = 0.0,
+            reachArc = jellyCfg.walking.pulseReach,
+        }}
+        local bestErr = 1e9
+        local bestY = nil
+        ImGui.ImDrawListAddQuadFilled = function(_, x1, y1, x2, y2, x3, y3, x4, y4)
+            local cx = (x1 + x2 + x3 + x4) * 0.25
+            local cy = (y1 + y2 + y3 + y4) * 0.25
+            local downNorm = (cy / straightView.h - 0.5) * 2.0
+            if downNorm > 0.03 then
+                local d = camH / (straightView.tanHalfFov * downNorm)
+                if d >= 5.0 and d <= 18.0 then
+                    local nx = (cx / straightView.w - 0.5) * 2.0
+                    if nx > 0.0 then -- right rail only
+                        local worldX = nx * d * straightView.tanHalfFov * straightView.aspect
+                        local err = math.abs(worldX - midRad)
+                        if err < bestErr then
+                            bestErr = err
+                            bestY = d
+                        end
+                    end
+                end
+            end
+        end
+        Render.drawSplineBeam({}, straightView, straightSamples, {
+            rgb = { 96, 220, 245 }, zOffset = jellyCfg.walking.groundOffset,
+            steadyMaskFn = Render.makeLayerSteadyMasks(jellyCfg.walking, 36.0, false),
+            pulseMaskFn = Render.makeLayerPulseMasks(waves, jellyCfg.walking, 0.0, straightRoute, false),
+            occlusionMap = {}, cfg = jellyCfg, profile = jellyCfg.walking,
+            isDriving = false, lumBoost = 1.0, alphaMult = 1.0,
+            playerPos = { x = 0.0, y = 0.0, z = 0.0 }, speed = 0.0,
+        })
+        assert(bestY ~= nil and bestErr < 0.08, string.format(
+            "Wavefront midpoint missing or coarse at step %d (bestErr=%.3f)", k, bestErr))
+        midYs[#midYs + 1] = bestY
+    end
+    ImGui.ImDrawListAddQuadFilled = origQuad
+
+    local expectedDelta = jellyCfg.walking.pulseSpeed * 0.015 -- 0.12m
+    for i = 2, #midYs do
+        local dy = midYs[i] - midYs[i - 1]
+        assert(dy > 0.04 and dy < 0.24, string.format(
+            "Jellyfish wavefront stutter-stepped between frame %d and %d: dy=%.3fm (expected ~%.3fm)",
+            i - 1, i, dy, expectedDelta))
+    end
+
+    -- Regression test: behind-V backFade tail [-1.2m..0m] must inherit pulse radius without X-crossing.
+    local rearSamples = {}
+    for i = -4, 14 do
+        local y = i * 0.45
+        rearSamples[#rearSamples + 1] = { x = 0.0, y = y, z = 0.0, s = y, arc = 10.0 + y }
+    end
+    local rearRoute = { samples = rearSamples, playerArc = 10.0 }
+    local rearView = {
+        origin = { x = 0.0, y = -3.0, z = 1.6 },
+        forward = { x = 0.0, y = 1.0, z = 0.0 },
+        right = { x = 1.0, y = 0.0, z = 0.0 },
+        up = { x = 0.0, y = 0.0, z = 1.0 },
+        tanHalfFov = 0.577,
+        aspect = 16 / 9,
+        w = 1920,
+        h = 1080,
+    }
+    local rearWaves = {{
+        elapsed = 0.25,
+        speed = jellyCfg.walking.pulseSpeed,
+        reach = jellyCfg.walking.pulseReach,
+        startS = 0.0,
+        route = rearRoute,
+        originArc = 10.0,
+        startArc = 10.0,
+        reachArc = 10.0 + jellyCfg.walking.pulseReach,
+    }}
+    local maxRearRad = 0.0
+    local rearQuads = 0
+    ImGui.ImDrawListAddQuadFilled = function(_, x1, y1, x2, y2, x3, y3, x4, y4)
+        local cx = (x1 + x2 + x3 + x4) * 0.25
+        local cy = (y1 + y2 + y3 + y4) * 0.25
+        local downNorm = (cy / rearView.h - 0.5) * 2.0
+        if downNorm > 0.05 then
+            local dCam = camH / (rearView.tanHalfFov * downNorm)
+            local worldY = rearView.origin.y + dCam
+            if worldY >= -1.2 and worldY <= 0.5 then
+                local nx = (cx / rearView.w - 0.5) * 2.0
+                local worldX = math.abs(nx) * dCam * rearView.tanHalfFov * rearView.aspect
+                rearQuads = rearQuads + 1
+                if worldX > maxRearRad then maxRearRad = worldX end
+            end
+        end
+    end
+    Render.drawSplineBeam({}, rearView, rearSamples, {
+        rgb = { 96, 220, 245 }, zOffset = jellyCfg.walking.groundOffset,
+        steadyMaskFn = Render.makeLayerSteadyMasks(jellyCfg.walking, 16.0, false),
+        pulseMaskFn = Render.makeLayerPulseMasks(rearWaves, jellyCfg.walking, 0.0, rearRoute, false),
+        occlusionMap = {}, cfg = jellyCfg, profile = jellyCfg.walking,
+        isDriving = false, lumBoost = 1.0, alphaMult = 1.0,
+        playerPos = { x = 0.0, y = 0.0, z = 0.0 }, speed = 0.0,
+    })
+    ImGui.ImDrawListAddQuadFilled = origQuad
+    assert(rearQuads > 0, "Expected behind-V backFade rail quads to be drawn")
+    assert(maxRearRad < 0.20, string.format(
+        "Behind-V rail flared/crossed during pulse: max radius=%.3fm (expected near 0.05m)",
+        maxRearRad))
+end
 
 -- Verify World.computeRouteOcclusion skips hidden-at-rest beams and culls behind-camera samples.
 _G.Vector4 = { new = function(x, y, z, w) return { x = x, y = y, z = z, w = w } end }

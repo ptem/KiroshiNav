@@ -149,6 +149,7 @@ local sLx, sLy, sRx, sRy = {}, {}, {}, {}
 local sCoreA, sCorePb = {}, {}
 local sShellA, sShellPb = {}, {}
 local sRibA, sRibPb = {}, {}
+local sRibSmRaw, sRibOcc, sRibNx, sRibNy = {}, {}, {}, {}
 
 local runX, runY, runD, runA, runPb, runS, runDh = {}, {}, {}, {}, {}, {}, {}
 local runStarts, runEnds = {}, {}
@@ -217,23 +218,28 @@ local function evalTurnScalar(s, d)
     return d.masterAlpha * aIn * aOut * apexBoost
 end
 
-local function evalPulseScalar(s, arc, D, ramp, isCallout)
-    if s < -0.5 or pwCount == 0 then return 0.0 end
-    local best = 0.0
+local function evalPulseScalar(s, arc, D, ramp, isCallout, backFade)
+    local bf = isCallout and 0.5 or (backFade or 0.5)
+    if s < -bf or pwCount == 0 then return 0.0, 0.0 end
+    local bestA = 0.0
+    local bestEnv = 0.0
     for i = 1, pwCount do
         local wl = pwWorld[i] and (arc ~= nil)
-        local coord, startC, frontC
+        local coord, startC, callStartC, frontC
         if wl then
             coord = arc
-            startC = isCallout and pwCallStart[i] or pwStart[i]
+            callStartC = pwCallStart[i]
+            startC = isCallout and callStartC or pwStart[i]
             frontC = isCallout and pwCallFront[i] or pwFront[i]
         else
             coord = s
+            callStartC = 0.0
             startC = isCallout and 0.0 or pwStart[i]
             frontC = isCallout and pwCallFront[i] or pwFront[i]
         end
         local reachC = pwReach[i]
-        if (not wl or coord >= startC) and coord <= reachC then
+        local minEnvC = isCallout and callStartC or (callStartC - bf)
+        if (not wl or coord >= minEnvC) and coord <= reachC then
             local env = 0.0
             if coord <= frontC then
                 local tHit = (coord - startC) * pwInvV[i]
@@ -250,14 +256,18 @@ local function evalPulseScalar(s, arc, D, ramp, isCallout)
                 end
             end
             if env > 0.004 then
-                local near = (ramp > 0.0) and smoothstep(startC, startC + ramp, coord) or 1.0
                 local far = 1.0 - smoothstep(pwFarStart[i], reachC, coord)
-                local val = env * near * far * pwSpawn[i]
-                if val > best then best = val end
+                local envF = env * far * pwSpawn[i]
+                if envF > bestEnv then bestEnv = envF end
+                if (not wl) or coord >= startC then
+                    local near = (ramp > 0.0) and smoothstep(startC, startC + ramp, coord) or 1.0
+                    local val = envF * near
+                    if val > bestA then bestA = val end
+                end
             end
         end
     end
-    return best
+    return bestA, bestEnv
 end
 
 local function sideVector(samples, n, idx)
@@ -431,6 +441,153 @@ local function projectLayerRuns(view, ptsX, ptsY, ptsZ, alphas, blends, hardOcc,
                 local s1 = samples[i + 1].s
                 local tEdge = occEdges and occEdges[i] or nil
                 if tEdge then
+                    local occ0 = hardOcc[i] == true
+                    local occ1 = hardOcc[i + 1] == true
+                    if occ0 ~= occ1 then
+                        local mult0 = occ0 and ghostMult or 1.0
+                        local mult1 = occ1 and ghostMult or 1.0
+                        local base0 = (mult0 > 1e-4) and (a0 / mult0) or 0.0
+                        local base1 = (mult1 > 1e-4) and (a1 / mult1) or 0.0
+                        if mult0 <= 1e-4 then base0 = base1 end
+                        if mult1 <= 1e-4 then base1 = base0 end
+                        local baseEdge = lerp(base0, base1, tEdge)
+                        local aBefore = baseEdge * mult0
+                        local aAfter  = baseEdge * mult1
+                        local pbEdge  = lerp(pb0, pb1, tEdge)
+                        local sEdge   = (s0 and s1) and lerp(s0, s1, tEdge) or nil
+                        local ex = lerp(ax, bx, tEdge)
+                        local ey = lerp(ay, by, tEdge)
+                        local ez = lerp(az, bz, tEdge)
+                        if a0 > 0.008 or aBefore > 0.008 then
+                            pushRunSeg(view, ax, ay, az, ex, ey, ez, a0, aBefore, pb0, pbEdge, s0, sEdge, refX, refY)
+                        end
+                        flushRun()
+                        if aAfter > 0.008 or a1 > 0.008 then
+                            pushRunSeg(view, ex, ey, ez, bx, by, bz, aAfter, a1, pbEdge, pb1, sEdge, s1, refX, refY)
+                        end
+                    else
+                        pushRunSeg(view, ax, ay, az, bx, by, bz, a0, a1, pb0, pb1, s0, s1, refX, refY)
+                    end
+                else
+                    pushRunSeg(view, ax, ay, az, bx, by, bz, a0, a1, pb0, pb1, s0, s1, refX, refY)
+                end
+            else
+                flushRun()
+            end
+        else
+            flushRun()
+        end
+    end
+    flushRun()
+    return runCount
+end
+
+local function evalLayerAlpha(smRaw, sm, pm, pmEnv, occ, masterOp)
+    local effVis = sm * (1.0 - pm) + pm
+    if effVis > 0.008 then
+        local a = effVis * masterOp * occ
+        if a > 0.008 then
+            local blendDen = smRaw * (1.0 - pmEnv) + pmEnv
+            local pb = (blendDen > 1e-6) and (pmEnv / blendDen) or 0.0
+            return a, pb
+        end
+    end
+    return 0.0, 0.0
+end
+
+-- Returns true if segment [s0..s1] / [arc0..arc1] overlaps any active pulse wavefront transition.
+local function segOverlapsPulseFront(s0, s1, arc0, arc1)
+    if pwCount == 0 then return false end
+    for i = 1, pwCount do
+        local wl = pwWorld[i] and (arc0 ~= nil) and (arc1 ~= nil)
+        local c0 = wl and arc0 or s0
+        local c1 = wl and arc1 or s1
+        if c0 > c1 then c0, c1 = c1, c0 end
+        local pad = pwLead[i] * 1.25
+        local lo = pwFront[i] - pad
+        local hi = pwFront[i] + pad
+        if c1 >= lo and c0 <= hi then
+            return true
+        end
+    end
+    return false
+end
+
+-- Subdivides only ribbon segments straddling a morphing pulse wavefront so rail radius
+-- glides smoothly across sparse route vertices instead of stutter-stepping per sample.
+local function projectMorphingRibbonRuns(
+    view, sideSign, ptsX, ptsY, ptsZ, alphas, blends, hardOcc, occEdges, ghostMult,
+    samples, n, refX, refY, zOffset, sRibR, pRibR, pDRib, pRampRib,
+    hasWorldPulse, hasRibNear, ribNearLo, ribNearHi, masterOp, isDriving, backFade
+)
+    runCount = 0
+    runPts = 0
+    runCurStart = 0
+    local targetStep = isDriving and 0.16 or 0.08
+    local radSpan = pRibR - sRibR
+
+    for i = 1, n - 1 do
+        local a0, a1 = alphas[i], alphas[i + 1]
+        if a0 > 0.008 or a1 > 0.008 then
+            local ax, ay, az = ptsX[i], ptsY[i], ptsZ[i]
+            local bx, by, bz = ptsX[i + 1], ptsY[i + 1], ptsZ[i + 1]
+            if ax and bx then
+                local pb0 = blends[i] or 0.0
+                local pb1 = blends[i + 1] or 0.0
+                local sp0, sp1 = samples[i], samples[i + 1]
+                local s0, s1 = sp0.s, sp1.s
+                local tEdge = occEdges and occEdges[i] or nil
+                local segArc = math_abs((sp1.arc or s1) - (sp0.arc or s0))
+                local needsSub = (not tEdge)
+                    and segArc > targetStep * 1.25
+                    and (math_abs(pb1 - pb0) > 0.035 or segOverlapsPulseFront(s0, s1, sp0.arc, sp1.arc))
+
+                if needsSub then
+                    local subN = math_floor(segArc / targetStep + 0.5)
+                    if subN < 2 then subN = 2 elseif subN > 16 then subN = 16 end
+                    local invSub = 1.0 / subN
+                    local smR0, smR1 = sRibSmRaw[i] or 0.0, sRibSmRaw[i + 1] or 0.0
+                    local occ0, occ1 = sRibOcc[i] or 1.0, sRibOcc[i + 1] or 1.0
+                    local nx0, ny0 = sRibNx[i] or 1.0, sRibNy[i] or 0.0
+                    local nx1, ny1 = sRibNx[i + 1] or nx0, sRibNy[i + 1] or ny0
+                    local arc0, arc1 = sp0.arc, sp1.arc
+                    local cz0, cz1 = sp0.z + zOffset, sp1.z + zOffset
+
+                    local px0, py0, pz0, pa0, ppb0, ps0 = ax, ay, az, a0, pb0, s0
+                    for step = 1, subN do
+                        local px1, py1, pz1, pa1, ppb1, ps1
+                        if step == subN then
+                            px1, py1, pz1, pa1, ppb1, ps1 = bx, by, bz, a1, pb1, s1
+                        else
+                            local t = step * invSub
+                            local sx = sp0.x + (sp1.x - sp0.x) * t
+                            local sy = sp0.y + (sp1.y - sp0.y) * t
+                            local sz = cz0 + (cz1 - cz0) * t
+                            ps1 = s0 + (s1 - s0) * t
+                            local arcV = (arc0 and arc1) and (arc0 + (arc1 - arc0) * t) or nil
+                            local smRaw = smR0 + (smR1 - smR0) * t
+                            local sm = smRaw
+                            if hasWorldPulse and hasRibNear and sm > 0.0 then
+                                local ddx, ddy = sx - refX, sy - refY
+                                sm = sm * smoothstep(ribNearLo, ribNearHi, math_sqrt(ddx * ddx + ddy * ddy))
+                            end
+                            local pm, pmEnv = evalPulseScalar(ps1, arcV, pDRib, pRampRib, false, backFade)
+                            local occV = occ0 + (occ1 - occ0) * t
+                            pa1, ppb1 = evalLayerAlpha(smRaw, sm, pm, pmEnv, occV, masterOp)
+
+                            local rnx = nx0 + (nx1 - nx0) * t
+                            local rny = ny0 + (ny1 - ny0) * t
+                            local rnl = math_sqrt(rnx * rnx + rny * rny)
+                            if rnl > 1e-4 then rnx, rny = rnx / rnl, rny / rnl else rnx, rny = nx0, ny0 end
+                            local rad = sRibR + radSpan * ppb1
+                            px1 = sx + sideSign * rnx * rad
+                            py1 = sy + sideSign * rny * rad
+                            pz1 = sz
+                        end
+                        pushRunSeg(view, px0, py0, pz0, px1, py1, pz1, pa0, pa1, ppb0, ppb1, ps0, ps1, refX, refY)
+                        px0, py0, pz0, pa0, ppb0, ps0 = px1, py1, pz1, pa1, ppb1, ps1
+                    end
+                elseif tEdge then
                     local occ0 = hardOcc[i] == true
                     local occ1 = hardOcc[i + 1] == true
                     if occ0 ~= occ1 then
@@ -1070,17 +1227,6 @@ local function resolveNearParams(ignoreNear, effOffset, nf)
     return true, effOffset, effOffset + ramp
 end
 
-local function evalLayerAlpha(sm, pm, occ, masterOp)
-    local effVis = sm * (1.0 - pm) + pm
-    if effVis > 0.008 then
-        local a = effVis * masterOp * occ
-        if a > 0.008 then
-            return a, pm / effVis
-        end
-    end
-    return 0.0, 0.0
-end
-
 -- Draws Core (center line), Shell (concentric glow strips), and Ribbon (twin outer rails),
 -- blending per-sample between steady-state and pulse masks.
 function Render.drawSplineBeam(list, view, samples, opts)
@@ -1251,6 +1397,7 @@ function Render.drawSplineBeam(list, view, samples, opts)
     local pRampCore  = pulseKind == "pulse_layers" and pulseMaskFn.rampCore or 0.0
     local pRampShell = pulseKind == "pulse_layers" and pulseMaskFn.rampShell or 0.0
     local pRampRib   = pulseKind == "pulse_layers" and pulseMaskFn.rampRib or 0.0
+    local pBackFade  = (stBackFade > 0.0) and stBackFade or (isDriving and 3.0 or 1.2)
 
     for i = 1, n do
         local s = samples[i]
@@ -1268,28 +1415,30 @@ function Render.drawSplineBeam(list, view, samples, opts)
 
         local ca, cpb = 0.0, 0.0
         if wantCore then
-            local smC = 0.0
+            local smCRaw = 0.0
             if wantCoreSteady then
                 if steadyKind == "steady_layers" then
-                    smC = evalSteadyScalar(sv, stCoreH, stCoreBand, stEndCap, stEndFade, stBackFade)
+                    smCRaw = evalSteadyScalar(sv, stCoreH, stCoreBand, stEndCap, stEndFade, stBackFade)
                 elseif steadyKind == "turn" then
-                    smC = evalTurnScalar(sv, steadyMaskFn)
+                    smCRaw = evalTurnScalar(sv, steadyMaskFn)
                 elseif coreSteadyFn then
-                    smC = coreSteadyFn(s)
-                end
-                if hasWorldPulse and hasCoreNear and sdh and smC > 0.0 then
-                    smC = smC * smoothstep(coreNearLo, coreNearHi, sdh)
+                    smCRaw = coreSteadyFn(s)
                 end
             end
-            local pmC = 0.0
+            local smC = smCRaw
+            if hasWorldPulse and hasCoreNear and sdh and smC > 0.0 then
+                smC = smC * smoothstep(coreNearLo, coreNearHi, sdh)
+            end
+            local pmC, pmCEnv = 0.0, 0.0
             if wantCorePulse then
                 if pulseKind == "pulse_layers" then
-                    pmC = evalPulseScalar(sv, arc, pDCore, pRampCore, false)
+                    pmC, pmCEnv = evalPulseScalar(sv, arc, pDCore, pRampCore, false, pBackFade)
                 elseif corePulseFn then
                     pmC = corePulseFn(s)
+                    pmCEnv = pmC
                 end
             end
-            ca, cpb = evalLayerAlpha(smC, pmC, occ, masterOp)
+            ca, cpb = evalLayerAlpha(smCRaw, smC, pmC, pmCEnv, occ, masterOp)
             sCoreA[i] = ca
             sCorePb[i] = cpb
             if ca > 0.0 then anyCore = true; needCenter = true elseif onOccEdge then needCenter = true end
@@ -1300,28 +1449,30 @@ function Render.drawSplineBeam(list, view, samples, opts)
             if sameCenterMask then
                 sa, spb = ca, cpb
             else
-                local smS = 0.0
+                local smSRaw = 0.0
                 if wantShellSteady then
                     if steadyKind == "steady_layers" then
-                        smS = evalSteadyScalar(sv, stShellH, stShellBand, stEndCap, stEndFade, stBackFade)
+                        smSRaw = evalSteadyScalar(sv, stShellH, stShellBand, stEndCap, stEndFade, stBackFade)
                     elseif steadyKind == "turn" then
-                        smS = evalTurnScalar(sv, steadyMaskFn)
+                        smSRaw = evalTurnScalar(sv, steadyMaskFn)
                     elseif shellSteadyFn then
-                        smS = shellSteadyFn(s)
-                    end
-                    if hasWorldPulse and hasShellNear and sdh and smS > 0.0 then
-                        smS = smS * smoothstep(shellNearLo, shellNearHi, sdh)
+                        smSRaw = shellSteadyFn(s)
                     end
                 end
-                local pmS = 0.0
+                local smS = smSRaw
+                if hasWorldPulse and hasShellNear and sdh and smS > 0.0 then
+                    smS = smS * smoothstep(shellNearLo, shellNearHi, sdh)
+                end
+                local pmS, pmSEnv = 0.0, 0.0
                 if wantShellPulse then
                     if pulseKind == "pulse_layers" then
-                        pmS = evalPulseScalar(sv, arc, pDShell, pRampShell, false)
+                        pmS, pmSEnv = evalPulseScalar(sv, arc, pDShell, pRampShell, false, pBackFade)
                     elseif shellPulseFn then
                         pmS = shellPulseFn(s)
+                        pmSEnv = pmS
                     end
                 end
-                sa, spb = evalLayerAlpha(smS, pmS, occ, masterOp)
+                sa, spb = evalLayerAlpha(smSRaw, smS, pmS, pmSEnv, occ, masterOp)
             end
             sShellA[i] = sa
             sShellPb[i] = spb
@@ -1337,28 +1488,30 @@ function Render.drawSplineBeam(list, view, samples, opts)
         end
 
         if wantRibbon then
-            local smR = 0.0
+            local smRRaw = 0.0
             if wantRibbonSteady then
                 if steadyKind == "steady_layers" then
-                    smR = evalSteadyScalar(sv, stRibH, stRibBand, stEndCap, stEndFade, stBackFade)
+                    smRRaw = evalSteadyScalar(sv, stRibH, stRibBand, stEndCap, stEndFade, stBackFade)
                 elseif steadyKind == "turn" then
-                    smR = evalTurnScalar(sv, steadyMaskFn)
+                    smRRaw = evalTurnScalar(sv, steadyMaskFn)
                 elseif ribSteadyFn then
-                    smR = ribSteadyFn(s)
-                end
-                if hasWorldPulse and hasRibNear and sdh and smR > 0.0 then
-                    smR = smR * smoothstep(ribNearLo, ribNearHi, sdh)
+                    smRRaw = ribSteadyFn(s)
                 end
             end
-            local pmR = 0.0
+            local smR = smRRaw
+            if hasWorldPulse and hasRibNear and sdh and smR > 0.0 then
+                smR = smR * smoothstep(ribNearLo, ribNearHi, sdh)
+            end
+            local pmR, pmREnv = 0.0, 0.0
             if wantRibbonPulse then
                 if pulseKind == "pulse_layers" then
-                    pmR = evalPulseScalar(sv, arc, pDRib, pRampRib, false)
+                    pmR, pmREnv = evalPulseScalar(sv, arc, pDRib, pRampRib, false, pBackFade)
                 elseif ribPulseFn then
                     pmR = ribPulseFn(s)
+                    pmREnv = pmR
                 end
             end
-            local ra, rpb = evalLayerAlpha(smR, pmR, occ, masterOp)
+            local ra, rpb = evalLayerAlpha(smRRaw, smR, pmR, pmREnv, occ, masterOp)
             sRibA[i] = ra
             sRibPb[i] = rpb
             if ra > 0.0 or onOccEdge then
@@ -1370,6 +1523,10 @@ function Render.drawSplineBeam(list, view, samples, opts)
                 sRx[i] = s.x + rx * rad
                 sRy[i] = s.y + ry * rad
                 sCz[i] = cz
+                sRibSmRaw[i] = smRRaw
+                sRibOcc[i] = occ
+                sRibNx[i] = rx
+                sRibNy[i] = ry
             else
                 sLx[i] = nil
                 sRx[i] = nil
@@ -1429,14 +1586,23 @@ function Render.drawSplineBeam(list, view, samples, opts)
     if anyRib then
         local rLo = isDriving and 0.72 or 0.58
         local rHi = isDriving and 2.10 or 1.55
-        local rcL = projectLayerRuns(view, sLx, sLy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult, samples, n, refX, refY)
+        local morphRib = wantRibbonPulse and (pulseKind == "pulse_layers") and (math_abs(pRibR - sRibR) > 0.01)
+        local rcL = morphRib
+            and projectMorphingRibbonRuns(view, -1.0, sLx, sLy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult,
+                samples, n, refX, refY, zOffset, sRibR, pRibR, pDRib, pRampRib,
+                hasWorldPulse, hasRibNear, ribNearLo, ribNearHi, masterOp, isDriving, pBackFade)
+            or projectLayerRuns(view, sLx, sLy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult, samples, n, refX, refY)
         if rcL > 0 then
             local pcL = buildDensePolysFromRuns(rcL, occIntervals, smoothCount, occFade, ghostMult, ribHasNear, ribLo, ribHi)
             if pcL > 0 then
                 drawRibbonPolys(list, pcL, rgbR, rgbG, rgbB, sRibW, pRibW, sRibL, pRibL, refPx, rLo, rHi)
             end
         end
-        local rcR = projectLayerRuns(view, sRx, sRy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult, samples, n, refX, refY)
+        local rcR = morphRib
+            and projectMorphingRibbonRuns(view, 1.0, sRx, sRy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult,
+                samples, n, refX, refY, zOffset, sRibR, pRibR, pDRib, pRampRib,
+                hasWorldPulse, hasRibNear, ribNearLo, ribNearHi, masterOp, isDriving, pBackFade)
+            or projectLayerRuns(view, sRx, sRy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult, samples, n, refX, refY)
         if rcR > 0 then
             local pcR = buildDensePolysFromRuns(rcR, occIntervals, smoothCount, occFade, ghostMult, ribHasNear, ribLo, ribHi)
             if pcR > 0 then
@@ -1528,7 +1694,8 @@ local pulseLayerDesc = {
 
 pulseLayerDesc.callout = function(sample)
     if not sample then return 0.0 end
-    return evalPulseScalar(sample.s or 0.0, sample.arc, pulseLayerDesc.dCallout, 0.0, true)
+    local a = evalPulseScalar(sample.s or 0.0, sample.arc, pulseLayerDesc.dCallout, 0.0, true)
+    return a
 end
 
 function Render.makeLayerPulseMasks(waves, profile, defaultStartS, route, isDriving)

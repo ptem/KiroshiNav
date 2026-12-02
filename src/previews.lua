@@ -109,14 +109,26 @@ function Previews.drawBeamPreview(list, x0, y0, w, h, opts)
 
     local sepLum = (profile.separateLayerLuminosity == true)
     local shSL = profile.steadyLuminosity == nil and (isDriving and 0.75 or 0.60) or profile.steadyLuminosity
+    local shPL = profile.pulseLuminosity == nil and (isDriving and 1.10 or 1.00) or profile.pulseLuminosity
     local cSL = sepLum and (profile.coreLuminosity or 0) or shSL
     local sSL = sepLum and (profile.shellLuminosity or 0) or shSL
     local rSL = sepLum and (profile.ribbonLuminosity or 0) or shSL
+    local cPL = sepLum and (profile.pulseCoreLuminosity or 0) or shPL
+    local sPL = sepLum and (profile.pulseShellLuminosity or 0) or shPL
+    local rPL = sepLum and (profile.pulseRibbonLuminosity or 0) or shPL
     local anySteady = ((profile.coreWidth or 0) > 0.01 and cSL > 0.01)
         or ((profile.shellWidth or 0) > 0.01 and sSL > 0.01)
         or ((profile.ribbonWidth or 0) > 0.01 and rSL > 0.01)
-    if previewMode == 0 and not anySteady then
-        local msg = "Steady-state off (Core / Shell / Ribbon = 0)"
+    local anyPulse = ((profile.pulseCoreWidth or 0) > 0.01 and cPL > 0.01)
+        or ((profile.pulseShellWidth or 0) > 0.01 and sPL > 0.01)
+        or ((profile.pulseRibbonWidth or 0) > 0.01 and rPL > 0.01)
+    if (not anySteady) and (not anyPulse) then
+        local msg = "Beam off (Turn Indicators Only)"
+        local fs = math.max(12.0, getBaseFontSize() * 0.82)
+        local tw = estimateTextWidth(msg, fs)
+        drawShadowText(list, x0 + (w - tw) * 0.5, y0 + (h - fs) * 0.5, msg, abgr({ 175, 195, 215 }, 0.72), 0.7, fs)
+    elseif previewMode == 0 and not anySteady then
+        local msg = "Steady-state off (pulses only)"
         local fs = math.max(12.0, getBaseFontSize() * 0.82)
         local tw = estimateTextWidth(msg, fs)
         drawShadowText(list, x0 + (w - tw) * 0.5, y0 + (h - fs) * 0.5, msg, abgr({ 175, 195, 215 }, 0.72), 0.7, fs)
