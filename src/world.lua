@@ -361,11 +361,17 @@ function World.hasClearLOS(a, b, queries)
 end
 
 -- Reused occlusion scratch buffers (zero per-tick table allocations).
+local NEAR_OCC_S = 36.0
 local occMapBuf = {}
 local occEdgesBuf = {}
+local occSubA = {}
+local occSubB = {}
 local occIntervalsBuf = {}
 local occMergedBuf = {}
 local occIvPool = {}
+local occFarArcPool = {}
+local occFarArcCount = 0
+local occFarRoute = nil
 local occSelfCenter = { x = 0.0, y = 0.0, z = 0.0 }
 local occDynOpts = { enabled = true, maxDist = 90.0, selfCenter = occSelfCenter, selfRadius = 3.25 }
 local lastOccMaxIdx = 0
@@ -374,10 +380,117 @@ local function clearOccBuffers()
     for i = 1, lastOccMaxIdx do
         occMapBuf[i] = nil
         occEdgesBuf[i] = nil
+        occSubA[i] = nil
+        occSubB[i] = nil
     end
     lastOccMaxIdx = 0
     occMapBuf.edges = occEdgesBuf
     occMapBuf.intervals = nil
+end
+
+local function prepareOccDynOpts(camOrigin, state, cfg)
+    if cfg.occlusionDynamic ~= true then return nil end
+    local isDriving = state.isDriving
+    local selfRad = isDriving and 3.25 or 0.85
+    if state and state.playerPos then
+        local fx = (state.forward2D and state.forward2D.x) or 0.0
+        local fy = (state.forward2D and state.forward2D.y) or 0.0
+        local fwdBias = isDriving and 0.35 or 0.0
+        occSelfCenter.x = state.playerPos.x + fx * fwdBias
+        occSelfCenter.y = state.playerPos.y + fy * fwdBias
+        occSelfCenter.z = state.playerPos.z + (isDriving and 0.75 or 0.90)
+        occDynOpts.selfCenter = occSelfCenter
+        -- In 3rd-person driving the camera sits outside the vehicle hull, so allow Vehicle
+        -- raycasts to occlude segments hidden behind V's own car; keep the sphere in 1st-person
+        -- so the cockpit/windshield does not self-occlude.
+        if isDriving then
+            local cdx = camOrigin.x - occSelfCenter.x
+            local cdy = camOrigin.y - occSelfCenter.y
+            local cdz = camOrigin.z - occSelfCenter.z
+            if (cdx * cdx + cdy * cdy + cdz * cdz) > 5.76 then -- > 2.4m
+                selfRad = 0.0
+            end
+        end
+    else
+        occDynOpts.selfCenter = nil
+    end
+    occDynOpts.maxDist = isDriving and 90.0 or 32.0
+    occDynOpts.selfRadius = selfRad
+    return occDynOpts
+end
+
+local function pushOccInterval(ivCount, a, b)
+    ivCount = ivCount + 1
+    local pair = occIvPool[ivCount]
+    if not pair then
+        pair = { 0.0, 0.0 }
+        occIvPool[ivCount] = pair
+    end
+    pair[1] = a
+    pair[2] = b
+    occIntervalsBuf[ivCount] = pair
+    return ivCount
+end
+
+local function mergeOccIntervals(ivCount)
+    if ivCount <= 0 then
+        for k = 1, #occMergedBuf do occMergedBuf[k] = nil end
+        return 0
+    end
+    local mergedCount = 1
+    occMergedBuf[1] = occIntervalsBuf[1]
+    for k = 2, ivCount do
+        local cur = occIntervalsBuf[k]
+        local top = occMergedBuf[mergedCount]
+        if cur[1] <= top[2] then
+            if cur[2] > top[2] then top[2] = cur[2] end
+        else
+            mergedCount = mergedCount + 1
+            occMergedBuf[mergedCount] = cur
+        end
+    end
+    for k = mergedCount + 1, #occMergedBuf do
+        occMergedBuf[k] = nil
+    end
+    return mergedCount
+end
+
+local function probeMidpointCarHull(camOrigin, samples, idxA, lift, queries, dynOpts, bisectSteps, fromStatic)
+    local a, b = samples[idxA], samples[idxA + 1]
+    if not a or not b then return end
+    local ax, ay, az = a.x, a.y, a.z + lift
+    local dx, dy, dz = b.x - a.x, b.y - a.y, b.z - a.z
+    local hitT = nil
+    if isOccludedXYZ(camOrigin, ax + dx * 0.5, ay + dy * 0.5, az + dz * 0.5, queries, dynOpts, fromStatic) then
+        hitT = 0.5
+    elseif a.s >= -2.0 and b.s <= 14.0 then
+        -- Narrow motorcycle silhouettes can sit inside a 1.75m half-span; probe quarters near the vehicle.
+        if isOccludedXYZ(camOrigin, ax + dx * 0.25, ay + dy * 0.25, az + dz * 0.25, queries, dynOpts, fromStatic) then
+            hitT = 0.25
+        elseif isOccludedXYZ(camOrigin, ax + dx * 0.75, ay + dy * 0.75, az + dz * 0.75, queries, dynOpts, fromStatic) then
+            hitT = 0.75
+        end
+    end
+    if not hitT then return end
+    local loIn, hiIn = 0.0, hitT
+    local loOut, hiOut = hitT, 1.0
+    for _ = 1, bisectSteps do
+        local mIn = (loIn + hiIn) * 0.5
+        if isOccludedXYZ(camOrigin, ax + dx * mIn, ay + dy * mIn, az + dz * mIn, queries, dynOpts, fromStatic) then
+            hiIn = mIn
+        else
+            loIn = mIn
+        end
+        local mOut = (loOut + hiOut) * 0.5
+        if isOccludedXYZ(camOrigin, ax + dx * mOut, ay + dy * mOut, az + dz * mOut, queries, dynOpts, fromStatic) then
+            loOut = mOut
+        else
+            hiOut = mOut
+        end
+    end
+    local span = b.s - a.s
+    occSubA[idxA] = a.s + span * ((loIn + hiIn) * 0.5)
+    occSubB[idxA] = a.s + span * ((loOut + hiOut) * 0.5)
 end
 
 local function isSampleNearFrustum(view, x, y, z, limitXScale, limitYScale)
@@ -439,9 +552,12 @@ local function resolveOccSpan(camOrigin, samples, iA, occA, iB, occB, lift, quer
 end
 
 -- Per-sample route occlusion with frustum culling, hidden-beam narrowing,
--- distance-adaptive stride (stride 4 beyond 95m driving), bisected edge fractions, and dilated arc intervals.
+-- dense near-vehicle sampling + flight midpoint car-hull guard, distance-adaptive far stride,
+-- bisected edge fractions, and dilated arc intervals.
 function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     clearOccBuffers()
+    occFarArcCount = 0
+    occFarRoute = nil
     if cfg.occlusionMode == "off" or not view or not route or not route.samples then
         return occMapBuf
     end
@@ -469,7 +585,7 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
         local flSpd = math_max(state.speed or 0.0, state.smoothSpeed or 0.0)
         maxFar = maxFar * Config.flightFarScale(cfg, flSpd)
     end
-    local minCheckS = isDriving and -3.5 or -2.0
+    local minCheckS = isDriving and -6.0 or -2.0
     local maxCheckS = math_max(state.horizon or 0.0, maxFar) + 30.0
     if pulse and pulse.active then
         maxCheckS = math_max(maxCheckS, (pulse.reach or 0.0) + 5.0)
@@ -490,35 +606,8 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     end
 
     local camOrigin = view.origin
-    local dynOpts = nil
-    if cfg.occlusionDynamic == true then
-        local selfRad = isDriving and 3.25 or 0.85
-        if state and state.playerPos then
-            local fx = (state.forward2D and state.forward2D.x) or 0.0
-            local fy = (state.forward2D and state.forward2D.y) or 0.0
-            local fwdBias = isDriving and 0.35 or 0.0
-            occSelfCenter.x = state.playerPos.x + fx * fwdBias
-            occSelfCenter.y = state.playerPos.y + fy * fwdBias
-            occSelfCenter.z = state.playerPos.z + (isDriving and 0.75 or 0.90)
-            occDynOpts.selfCenter = occSelfCenter
-            -- In 3rd-person driving the camera sits outside the vehicle hull, so allow Vehicle
-            -- raycasts to occlude segments hidden behind V's own car; keep the sphere in 1st-person
-            -- so the cockpit/windshield does not self-occlude.
-            if isDriving then
-                local cdx = camOrigin.x - occSelfCenter.x
-                local cdy = camOrigin.y - occSelfCenter.y
-                local cdz = camOrigin.z - occSelfCenter.z
-                if (cdx * cdx + cdy * cdy + cdz * cdz) > 5.76 then -- > 2.4m
-                    selfRad = 0.0
-                end
-            end
-        else
-            occDynOpts.selfCenter = nil
-        end
-        occDynOpts.maxDist = isDriving and 90.0 or 32.0
-        occDynOpts.selfRadius = selfRad
-        dynOpts = occDynOpts
-    end
+    local dynOpts = prepareOccDynOpts(camOrigin, state, cfg)
+    local checkFlightMid = isFlight and dynOpts ~= nil and (dynOpts.selfRadius == 0.0)
 
     local occFade = cfg.occlusionFade == nil and 0.65 or cfg.occlusionFade
     local bisectSteps = (occFade < 0.10) and 4 or ((occFade < 0.25) and 3 or 2)
@@ -542,7 +631,9 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     while i <= n do
         local s = samples[i]
         local step = stride
-        if isFlight then
+        if isDriving and s.s >= (minCheckS - 8.0) and s.s <= NEAR_OCC_S then
+            step = 1
+        elseif isFlight then
             if s.s > 420.0 then
                 step = 8
             elseif s.s > 140.0 then
@@ -560,7 +651,11 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
                 occMapBuf[i] = occ
 
                 if prevIdx ~= nil then
-                    resolveOccSpan(camOrigin, samples, prevIdx, prevOcc, i, occ, lift, queries, dynOpts, bisectSteps, fromStatic)
+                    if checkFlightMid and (i == prevIdx + 1) and (not prevOcc) and (not occ) and s.s <= 32.0 then
+                        probeMidpointCarHull(camOrigin, samples, prevIdx, lift, queries, dynOpts, bisectSteps, fromStatic)
+                    else
+                        resolveOccSpan(camOrigin, samples, prevIdx, prevOcc, i, occ, lift, queries, dynOpts, bisectSteps, fromStatic)
+                    end
                 end
                 prevIdx = i
                 prevOcc = occ
@@ -596,75 +691,47 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
         if occMapBuf[firstIdx] == true then
             openStart = samples[firstIdx].s - margin - 1.0
         end
-        for i = firstIdx, lastIdx - 1 do
-            local o0 = occMapBuf[i] == true
-            local o1 = occMapBuf[i + 1] == true
+        for idx = firstIdx, lastIdx - 1 do
+            local o0 = occMapBuf[idx] == true
+            local o1 = occMapBuf[idx + 1] == true
             if o0 ~= o1 then
-                local t = occEdgesBuf[i] or 0.5
-                local sEdge = samples[i].s + (samples[i + 1].s - samples[i].s) * t
+                local t = occEdgesBuf[idx] or 0.5
+                local sEdge = samples[idx].s + (samples[idx + 1].s - samples[idx].s) * t
                 if not o0 and o1 then
                     openStart = sEdge
                 elseif o0 and not o1 and openStart ~= nil then
-                    ivCount = ivCount + 1
-                    local pair = occIvPool[ivCount]
-                    if not pair then
-                        pair = { 0.0, 0.0 }
-                        occIvPool[ivCount] = pair
-                    end
-                    pair[1] = openStart - margin
-                    pair[2] = sEdge + margin
-                    occIntervalsBuf[ivCount] = pair
+                    ivCount = pushOccInterval(ivCount, openStart - margin, sEdge + margin)
                     openStart = nil
                 end
+            elseif (not o0) and (not o1) and occSubA[idx] ~= nil then
+                ivCount = pushOccInterval(ivCount, occSubA[idx] - margin, occSubB[idx] + margin)
             end
         end
         if openStart ~= nil then
-            ivCount = ivCount + 1
-            local pair = occIvPool[ivCount]
-            if not pair then
-                pair = { 0.0, 0.0 }
-                occIvPool[ivCount] = pair
-            end
-            pair[1] = openStart - margin
-            pair[2] = samples[lastIdx].s + margin + 1.0
-            occIntervalsBuf[ivCount] = pair
+            ivCount = pushOccInterval(ivCount, openStart - margin, samples[lastIdx].s + margin + 1.0)
         end
 
         if ivCount > 0 then
-            mergedCount = 1
-            occMergedBuf[1] = occIntervalsBuf[1]
-            for k = 2, ivCount do
-                local cur = occIntervalsBuf[k]
-                local top = occMergedBuf[mergedCount]
-                if cur[1] <= top[2] then
-                    if cur[2] > top[2] then top[2] = cur[2] end
-                else
-                    mergedCount = mergedCount + 1
-                    occMergedBuf[mergedCount] = cur
-                end
-            end
-            for k = mergedCount + 1, #occMergedBuf do
-                occMergedBuf[k] = nil
-            end
+            mergedCount = mergeOccIntervals(ivCount)
 
             if margin > 0.005 then
                 -- Re-project dilated intervals onto sample flags and sub-segment edges.
-                for i = firstIdx, lastIdx do occEdgesBuf[i] = nil end
+                for idx = firstIdx, lastIdx do occEdgesBuf[idx] = nil end
                 local mIdx = 1
-                for i = firstIdx, lastIdx do
-                    local si = samples[i].s
+                for idx = firstIdx, lastIdx do
+                    local si = samples[idx].s
                     while mIdx <= mergedCount and occMergedBuf[mIdx][2] < si do
                         mIdx = mIdx + 1
                     end
-                    occMapBuf[i] = (mIdx <= mergedCount and si >= occMergedBuf[mIdx][1] and si <= occMergedBuf[mIdx][2])
+                    occMapBuf[idx] = (mIdx <= mergedCount and si >= occMergedBuf[mIdx][1] and si <= occMergedBuf[mIdx][2])
                 end
 
                 mIdx = 1
-                for i = firstIdx, lastIdx - 1 do
-                    local o0 = occMapBuf[i] == true
-                    local o1 = occMapBuf[i + 1] == true
+                for idx = firstIdx, lastIdx - 1 do
+                    local o0 = occMapBuf[idx] == true
+                    local o1 = occMapBuf[idx + 1] == true
                     if o0 ~= o1 then
-                        local sa, sb = samples[i].s, samples[i + 1].s
+                        local sa, sb = samples[idx].s, samples[idx + 1].s
                         local span = sb - sa
                         if span > 1e-4 then
                             while mIdx <= mergedCount and occMergedBuf[mIdx][2] < sa do
@@ -689,9 +756,9 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
                             if bnd then
                                 local t = (bnd - sa) / span
                                 if t < 0.01 then t = 0.01 elseif t > 0.99 then t = 0.99 end
-                                occEdgesBuf[i] = t
+                                occEdgesBuf[idx] = t
                             else
-                                occEdgesBuf[i] = 0.5
+                                occEdgesBuf[idx] = 0.5
                             end
                         end
                     end
@@ -700,9 +767,154 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
         end
     end
 
+    -- Cache world-locked far intervals (> NEAR_OCC_S) in arc space so per-frame near refreshes
+    -- keep distant building shadows glued to buildings instead of sliding with the vehicle.
+    occFarRoute = route
+    if mergedCount > 0 then
+        local pArc = route.playerArc or 0.0
+        for k = 1, mergedCount do
+            local iv = occMergedBuf[k]
+            if iv[2] > NEAR_OCC_S then
+                occFarArcCount = occFarArcCount + 1
+                local slot = occFarArcPool[occFarArcCount]
+                if not slot then
+                    slot = { 0.0, 0.0 }
+                    occFarArcPool[occFarArcCount] = slot
+                end
+                slot[1] = math_max(NEAR_OCC_S, iv[1]) + pArc
+                slot[2] = iv[2] + pArc
+            end
+        end
+    end
+
     occMapBuf.edges = occEdgesBuf
     occMapBuf.intervals = mergedCount > 0 and occMergedBuf or nil
 
+    return occMapBuf
+end
+
+-- Fast per-frame near-vehicle occlusion refresh (-6..36m) synced to onDraw's camera view.
+-- Eliminates 30Hz car-hull strobe at high driving/flight speeds while preserving world-locked far shadows.
+function World.refreshNearOcclusion(view, route, state, cfg)
+    if cfg.occlusionMode == "off" or cfg.occlusionDynamic ~= true or not state.isDriving
+        or not view or not route or not route.samples then
+        return occMapBuf
+    end
+    local samples = route.samples
+    local n = #samples
+    if n < 2 then return occMapBuf end
+    local queries = Game.GetSpatialQueriesSystem()
+    if not IsDefined(queries) then return occMapBuf end
+
+    local isFlight = (route.isFlight == true)
+    local prof = cfg.driving
+    local flightZ = Config.flightZOffset(cfg)
+    local zOff = isFlight and flightZ or (prof.groundOffset or 0.14)
+    local lift = isFlight and flightZ or (zOff + 0.05)
+    local minCheckS = -6.0
+    local maxCheckS = NEAR_OCC_S
+
+    local camOrigin = view.origin
+    local dynOpts = prepareOccDynOpts(camOrigin, state, cfg)
+    local checkFlightMid = isFlight and dynOpts ~= nil and (dynOpts.selfRadius == 0.0)
+    local occFade = cfg.occlusionFade == nil and 0.65 or cfg.occlusionFade
+    local bisectSteps = (occFade < 0.10) and 4 or ((occFade < 0.25) and 3 or 2)
+    local tanHalf = view.tanHalfFov or 0.84
+    local aspect = view.aspect or 1.7777
+    local limitXScale = tanHalf * aspect * 1.65
+    local limitYScale = tanHalf * 1.55
+    if not occFromVec then
+        occFromVec = Vector4.new(camOrigin.x, camOrigin.y, camOrigin.z, 1.0)
+    else
+        setVec4(occFromVec, camOrigin.x, camOrigin.y, camOrigin.z)
+    end
+    local fromStatic = occFromVec
+
+    local firstIdx, lastIdx = nil, nil
+    local prevIdx, prevOcc = nil, nil
+    local startIdx = math_max(1, (route.lastPlayerIdx or 1) - 12)
+    while startIdx > 1 and samples[startIdx].s > minCheckS do
+        startIdx = startIdx - 1
+    end
+
+    for i = startIdx, n do
+        local s = samples[i]
+        if s.s > maxCheckS then break end
+        if s.s >= minCheckS then
+            occEdgesBuf[i] = nil
+            occSubA[i] = nil
+            occSubB[i] = nil
+            if isSampleNearFrustum(view, s.x, s.y, s.z + lift, limitXScale, limitYScale) then
+                if not firstIdx then firstIdx = i end
+                lastIdx = i
+                local occ = isOccludedXYZ(camOrigin, s.x, s.y, s.z + lift, queries, dynOpts, fromStatic)
+                occMapBuf[i] = occ
+                if prevIdx ~= nil then
+                    if checkFlightMid and (i == prevIdx + 1) and (not prevOcc) and (not occ) and s.s <= 32.0 then
+                        probeMidpointCarHull(camOrigin, samples, prevIdx, lift, queries, dynOpts, bisectSteps, fromStatic)
+                    else
+                        resolveOccSpan(camOrigin, samples, prevIdx, prevOcc, i, occ, lift, queries, dynOpts, bisectSteps, fromStatic)
+                    end
+                end
+                prevIdx = i
+                prevOcc = occ
+            else
+                occMapBuf[i] = false
+                prevIdx = nil
+                prevOcc = nil
+            end
+        end
+    end
+
+    if lastIdx and lastIdx > lastOccMaxIdx then
+        lastOccMaxIdx = lastIdx
+    end
+
+    local margin = math_max(0.0, cfg.occlusionMargin or 0.0)
+    local ivCount = 0
+    if firstIdx and lastIdx and lastIdx > firstIdx then
+        local openStart = nil
+        if occMapBuf[firstIdx] == true then
+            openStart = samples[firstIdx].s - margin - 1.0
+        end
+        for idx = firstIdx, lastIdx - 1 do
+            local o0 = occMapBuf[idx] == true
+            local o1 = occMapBuf[idx + 1] == true
+            if o0 ~= o1 then
+                local t = occEdgesBuf[idx] or 0.5
+                local sEdge = samples[idx].s + (samples[idx + 1].s - samples[idx].s) * t
+                if not o0 and o1 then
+                    openStart = sEdge
+                elseif o0 and not o1 and openStart ~= nil then
+                    ivCount = pushOccInterval(ivCount, openStart - margin, sEdge + margin)
+                    openStart = nil
+                end
+            elseif (not o0) and (not o1) and occSubA[idx] ~= nil then
+                ivCount = pushOccInterval(ivCount, occSubA[idx] - margin, occSubB[idx] + margin)
+            end
+        end
+        if openStart ~= nil then
+            ivCount = pushOccInterval(ivCount, openStart - margin, samples[lastIdx].s + margin)
+        end
+    end
+
+    -- Re-attach cached world-locked far intervals converted to current s = arc - playerArc.
+    if occFarRoute == route and occFarArcCount > 0 then
+        local pArc = route.playerArc or 0.0
+        for k = 1, occFarArcCount do
+            local slot = occFarArcPool[k]
+            local a = slot[1] - pArc
+            local b = slot[2] - pArc
+            if b > NEAR_OCC_S then
+                if a < NEAR_OCC_S then a = NEAR_OCC_S end
+                ivCount = pushOccInterval(ivCount, a, b)
+            end
+        end
+    end
+
+    local mergedCount = mergeOccIntervals(ivCount)
+    occMapBuf.edges = occEdgesBuf
+    occMapBuf.intervals = mergedCount > 0 and occMergedBuf or nil
     return occMapBuf
 end
 

@@ -1224,6 +1224,60 @@ do
     end
     flCfg.flightZOffset = Config.DEFAULTS.flightZOffset
 
+    -- 3rd-person flight car hull sitting strictly between two 3.5m samples (midpoint probe) must still occlude,
+    -- and World.refreshNearOcclusion must keep distant building shadows world-locked in arc as playerArc advances.
+    local hullHitCount = 0
+    local origRayMid = mockSpatialQueries.SyncRaycastByCollisionGroup
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        -- Car hull straddling midpoint between sample at y=7.0 and y=10.5 (only hits y in 8.1..9.4).
+        if group == "Vehicle" and to.y >= 8.1 and to.y <= 9.4 then
+            hullHitCount = hullHitCount + 1
+            return true, nil
+        end
+        -- Distant skyscraper at world y = 220..240m.
+        if group == "Static" and to.y >= 220.0 and to.y <= 240.0 then
+            return true, nil
+        end
+        return false, nil
+    end
+    flCfg.occlusionDynamic = true
+    local tppFlView = {
+        origin = { x = 0.0, y = -6.0, z = 82.0 },
+        forward = { x = 0.0, y = 1.0, z = 0.0 },
+        right = { x = 1.0, y = 0.0, z = 0.0 },
+        up = { x = 0.0, y = 0.0, z = 1.0 },
+        w = 1920, h = 1080, tanHalfFov = 0.7,
+    }
+    local flState = {
+        isDriving = true,
+        speed = 150.0,
+        smoothSpeed = 150.0,
+        horizon = 150.0,
+        playerPos = { x = 0.0, y = 0.0, z = 80.0 },
+        forward2D = { x = 0.0, y = 1.0 },
+    }
+    local midOcc = World.computeRouteOcclusion(tppFlView, longFl, flState, { active = true, reach = 900.0 }, flCfg)
+    assert(hullHitCount > 0 and midOcc.intervals and #midOcc.intervals >= 2,
+        "flight midpoint car-hull probe must catch narrow hull between 3.5m samples alongside distant building")
+    local caughtNear, caughtFar = false, false
+    for _, iv in ipairs(midOcc.intervals) do
+        if iv[1] <= 9.0 and iv[2] >= 8.5 then caughtNear = true end
+        if iv[1] <= 230.0 and iv[2] >= 225.0 then caughtFar = true end
+    end
+    assert(caughtNear and caughtFar, "expected both car-hull near interval and skyscraper far interval")
+    -- Advance car +10m forward along spline and run refreshNearOcclusion: far skyscraper must stay world-locked at s=210..230m.
+    Route.updatePlayerProgress(longFl, { x = 0.0, y = 10.0, z = 80.0 })
+    flState.playerPos = { x = 0.0, y = 10.0, z = 80.0 }
+    tppFlView.origin = { x = 0.0, y = 4.0, z = 82.0 }
+    local refOcc = World.refreshNearOcclusion(tppFlView, longFl, flState, flCfg)
+    local shiftedFar = false
+    for _, iv in ipairs(refOcc.intervals or {}) do
+        if iv[1] <= 220.0 and iv[2] >= 215.0 then shiftedFar = true end
+    end
+    assert(shiftedFar, "refreshNearOcclusion must preserve world-locked far building shadow shifted by -10m in s")
+    Route.updatePlayerProgress(longFl, { x = 0.0, y = 0.0, z = 80.0 })
+    mockSpatialQueries.SyncRaycastByCollisionGroup = origRayMid
+
     -- Landing (IsFlying=false) switches cleanly back to ground road GPS.
     flFlying = false
     local landed, landEv, landReb = Route.sync(flCfg, { x = 0.0, y = 20.0, z = 0.0 }, true, longFl, { x = 0.0, y = 1.0 })

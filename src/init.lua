@@ -24,6 +24,7 @@ local runtimeSec = 0.0
 
 local routeTimer = 0.0
 local occTimer = 0.0
+local occDue = true
 local daylightTimer = 0.5
 local radarLensTimer = 0.25
 local currentRoute = nil
@@ -259,7 +260,8 @@ local function triggerPulse(reason, isManual, visualOnly)
     pulse.lastReason = reason or "manual"
     if (not wasPulseActive) and not Config.hasVisibleSteady(prof, state.isDriving) then
         -- Refresh full-horizon occlusion immediately when waking a hidden-at-rest beam.
-        occTimer = 0.05
+        occDue = true
+        occTimer = 0.0
     end
 
     -- Trigger spatial audio with pulse for upcoming turns (skipped for visual-only shifts).
@@ -766,7 +768,8 @@ registerForEvent("onUpdate", function(dt)
                         routeRebuilt = true
                         routeRebuilds = routeRebuilds + 1
                         occlusionMap = {}
-                        occTimer = 0.05
+                        occDue = true
+                        occTimer = 0.0
                     end
                 end
             else
@@ -939,7 +942,8 @@ registerForEvent("onUpdate", function(dt)
             routeRebuilt = true
             routeRebuilds = routeRebuilds + 1
             occlusionMap = {}
-            occTimer = 0.05
+            occDue = true
+            occTimer = 0.0
             if prevRoute and changeEvent ~= "new_route" then
                 remapPulseWaves(prevRoute, synced)
             end
@@ -1169,15 +1173,28 @@ registerForEvent("onUpdate", function(dt)
     end
     if prof then progressMs = progressMs + (Perf.nowSec() - t0) * 1000.0 end
 
+    -- Run occlusion on the main game thread (onUpdate) to avoid DX12/onDraw PhysX scene lock stalls.
+    -- Full horizon runs on occStep; 3rd-person driving/flight refreshes the near-vehicle zone every frame.
     occTimer = occTimer + dt
-    local occStep = cfg.occlusionDynamic and 0.025 or 0.045
+    local occStep = cfg.occlusionDynamic and 0.035 or 0.045
     if occTimer >= occStep then
         occTimer = 0.0
-        if currentRoute then
+        occDue = true
+    end
+    if currentRoute and state.visAlpha > 0.005 then
+        local profCur = state.isDriving and cfg.driving or cfg.walking
+        if occDue then
+            occDue = false
             occRan = true
             if prof then t0 = Perf.nowSec() end
             local view = World.captureView(occViewBuf)
             occlusionMap = World.computeRouteOcclusion(view, currentRoute, state, pulse, cfg)
+            if prof then occMs = (Perf.nowSec() - t0) * 1000.0 end
+        elseif state.isDriving and cfg.occlusionMode ~= "off" and cfg.occlusionDynamic == true
+            and (pulse.active or Config.hasVisibleSteady(profCur, true)) then
+            if prof then t0 = Perf.nowSec() end
+            local view = World.captureView(occViewBuf)
+            occlusionMap = World.refreshNearOcclusion(view, currentRoute, state, cfg)
             if prof then occMs = (Perf.nowSec() - t0) * 1000.0 end
         end
     end
