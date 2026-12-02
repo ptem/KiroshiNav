@@ -654,7 +654,7 @@ local function interpSplineAt(samples, n, sVal)
     return samples[n].x, samples[n].y, samples[n].z, n
 end
 
-local function sampleSplinePoseInto(out, samples, targetS, isDriving)
+local function sampleSplinePoseInto(out, samples, targetS, isDriving, isFlight)
     if not samples or #samples < 2 then return nil end
     local n = #samples
     if targetS < samples[1].s or targetS > samples[n].s then return nil end
@@ -671,12 +671,13 @@ local function sampleSplinePoseInto(out, samples, targetS, isDriving)
         return nil
     end
     local sSpan = sF - sB
+    local maxPitch = isFlight and 1.2 or 0.6
     out.x = x
     out.y = y
     out.z = z
     out.tx = tx / tLen
     out.ty = ty / tLen
-    out.tz = (sSpan > 0.1) and clamp((fz - bz) / sSpan, -0.6, 0.6) or 0.0
+    out.tz = (sSpan > 0.1) and clamp((fz - bz) / sSpan, -maxPitch, maxPitch) or 0.0
     out.s = targetS
     out.idx = idx
     return out
@@ -785,7 +786,7 @@ local CHEV_OFF_CHAIN_WLK = { -1.4, 0.5 }
 local chevOffSBend = { 0, 0, 0, 0, 0 }
 local chevCoreRgb = { 0, 0, 0 }
 
-local function drawTurnChevronsAt(list, view, m, baseA, isChained, isDriving, iconScale, urg, tNow, samples, occMap, cfg, playerPos)
+local function drawTurnChevronsAt(list, view, m, baseA, isChained, isDriving, iconScale, urg, tNow, samples, occMap, cfg, playerPos, isFlight)
     if iconScale <= 0.02 then return end
     local halfW = (isDriving and 1.45 or 0.44) * iconScale * (isChained and 0.78 or 1.0)
     local sweep = (isDriving and 1.95 or 0.60) * iconScale * (isChained and 0.78 or 1.0)
@@ -826,7 +827,7 @@ local function drawTurnChevronsAt(list, view, m, baseA, isChained, isDriving, ic
         local targetS = m.s + offsets[k]
         local rearEdgeS = targetS - tailSpan
         if rearEdgeS > bumpClear then
-            local pose = samples and sampleSplinePoseInto(chevPoseMain, samples, targetS, isDriving) or nil
+            local pose = samples and sampleSplinePoseInto(chevPoseMain, samples, targetS, isDriving, isFlight) or nil
             if not pose and k == math.min(3, count) then
                 chevPoseMain.x = m.pos.x
                 chevPoseMain.y = m.pos.y
@@ -843,7 +844,13 @@ local function drawTurnChevronsAt(list, view, m, baseA, isChained, isDriving, ic
                 if playerPos then
                     local rx = (pose.x - pose.tx * tailSpan) - playerPos.x
                     local ry = (pose.y - pose.ty * tailSpan) - playerPos.y
-                    local dRear = math.sqrt(rx * rx + ry * ry)
+                    local dRear
+                    if isFlight then
+                        local rz = (pose.z + (chevronGeom.zLift or 0.0) - (pose.tz or 0.0) * tailSpan) - playerPos.z
+                        dRear = math.sqrt(rx * rx + ry * ry + rz * rz)
+                    else
+                        dRear = math.sqrt(rx * rx + ry * ry)
+                    end
                     if dRear < clearDist then clearDist = dRear end
                 end
                 local nearA = smoothstep(bumpClear, bumpClear + fadeBand, clearDist)
@@ -877,6 +884,7 @@ end
 local function drawGroundChevronCallout(list, view, maneuver, rgb, effAlpha, opts)
     local chainedNext = opts.chainedNext
     local isDriving = opts.isDriving
+    local isFlight = (opts.isFlight == true)
     local playerPos = opts.playerPos
     local cfg = opts.cfg
     local samples = opts.samples
@@ -889,7 +897,9 @@ local function drawGroundChevronCallout(list, view, maneuver, rgb, effAlpha, opt
     local textScale = clamp(profile.calloutTextScale == nil and 1.0 or profile.calloutTextScale, 0.0, 3.0)
     if iconScale <= 0.02 and textScale <= 0.02 then return end
 
-    local zLift = (profile.groundOffset or (isDriving and 0.09 or 0.04)) + 0.03
+    local zLift = isFlight
+        and Config.flightZOffset(cfg)
+        or ((profile.groundOffset or (isDriving and 0.09 or 0.04)) + 0.03)
     chevCoreRgb[1] = rgb[1] + (255 - rgb[1]) * 0.16
     chevCoreRgb[2] = rgb[2] + (255 - rgb[2]) * 0.16
     chevCoreRgb[3] = rgb[3] + (255 - rgb[3]) * 0.16
@@ -985,9 +995,9 @@ local function drawGroundChevronCallout(list, view, maneuver, rgb, effAlpha, opt
             end
         end
     else
-        drawTurnChevronsAt(list, view, maneuver, effAlpha, false, isDriving, iconScale, urg, tNow, samples, occMap, cfg, playerPos)
+        drawTurnChevronsAt(list, view, maneuver, effAlpha, false, isDriving, iconScale, urg, tNow, samples, occMap, cfg, playerPos, isFlight)
         if isDriving and cfg.driving.showChainedHint and chainedNext and chainedNext.kind == "turn" then
-            drawTurnChevronsAt(list, view, chainedNext, effAlpha * 0.55, true, isDriving, iconScale, urg, tNow, samples, occMap, cfg, playerPos)
+            drawTurnChevronsAt(list, view, chainedNext, effAlpha * 0.55, true, isDriving, iconScale, urg, tNow, samples, occMap, cfg, playerPos, isFlight)
         end
     end
 
@@ -1048,10 +1058,11 @@ local function drawFloatingIconCallout(list, view, maneuver, rgb, effAlpha, opts
     local textScale = clamp(profile.calloutTextScale == nil and 1.0 or profile.calloutTextScale, 0.0, 3.0)
     if iconScale <= 0.02 and textScale <= 0.02 then return end
 
+    local zBase = maneuver.pos.z + (opts.isFlight and Config.flightZOffset(cfg) or 0.0)
     local anchor = {
         x = maneuver.pos.x,
         y = maneuver.pos.y,
-        z = maneuver.pos.z + (profile.calloutHeight or (isDriving and 1.85 or 1.05)),
+        z = zBase + (profile.calloutHeight or (isDriving and 1.85 or 1.05)),
     }
 
     local sx, sy, depth, onScreen = World.project(view, anchor)

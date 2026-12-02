@@ -999,4 +999,147 @@ do
     print("[PASS] overpass deck lock, vertical chord sag stability, no overhead grab, and refreshUnsnapped backoff")
 end
 
+-- 14. Let There Be Flight (FlightGuidance): 3D aerial route skips ground snap & off-road fallback,
+--     syncs by flightRevision, and respects cfg.followFlightRoute toggle + landing transition.
+do
+    local origRay = mockSpatialQueries.SyncRaycastByCollisionGroup
+    local groundRays = 0
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" then
+            groundRays = groundRays + 1
+            if from.z >= 0.0 and to.z <= 0.0 then
+                return true, { position = { x = from.x, y = from.y, z = 0.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+
+    local flFlying = true
+    local flRev = 1
+    local flGetRouteCalls = 0
+    local flPts = {
+        { x = 0.0, y = 0.0, z = 60.0 },
+        { x = 0.0, y = 40.0, z = 80.0 },
+        { x = 0.0, y = 90.0, z = 95.0 },
+        { x = 40.0, y = 130.0, z = 75.0 },
+    }
+    _G.FlightGuidance = {
+        IsFlying = function() return flFlying end,
+        HasRoute = function() return flFlying and #flPts >= 2 end,
+        GetRoute = function() flGetRouteCalls = flGetRouteCalls + 1; return flPts end,
+        GetRouteRevision = function() return flRev end,
+    }
+    mockQuestMappin.pos = { x = 40.0, y = 130.0, z = 75.0 }
+    mockMMCC.questPoints = makeLine(0.0, { 0, 50, 100, 140 })
+
+    local flCfg = Config.deepCopy(cfg)
+    assert(flCfg.followFlightRoute == true, "followFlightRoute must default to true")
+    assert(math.abs((flCfg.flightZOffset or 0) - (-1.25)) < 1e-6,
+        "flightZOffset must default to -1.25m, got " .. tostring(flCfg.flightZOffset))
+    groundRays = 0
+    local flRoute, flEv, flReb = Route.sync(flCfg, { x = 0.0, y = 0.0, z = 60.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(flRoute and flRoute.isFlight == true and flRoute.isOffRoad == false and flReb == true,
+        "expected 3D aerial flight route when FlightGuidance is active")
+    assert(groundRays == 0, "flight route build must fire 0 ground snap rays, got " .. tostring(groundRays))
+    local maxZ = 0.0
+    for _, s in ipairs(flRoute.samples) do
+        if s.z > maxZ then maxZ = s.z end
+        assert(s.z >= 55.0, "flight route sample must stay in mid-air, got z=" .. tostring(s.z))
+    end
+    assert(maxZ > 88.0, "flight route must preserve aerial climb altitude, maxZ=" .. tostring(maxZ))
+    assert(Route.refreshUnsnapped(flRoute, true) == 0 and groundRays == 0,
+        "refreshUnsnapped must skip flight routes with 0 ground rays")
+
+    -- Flying 25m off-corridor at same flightRevision must not trigger false rebuilds or call GetRoute().
+    flGetRouteCalls = 0
+    local sameFl, sameEv, sameReb = Route.sync(flCfg, { x = 25.0, y = 20.0, z = 85.0 }, true, flRoute, { x = 0.0, y = 1.0 })
+    assert(sameReb == false and sameEv == nil and sameFl == flRoute,
+        "same flightRevision must not rebuild when straying off aerial corridor")
+    assert(flGetRouteCalls == 0,
+        "unchanged flightRevision must skip FlightGuidance.GetRoute() to avoid GC churn, got " .. tostring(flGetRouteCalls))
+
+    -- Bumping flightRevision fetches GetRoute() once and rebuilds silently to the new aerial plan.
+    flRev = 2
+    flPts = {
+        { x = 25.0, y = 20.0, z = 85.0 },
+        { x = 35.0, y = 80.0, z = 82.0 },
+        { x = 40.0, y = 130.0, z = 75.0 },
+    }
+    flGetRouteCalls = 0
+    local revFl, revEv, revReb = Route.sync(flCfg, { x = 25.0, y = 20.0, z = 85.0 }, true, flRoute, { x = 0.0, y = 1.0 })
+    assert(revReb == true and revEv == nil and revFl.isFlight == true and revFl.flightRevision == 2,
+        "flightRevision increment must rebuild aerial route silently")
+    assert(flGetRouteCalls == 1,
+        "changed flightRevision should fetch GetRoute() once, got " .. tostring(flGetRouteCalls))
+
+    -- Turning off followFlightRoute falls back to road GPS cleanly.
+    flCfg.followFlightRoute = false
+    local roadFl, roadEv, roadReb = Route.sync(flCfg, { x = 0.0, y = 20.0, z = 0.0 }, true, revFl, { x = 0.0, y = 1.0 })
+    assert(roadReb == true and roadEv == nil and roadFl.isFlight == false,
+        "disabling followFlightRoute must switch back to road GPS")
+
+    -- Re-enabling flight while LTBF is mid-replan (IsFlying=true, HasRoute=false) must NOT flash ground road GPS.
+    flCfg.followFlightRoute = true
+    local savedPts = flPts
+    flPts = {}
+    groundRays = 0
+    local planningRoute = Route.sync(flCfg, { x = 25.0, y = 20.0, z = 85.0 }, true, revFl, { x = 0.0, y = 1.0 })
+    assert(planningRoute == nil and groundRays == 0,
+        "mid-air LTBF planning gap (IsFlying=true, HasRoute=false) must stay blank with 0 ground rays")
+    flPts = savedPts
+
+    -- Long 2000m flight route builds a >=1400m window with coarser ~2.6m sampling and caps flight nearOffset <= 32m.
+    local longFlPts = {}
+    for i = 0, 200 do
+        longFlPts[#longFlPts + 1] = { x = 0.0, y = i * 10.0, z = 80.0 }
+    end
+    flPts = longFlPts
+    flRev = 3
+    local longFl = Route.sync(flCfg, { x = 0.0, y = 0.0, z = 80.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(longFl and longFl.isFlight and longFl.cachedWindowEnd >= 1380.0 and #longFl.samples < 600,
+        string.format("long flight route must cover >=1380m with <600 samples, got end=%.1fm n=%d",
+            longFl and longFl.cachedWindowEnd or 0, longFl and #longFl.samples or 0))
+    local flNear = Config.effectiveNearOffset(flCfg.driving, true, 180.0, true)
+    assert(flNear <= 32.0, "flight nearOffset at 180 m/s must stay <= 32m, got " .. tostring(flNear))
+
+    -- Occlusion rays during flight must target the configured flightZOffset plane.
+    flCfg.flightZOffset = -0.85
+    local occTargetZs = {}
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" then
+            occTargetZs[#occTargetZs + 1] = to.z
+        end
+        return false, nil
+    end
+    local flView = {
+        origin = { x = 0.0, y = -2.0, z = 80.0 - 0.85 },
+        forward = { x = 0.0, y = 1.0, z = 0.0 },
+        right = { x = 1.0, y = 0.0, z = 0.0 },
+        up = { x = 0.0, y = 0.0, z = 1.0 },
+        w = 1920, h = 1080, tanHalfFov = 0.7,
+    }
+    World.computeRouteOcclusion(flView, longFl, {
+        isDriving = true,
+        horizon = 150.0,
+        playerPos = { x = 0.0, y = 0.0, z = 80.0 },
+        forward2D = { x = 0.0, y = 1.0 },
+    }, { active = true, reach = 150.0 }, flCfg)
+    assert(#occTargetZs > 0, "flight occlusion must fire rays along the aerial route")
+    for _, tz in ipairs(occTargetZs) do
+        assert(math.abs(tz - (80.0 - 0.85)) < 0.05,
+            string.format("flight occlusion target Z must honor flightZOffset (-0.85), got %.3f", tz))
+    end
+    flCfg.flightZOffset = Config.DEFAULTS.flightZOffset
+
+    -- Landing (IsFlying=false) switches cleanly back to ground road GPS.
+    flFlying = false
+    local landed, landEv, landReb = Route.sync(flCfg, { x = 0.0, y = 20.0, z = 0.0 }, true, longFl, { x = 0.0, y = 1.0 })
+    assert(landReb == true and landEv == nil and landed.isFlight == false,
+        "landing (IsFlying=false) must switch cleanly back to road GPS")
+
+    _G.FlightGuidance = nil
+    mockSpatialQueries.SyncRaycastByCollisionGroup = origRay
+    print("[PASS] Let There Be Flight 3D aerial route, revision sync, toggle, and landing transition")
+end
+
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")

@@ -22,6 +22,8 @@ Config.DEFAULTS = {
     autoExposure = true,
     daylightBoost = 0.28,
     offRoadFallback = true,
+    followFlightRoute = true,
+    flightZOffset = -1.25,
     overspeedWarn = true,
     curveSparseChords = true,
     pruneSpurs = true,
@@ -349,9 +351,9 @@ function Config.hasVisibleSteady(profile, isDriving)
 end
 
 -- Effective beam start clearance (m) from V, adding speed scaling while driving.
-function Config.effectiveNearOffset(profile, isDriving, speed)
+function Config.effectiveNearOffset(profile, isDriving, speed, isFlight)
     if not profile then return 0.0 end
-    local maxCap = isDriving and 100.0 or 30.0
+    local maxCap = isFlight and 32.0 or (isDriving and 100.0 or 30.0)
     local base = profile.nearOffset or 0.0
     if base < 0.0 then base = 0.0 elseif base > maxCap then base = maxCap end
     if not isDriving then
@@ -363,11 +365,21 @@ function Config.effectiveNearOffset(profile, isDriving, speed)
         return base
     end
     if mult > 2.5 then mult = 2.5 end
+    if isFlight then
+        mult = mult * 0.35
+    end
     local maxReach = math.max(Config.maxFarFade(profile, true), profile.pulseReach or 0.0)
     local dynCap = math.min(maxCap, math.max(base, maxReach - 15.0))
     local eff = base + spd * mult
     if eff > dynCap then eff = dynCap end
     return eff
+end
+
+function Config.flightZOffset(cfg)
+    if cfg and cfg.flightZOffset ~= nil then
+        return cfg.flightZOffset
+    end
+    return Config.DEFAULTS.flightZOffset
 end
 
 -- Resolves U-turn screen position in integer pixels; negative/nil uses defaults.

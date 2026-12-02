@@ -350,6 +350,7 @@ end
 local runCount = 0
 local runPts = 0
 local runCurStart = 0
+local curRefZ = nil
 
 local function flushRun()
     if runCurStart > 0 then
@@ -394,8 +395,15 @@ local function pushRunSeg(view, ax, ay, az, bx, by, bz, a0, a1, pb0, pb1, s0, s1
 
     local dx1, dy1 = cax - refX, cay - refY
     local dx2, dy2 = cbx - refX, cby - refY
-    local dh1 = math_sqrt(dx1 * dx1 + dy1 * dy1)
-    local dh2 = math_sqrt(dx2 * dx2 + dy2 * dy2)
+    local dh1, dh2
+    if curRefZ then
+        local dz1, dz2 = caz - curRefZ, cbz - curRefZ
+        dh1 = math_sqrt(dx1 * dx1 + dy1 * dy1 + dz1 * dz1)
+        dh2 = math_sqrt(dx2 * dx2 + dy2 * dy2 + dz2 * dz2)
+    else
+        dh1 = math_sqrt(dx1 * dx1 + dy1 * dy1)
+        dh2 = math_sqrt(dx2 * dx2 + dy2 * dy2)
+    end
 
     if runCurStart == 0 or clipA then
         flushRun()
@@ -567,7 +575,14 @@ local function projectMorphingRibbonRuns(
                             local sm = smRaw
                             if hasWorldPulse and hasRibNear and sm > 0.0 then
                                 local ddx, ddy = sx - refX, sy - refY
-                                sm = sm * smoothstep(ribNearLo, ribNearHi, math_sqrt(ddx * ddx + ddy * ddy))
+                                local dNear
+                                if curRefZ then
+                                    local ddz = sz - curRefZ
+                                    dNear = math_sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
+                                else
+                                    dNear = math_sqrt(ddx * ddx + ddy * ddy)
+                                end
+                                sm = sm * smoothstep(ribNearLo, ribNearHi, dNear)
                             end
                             local pm, pmEnv = evalPulseScalar(ps1, arcV, pDRib, pRampRib, false, backFade)
                             local occV = occ0 + (occ1 - occ0) * t
@@ -1283,6 +1298,7 @@ function Render.drawSplineBeam(list, view, samples, opts)
     local occlusionMap = opts.occlusionMap
     local refPos = opts.playerPos or view.origin
     local refX, refY = refPos.x, refPos.y
+    curRefZ = opts.isFlight and refPos.z or nil
 
     local opBoost = 1.0 + math_max(0.0, expMult - 1.0) * 0.35
     local masterOp = clamp((cfg.opacity or 0.88) * opBoost, 0.0, 1.0) * visMult
@@ -1291,7 +1307,7 @@ function Render.drawSplineBeam(list, view, samples, opts)
 
     local ignoreNear = (cfg.ignoreNearFade == true)
     local nearMax = isDriving and 100.0 or 30.0
-    local effOffset = ignoreNear and 0.0 or Config.effectiveNearOffset(profile, isDriving, opts.speed or 0.0)
+    local effOffset = ignoreNear and 0.0 or Config.effectiveNearOffset(profile, isDriving, opts.speed or 0.0, opts.isFlight == true)
     local sepFades = (profile.separateLayerFades == true)
     local sharedNear = clamp(profile.nearFade == nil and 0.0 or profile.nearFade, 0.0, nearMax)
     local coreNear  = ignoreNear and 0.0 or (sepFades and clamp(profile.coreNearFade == nil and sharedNear or profile.coreNearFade, 0.0, nearMax) or sharedNear)
@@ -1408,7 +1424,12 @@ function Render.drawSplineBeam(list, view, samples, opts)
         local sdh = nil
         if needSdh then
             local sdx, sdy = s.x - refX, s.y - refY
-            sdh = math_sqrt(sdx * sdx + sdy * sdy)
+            if curRefZ then
+                local sdz = cz - curRefZ
+                sdh = math_sqrt(sdx * sdx + sdy * sdy + sdz * sdz)
+            else
+                sdh = math_sqrt(sdx * sdx + sdy * sdy)
+            end
         end
 
         local ca, cpb = 0.0, 0.0
@@ -1657,13 +1678,14 @@ local steadyLayerDesc = {
     ribBand = 20.0,
 }
 
-function Render.makeLayerSteadyMasks(profile, totalDist, isDriving)
+function Render.makeLayerSteadyMasks(profile, totalDist, isDriving, farScale)
     if not profile then return nil end
-    local defFar = isDriving and 90.0 or 28.0
-    local sharedFar = profile.farFade or defFar
-    local fCore  = profile.separateLayerFades and (profile.coreFarFade or sharedFar) or sharedFar
-    local fShell = profile.separateLayerFades and (profile.shellFarFade or sharedFar) or sharedFar
-    local fRib   = profile.separateLayerFades and (profile.ribbonFarFade or sharedFar) or sharedFar
+    local scale = (farScale and farScale > 1.0) and farScale or 1.0
+    local baseFar = profile.farFade or (isDriving and 90.0 or 28.0)
+    local sep = (profile.separateLayerFades == true)
+    local fCore  = (sep and (profile.coreFarFade or baseFar) or baseFar) * scale
+    local fShell = (sep and (profile.shellFarFade or baseFar) or baseFar) * scale
+    local fRib   = (sep and (profile.ribbonFarFade or baseFar) or baseFar) * scale
 
     local hCore  = math_max(3.0, fCore)
     local hShell = math_max(3.0, fShell)

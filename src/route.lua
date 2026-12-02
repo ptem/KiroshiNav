@@ -181,7 +181,58 @@ local function readMappinWorldPos(mappin)
     return mappin:GetWorldPosition()
 end
 
-local function readRawInner(cfg)
+local function callFlightIsFlying() return FlightGuidance.IsFlying() end
+local function callFlightHasRoute() return FlightGuidance.HasRoute() end
+local function callFlightGetRoute() return FlightGuidance.GetRoute() end
+local function callFlightGetRevision() return FlightGuidance.GetRouteRevision() end
+local function callIwnFlightTarget() return InWorldNavigation.GetFlightTarget() end
+local function callIwnFlightRoute() return InWorldNavigation.GetFlightRoute() end
+
+-- Reads Let There Be Flight's 3D aerial route via FlightGuidance (primary) or InWorldNavigation's bridge.
+-- When skipPointsRev matches GetRouteRevision(), returns "cached" instead of marshaling array<Vector4>.
+-- Returns (pointsOrCached, revisionOrNil, targetIdxOrNil, isFlying) where targetIdx is 0=quest, 1=poi, or nil.
+local function readFlightRoute(skipPointsRev)
+    local target = nil
+    if InWorldNavigation and InWorldNavigation.GetFlightTarget then
+        local okT, tVal = pcall(callIwnFlightTarget)
+        if okT and type(tVal) == "number" and tVal >= 0 then
+            target = tVal
+        end
+    end
+
+    local isFlying = false
+    if FlightGuidance and FlightGuidance.IsFlying and FlightGuidance.HasRoute and FlightGuidance.GetRoute then
+        local okF, flying = pcall(callFlightIsFlying)
+        if okF and flying == true then
+            isFlying = true
+            local okH, hasR = pcall(callFlightHasRoute)
+            if okH and hasR == true then
+                local rev = nil
+                if FlightGuidance.GetRouteRevision then
+                    local okRev, rVal = pcall(callFlightGetRevision)
+                    if okRev and type(rVal) == "number" then rev = rVal end
+                end
+                if skipPointsRev ~= nil and rev ~= nil and rev == skipPointsRev then
+                    return "cached", rev, target, true
+                end
+                local okR, pts = pcall(callFlightGetRoute)
+                if okR and pts and #pts >= 2 then
+                    return pts, rev, target, true
+                end
+            end
+        end
+    end
+
+    if target ~= nil and InWorldNavigation and InWorldNavigation.GetFlightRoute then
+        local okR, pts = pcall(callIwnFlightRoute)
+        if okR and pts and #pts >= 2 then
+            return pts, nil, target, true
+        end
+    end
+    return nil, nil, nil, isFlying
+end
+
+local function readRawInner(cfg, skipFlightRev)
     local iwn = InWorldNavigation.GetInstance()
     if not IsDefined(iwn) then return nil end
     local mmcc = iwn.mmcc
@@ -191,53 +242,86 @@ local function readRawInner(cfg)
     local questMappin = mmcc:GetQuestMappin()
     local hasPoiPin = IsDefined(poiMappin)
     local hasQuestPin = IsDefined(questMappin)
-    local poiPts = hasPoiPin and mmcc.poiPoints or nil
-    local questPts = hasQuestPin and mmcc.questPoints or nil
-
-    local hasPoiPath = poiPts ~= nil and #poiPts >= 2
-    local hasQuestPath = questPts ~= nil and #questPts >= 2
 
     local chosenPts, kind, mappin, fallback
-    if cfg.prioritizePoi and (hasPoiPath or (hasPoiPin and not hasQuestPath)) then
-        chosenPts = poiPts
-        kind = "poi"
-        mappin = poiMappin
-        fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
-    elseif hasQuestPath or (hasQuestPin and not hasPoiPath) then
-        chosenPts = questPts
-        kind = "quest"
-        mappin = questMappin
-        fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
-    elseif hasPoiPath or hasPoiPin then
-        chosenPts = poiPts
-        kind = "poi"
-        mappin = poiMappin
-        fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
-    else
-        return nil
+    local isFlight = false
+    local reuseFlightCached = false
+    local flightRevision = nil
+    if cfg.followFlightRoute ~= false then
+        local flPts, flRev, flTarget, flActive = readFlightRoute(skipFlightRev)
+        if flPts == "cached" or (flPts and #flPts >= 2) then
+            if flPts == "cached" then
+                reuseFlightCached = true
+            else
+                chosenPts = flPts
+            end
+            isFlight = true
+            flightRevision = flRev
+            local usePoi = (flTarget == 1 and hasPoiPin)
+                or (not (flTarget == 0 and hasQuestPin) and (
+                    (cfg.prioritizePoi and hasPoiPin)
+                    or (not hasQuestPin and (hasPoiPin or flTarget == 1))
+                ))
+            kind = usePoi and "poi" or "quest"
+            mappin = usePoi and (hasPoiPin and poiMappin or nil) or (hasQuestPin and questMappin or nil)
+            fallback = usePoi
+                and (hasPoiPin and iwn.poiState and NameToString(iwn.poiState) or "POI")
+                or (hasQuestPin and iwn.questState and NameToString(iwn.questState) or "Quest")
+        elseif flActive then
+            -- Mid-air while LTBF is asynchronously planning a new aerial route (or nothing tracked):
+            -- stay blank instead of flashing and ground-snapping the street route far below.
+            return nil
+        end
+    end
+
+    if not isFlight then
+        local poiPts = hasPoiPin and mmcc.poiPoints or nil
+        local questPts = hasQuestPin and mmcc.questPoints or nil
+        local hasPoiPath = poiPts ~= nil and #poiPts >= 2
+        local hasQuestPath = questPts ~= nil and #questPts >= 2
+        if cfg.prioritizePoi and (hasPoiPath or (hasPoiPin and not hasQuestPath)) then
+            chosenPts = poiPts
+            kind = "poi"
+            mappin = poiMappin
+            fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
+        elseif hasQuestPath or (hasQuestPin and not hasPoiPath) then
+            chosenPts = questPts
+            kind = "quest"
+            mappin = questMappin
+            fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
+        elseif hasPoiPath or hasPoiPin then
+            chosenPts = poiPts
+            kind = "poi"
+            mappin = poiMappin
+            fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
+        else
+            return nil
+        end
     end
 
     local nPts = 0
-    if chosenPts and #chosenPts >= 2 then
-        nPts = #chosenPts
-        for i = 1, nPts do
-            local p = chosenPts[i]
-            local slot = rawPtsPool[i]
-            if not slot then
-                slot = { x = p.x, y = p.y, z = p.z }
-                rawPtsPool[i] = slot
-            else
-                slot.x = p.x
-                slot.y = p.y
-                slot.z = p.z
+    if not reuseFlightCached then
+        if chosenPts and #chosenPts >= 2 then
+            nPts = #chosenPts
+            for i = 1, nPts do
+                local p = chosenPts[i]
+                local slot = rawPtsPool[i]
+                if not slot then
+                    slot = { x = p.x, y = p.y, z = p.z }
+                    rawPtsPool[i] = slot
+                else
+                    slot.x = p.x
+                    slot.y = p.y
+                    slot.z = p.z
+                end
+                rawPtsBuf[i] = slot
             end
-            rawPtsBuf[i] = slot
         end
+        for i = nPts + 1, lastRawPtsCount do
+            rawPtsBuf[i] = nil
+        end
+        lastRawPtsCount = nPts
     end
-    for i = nPts + 1, lastRawPtsCount do
-        rawPtsBuf[i] = nil
-    end
-    lastRawPtsCount = nPts
 
     local category, rawVariant, rawWidgetState = resolveMappinCategory(mappin, fallback, kind)
 
@@ -249,13 +333,16 @@ local function readRawInner(cfg)
         end
     end
 
-    local hasGpsPath = (nPts >= 2)
+    local hasGpsPath = reuseFlightCached or (nPts >= 2)
     if not hasGpsPath and not mappinPos then
         return nil
     end
 
-    rawResBuf.points = rawPtsBuf
+    rawResBuf.points = reuseFlightCached and nil or rawPtsBuf
     rawResBuf.hasGpsPath = hasGpsPath
+    rawResBuf.isFlight = isFlight
+    rawResBuf.reuseFlightCached = reuseFlightCached
+    rawResBuf.flightRevision = flightRevision
     rawResBuf.kind = kind
     rawResBuf.state = category
     rawResBuf.rawVariant = rawVariant
@@ -268,11 +355,11 @@ end
 
 -- Reads GPS points from MinimapContainerController, or returns mappin-only metadata
 -- (hasGpsPath = false) when a tracked waypoint has no road path.
-function Route.readRaw(cfg)
+function Route.readRaw(cfg, skipFlightRev)
     if not InWorldNavigation then
         return nil, "Missing dependency: In-World Navigation (in_world_navigation.dll)"
     end
-    local ok, result = pcall(readRawInner, cfg)
+    local ok, result = pcall(readRawInner, cfg, skipFlightRev)
     if not ok then
         return nil, result
     end
@@ -892,7 +979,7 @@ local function smoothSampleZRange(samples, lo, hi)
 end
 
 -- Returns (samples, totalRouteDist, reachedDest); reachedDest reflects raw clipping, not Chaikin shortening.
-local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, queries, playerPos)
+local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, queries, playerPos, isFlight)
     if #pts < 2 then return {}, 0.0, true end
 
     local nClip, totalRouteDist, wasClipped = clipPolylineSoA(pts, maxDist + ctrlStep * 2.0, spAx, spAy, spAz)
@@ -910,7 +997,7 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
     local samples = {}
     local cumS = 0.0
     local prevSnappedZ = nil
-    if playerPos and nDense >= 1 then
+    if (not isFlight) and playerPos and nDense >= 1 then
         local pdx, pdy = dx[1] - playerPos.x, dy[1] - playerPos.y
         if (pdx * pdx + pdy * pdy) <= 4.5 * 4.5 and math.abs(dz[1] - playerPos.z) <= 2.5 then
             prevSnappedZ = playerPos.z
@@ -923,66 +1010,81 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
             local sx, sy, sz = qx - dx[i - 1], qy - dy[i - 1], qz - dz[i - 1]
             cumS = cumS + math.sqrt(sx * sx + sy * sy + sz * sz)
         end
-        local didProbe = (cumS <= initialSnapMax)
-        local snappedZ, didHit, blocked
-        if didProbe then
-            snappedZ, didHit, blocked = World.snapGroundPoint(qx, qy, qz, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
+        if isFlight then
+            samples[i] = {
+                x = qx,
+                y = qy,
+                z = qz,
+                rawZ = qz,
+                rawSnappedZ = qz,
+                unsnapped = false,
+                arc = cumS,
+                s = cumS,
+            }
         else
-            snappedZ, didHit, blocked = qz, false, false
-        end
-        if didHit then
-            prevSnappedZ = snappedZ
-        else
-            -- Break height chain after consecutive misses so later probes use raw GPS Z.
-            if i > 2 and samples[i - 1] and not samples[i - 1].rawSnappedZ then
-                prevSnappedZ = nil
+            local didProbe = (cumS <= initialSnapMax)
+            local snappedZ, didHit, blocked
+            if didProbe then
+                snappedZ, didHit, blocked = World.snapGroundPoint(qx, qy, qz, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
+            else
+                snappedZ, didHit, blocked = qz, false, false
             end
+            if didHit then
+                prevSnappedZ = snappedZ
+            else
+                -- Break height chain after consecutive misses so later probes use raw GPS Z.
+                if i > 2 and samples[i - 1] and not samples[i - 1].rawSnappedZ then
+                    prevSnappedZ = nil
+                end
+            end
+            local isUnsnapped = (not didHit) and (not blocked)
+            samples[i] = {
+                x = qx,
+                y = qy,
+                z = didHit and snappedZ or qz,
+                rawZ = qz,
+                rawSnappedZ = didHit and snappedZ or nil,
+                unsnapped = isUnsnapped,
+                snapFailS = (didProbe and isUnsnapped) and cumS or nil,
+                arc = cumS,
+                s = cumS,
+            }
         end
-        local isUnsnapped = (not didHit) and (not blocked)
-        samples[i] = {
-            x = qx,
-            y = qy,
-            z = didHit and snappedZ or qz,
-            rawZ = qz,
-            rawSnappedZ = didHit and snappedZ or nil,
-            unsnapped = isUnsnapped,
-            snapFailS = (didProbe and isUnsnapped) and cumS or nil,
-            arc = cumS,
-            s = cumS,
-        }
         if cumS >= maxDist and i < nDense then
             hitMaxDist = true
             break
         end
     end
 
-    -- Interpolate isolated 1..3 sample seam misses or wall-blocked corner clips between snapped neighbors.
-    local n = #samples
-    local i = 2
-    while i <= n - 1 do
-        if (not samples[i].rawSnappedZ) and samples[i - 1].rawSnappedZ then
-            local j = i
-            while j <= n - 1 and (not samples[j].rawSnappedZ) and (j - i) < 3 do
-                j = j + 1
-            end
-            if samples[j].rawSnappedZ then
-                local z0 = samples[i - 1].z
-                local z1 = samples[j].z
-                local span = j - (i - 1)
-                for k = i, j - 1 do
-                    local zInterp = z0 + (z1 - z0) * ((k - (i - 1)) / span)
-                    samples[k].z = zInterp
-                    samples[k].rawSnappedZ = zInterp
-                    samples[k].unsnapped = false
+    if not isFlight then
+        -- Interpolate isolated 1..3 sample seam misses or wall-blocked corner clips between snapped neighbors.
+        local n = #samples
+        local i = 2
+        while i <= n - 1 do
+            if (not samples[i].rawSnappedZ) and samples[i - 1].rawSnappedZ then
+                local j = i
+                while j <= n - 1 and (not samples[j].rawSnappedZ) and (j - i) < 3 do
+                    j = j + 1
                 end
+                if samples[j].rawSnappedZ then
+                    local z0 = samples[i - 1].z
+                    local z1 = samples[j].z
+                    local span = j - (i - 1)
+                    for k = i, j - 1 do
+                        local zInterp = z0 + (z1 - z0) * ((k - (i - 1)) / span)
+                        samples[k].z = zInterp
+                        samples[k].rawSnappedZ = zInterp
+                        samples[k].unsnapped = false
+                    end
+                end
+                i = j + 1
+            else
+                i = i + 1
             end
-            i = j + 1
-        else
-            i = i + 1
         end
-    end
 
-    smoothSampleZRange(samples, 1, n)
+        smoothSampleZRange(samples, 1, n)
+    end
 
     local reachedDest = (not wasClipped) and (not hitMaxDist)
     return samples, totalRouteDist, reachedDest
@@ -1574,8 +1676,9 @@ function Route.updatePlayerProgress(route, playerPos)
             local dy = playerPos.y - py
             local dz = playerPos.z - pz
             local hSq = dx * dx + dy * dy
-            -- 3x vertical penalty separates adjacent floors (3-5m) without reacting to ~0.3m curb/suspension noise.
-            local scoreSq = hSq + (dz * dz) * 9.0
+            -- 3x vertical penalty separates adjacent decks on road/foot; use 1:1:1 Euclidean in 3D flight.
+            local zWeight = route.isFlight and 1.0 or 9.0
+            local scoreSq = hSq + (dz * dz) * zWeight
             if scoreSq < bestScoreSq then
                 bestScoreSq = scoreSq
                 bestHorizSq = hSq
@@ -1690,25 +1793,32 @@ function Route.computeHeadingCue(samples, forward2D, isDriving, maneuvers)
 end
 
 local function buildFresh(raw, cfg, playerPos, isDriving, forward2D)
-    local queries = Game.GetSpatialQueriesSystem()
+    local isFlight = (raw.isFlight == true)
+    local queries = isFlight and nil or Game.GetSpatialQueriesSystem()
 
     local profile = isDriving and cfg.driving or cfg.walking
-    local doPrune = (cfg.pruneSpurs ~= false)
-    local doCurveSparse = (cfg.curveSparseChords ~= false)
-    local anchored = anchorToPlayer(raw.points, playerPos, isDriving, queries, doPrune, forward2D)
-    local pruned = anchored
-    if doPrune then
-        pruned = pruneDetourLoops(pruned, isDriving, queries)
-        pruned = pruneBacktrackSpurs(pruned, isDriving, queries)
-    end
-    local simplified = simplifyPolyline(pruned, isDriving and 1.8 or 0.65)
-    if doPrune then
-        simplified = pruneDetourLoops(simplified, isDriving, queries)
-        simplified = pruneBacktrackSpurs(simplified, isDriving, queries)
-    end
-    simplified = dpSimplify(simplified, isDriving and 1.0 or 0.75)
-    if isDriving and doCurveSparse then
-        simplified = subdivideSparseCurves(simplified)
+    local doPrune = (not isFlight) and (cfg.pruneSpurs ~= false)
+    local doCurveSparse = (not isFlight) and (cfg.curveSparseChords ~= false)
+    local simplified
+    if isFlight then
+        -- LTBF's FlightGuidance route already starts near the car with ~5m 3D spacing.
+        simplified = raw.points
+    else
+        local anchored = anchorToPlayer(raw.points, playerPos, isDriving, queries, doPrune, forward2D)
+        local pruned = anchored
+        if doPrune then
+            pruned = pruneDetourLoops(pruned, isDriving, queries)
+            pruned = pruneBacktrackSpurs(pruned, isDriving, queries)
+        end
+        simplified = simplifyPolyline(pruned, isDriving and 1.8 or 0.65)
+        if doPrune then
+            simplified = pruneDetourLoops(simplified, isDriving, queries)
+            simplified = pruneBacktrackSpurs(simplified, isDriving, queries)
+        end
+        simplified = dpSimplify(simplified, isDriving and 1.0 or 0.75)
+        if isDriving and doCurveSparse then
+            simplified = subdivideSparseCurves(simplified)
+        end
     end
     if #simplified < 2 then
         return nil
@@ -1720,10 +1830,19 @@ local function buildFresh(raw, cfg, playerPos, isDriving, forward2D)
         maxH + profile.turnLeadOut + (isDriving and 20.0 or 12.0),
         (profile.pulseReach or 80.0) + 15.0
     )
-    local buildWindow = isDriving and math.max(440.0, baseReach + 160.0) or math.max(140.0, baseReach + 65.0)
-    local ctrlStep = isDriving and 3.5 or 1.5
-    local sampleStep = isDriving and 1.15 or 0.45
-    local samples, totalDist, reachedDest = buildSpline(simplified, ctrlStep, sampleStep, buildWindow, isDriving, queries, playerPos)
+    local buildWindow, ctrlStep, sampleStep
+    if isFlight then
+        -- High-speed aerial routes (150-180 m/s) use coarser 2.6m spacing and a 1400m window
+        -- to keep curves smooth while cutting rebuild frequency, GC churn, and occ rays sharply.
+        buildWindow = math.max(1400.0, baseReach * 2.5 + 500.0)
+        ctrlStep = 6.0
+        sampleStep = 2.6
+    else
+        buildWindow = isDriving and math.max(440.0, baseReach + 160.0) or math.max(140.0, baseReach + 65.0)
+        ctrlStep = isDriving and 3.5 or 1.5
+        sampleStep = isDriving and 1.15 or 0.45
+    end
+    local samples, totalDist, reachedDest = buildSpline(simplified, ctrlStep, sampleStep, buildWindow, isDriving, queries, playerPos, isFlight)
     if #samples < 2 then
         return nil
     end
@@ -1742,6 +1861,8 @@ local function buildFresh(raw, cfg, playerPos, isDriving, forward2D)
         rawWidgetState = raw.rawWidgetState or "",
         color = raw.color,
         isDriving = isDriving,
+        isFlight = isFlight,
+        flightRevision = raw.flightRevision,
         isOffRoad = false,
         curveSparseChords = doCurveSparse,
         pruneSpurs = doPrune,
@@ -1774,7 +1895,7 @@ end
 -- One-shot ground snap for distant samples that streamed in after route build; snapped samples stay immutable.
 -- Misses back off by player approach distance so unloaded distant chunks or bridge gaps are not hammered every tick.
 function Route.refreshUnsnapped(route, isDriving)
-    if not route or not route.samples or #route.samples < 2 then return 0 end
+    if not route or route.isFlight or not route.samples or #route.samples < 2 then return 0 end
     local samples = route.samples
     local n = #samples
     local maxSnapS = isDriving and 115.0 or 55.0
@@ -1925,7 +2046,7 @@ end
 
 -- Returns true when an off-road terrain-snapped bearing should replace the road polyline.
 local function shouldUseOffRoad(raw, cfg, playerPos, isDriving, cached)
-    if cfg.offRoadFallback == false or not playerPos or not raw.mappinPos then
+    if raw.isFlight or cfg.offRoadFallback == false or not playerPos or not raw.mappinPos then
         return false
     end
     local directDist = dist2D(playerPos, raw.mappinPos)
@@ -2092,11 +2213,33 @@ local function carryMovingState(fresh, cached, rawDest, rawMappinPos)
     fresh.lastMappinPos = rawMappinPos and { x = rawMappinPos.x, y = rawMappinPos.y, z = rawMappinPos.z } or nil
 end
 
+local function computeMinAhead(cfg, isDriving, isFlight)
+    local profile = isDriving and cfg.driving or cfg.walking
+    local maxFar = Config.maxFarFade(profile, isDriving)
+    local maxH = math.max(profile.maxHorizon or (isDriving and 240.0 or 60.0), maxFar)
+    return math.max(
+        maxH + (isDriving and 20.0 or 15.0),
+        (profile.pulseReach or 60.0) + 10.0,
+        isFlight and 520.0 or 0.0
+    )
+end
+
 -- Syncs cached world-locked route; rebuilds only on destination change, GPS recalc, mode/off-road
 -- switch, or window exhaustion. Tracks moving objectives without firing "new_route" pulses.
 -- Returns: route, changeEvent ("new_route" | "recalc" | nil), rebuilt (bool), err
 function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
-    local raw, err = Route.readRaw(cfg)
+    -- Skip marshaling FlightGuidance.GetRoute() when flying on an unchanged revision with enough window ahead.
+    local skipFlightRev = nil
+    if cached and cached.isFlight and cached.flightRevision ~= nil and (not cached.isMovingTarget)
+        and cached.isDriving == isDriving and cached.samples and #cached.samples >= 2 then
+        Route.updatePlayerProgress(cached, playerPos)
+        local minAhead = computeMinAhead(cfg, isDriving, true)
+        if cached.reachedDest or ((cached.cachedWindowEnd - (cached.playerArc or 0.0)) >= minAhead) then
+            skipFlightRev = cached.flightRevision
+        end
+    end
+
+    local raw, err = Route.readRaw(cfg, skipFlightRev)
     if not raw then
         return nil, nil, false, err
     end
@@ -2106,7 +2249,7 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
         return nil, nil, false, err
     end
 
-    local rawDest = useOffRoad and raw.mappinPos or raw.points[#raw.points]
+    local rawDest = raw.reuseFlightCached and (cached and cached.dest) or (useOffRoad and raw.mappinPos or raw.points[#raw.points])
     if not rawDest then
         return nil, nil, false, err
     end
@@ -2118,7 +2261,9 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
         cached.rawWidgetState = raw.rawWidgetState or ""
         cached.color = raw.color
         cached.mappinPos = raw.mappinPos
-        Route.updatePlayerProgress(cached, playerPos)
+        if not skipFlightRev then
+            Route.updatePlayerProgress(cached, playerPos)
+        end
 
         -- Separate waypoint teleports (> 45m/tick or kind switch) from moving targets (0.35..45m/tick).
         local prevDest = cached.lastRawDest or cached.dest
@@ -2141,14 +2286,20 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
             cached.lastMappinPos = nil
         end
 
+        local flightChanged = ((cached.isFlight == true) ~= (raw.isFlight == true))
         local kindChanged = (cached.kind ~= raw.kind)
-        local teleported = (maxStep > 45.0)
+        local trackStep = flightChanged and pinStep or maxStep
+        local teleported = (trackStep > 45.0)
         if kindChanged or teleported then
+            if raw.reuseFlightCached then
+                raw, err = Route.readRaw(cfg, nil)
+                if not raw or not raw.hasGpsPath then return nil, nil, false, err end
+            end
             local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving, forward2D)
             return fresh, "new_route", true, nil
         end
 
-        if maxStep >= 0.35 then
+        if trackStep >= 0.35 then
             cached.movingTicks = (cached.movingTicks or 0) + 1
             cached.movingHoldSec = 3.5
             if cached.movingTicks >= 2 then
@@ -2163,7 +2314,7 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
         end
 
         local destDrift = dist3D(cached.dest, rawDest)
-        if (not cached.isMovingTarget) and destDrift > 10.0 then
+        if (not flightChanged) and (not cached.isMovingTarget) and destDrift > 10.0 then
             -- Treat moderate smooth drift as a moving target instead of firing a "new_route" pulse.
             if maxStep >= 0.35 and destDrift <= 45.0 then
                 cached.isMovingTarget = true
@@ -2175,20 +2326,16 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
         end
 
         local offRoadChanged = ((cached.isOffRoad == true) ~= useOffRoad)
+        local flightRevChanged = (raw.isFlight == true) and (not flightChanged)
+            and (raw.flightRevision ~= nil) and (cached.flightRevision ~= raw.flightRevision)
         local modeChanged = (cached.isDriving ~= isDriving)
-        local routeOptsChanged = (not useOffRoad) and (
+        local routeOptsChanged = (not useOffRoad) and (not raw.isFlight) and (
             (isDriving and cached.curveSparseChords ~= (cfg.curveSparseChords ~= false))
             or (cached.pruneSpurs ~= (cfg.pruneSpurs ~= false))
         )
         local lateralThresh = useOffRoad and (isDriving and 12.0 or 5.0) or (isDriving and 18.0 or 7.0)
-        local strayedOff = (cached.lateralDist > lateralThresh) or ((cached.verticalDist or 0.0) > 5.5)
-        local profile = isDriving and cfg.driving or cfg.walking
-        local maxFar = Config.maxFarFade(profile, isDriving)
-        local maxH = math.max(profile.maxHorizon or (isDriving and 240.0 or 60.0), maxFar)
-        local minAhead = math.max(
-            maxH + (isDriving and 20.0 or 15.0),
-            (profile.pulseReach or 60.0) + 10.0
-        )
+        local strayedOff = (not raw.isFlight) and ((cached.lateralDist > lateralThresh) or ((cached.verticalDist or 0.0) > 5.5))
+        local minAhead = computeMinAhead(cfg, isDriving, raw.isFlight == true)
         local needMoreWindow = (not cached.reachedDest) and ((cached.cachedWindowEnd - cached.playerArc) < minAhead)
 
         -- Refresh moving targets silently once endpoint drifts > 65m or spline runs out.
@@ -2199,8 +2346,9 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
         local rawShiftDetected = false
         local recalcDetected = false
         local minProbeTotal = isDriving and 10.0 or 5.0
-        if (not useOffRoad) and (not cached.isMovingTarget) and not offRoadChanged and not modeChanged and not strayedOff
-            and cached.totalDist > minProbeTotal and cached.rawPoints and #cached.rawPoints >= 2 then
+        local useRawProbe = (not useOffRoad) and (not cached.isMovingTarget) and not offRoadChanged and not flightChanged and not modeChanged and not strayedOff
+            and ((not raw.isFlight) or raw.flightRevision == nil)
+        if useRawProbe and cached.totalDist > minProbeTotal and cached.rawPoints and #cached.rawPoints >= 2 then
             local nearDist = isDriving
                 and math.max(6.0, math.min(15.0, cached.totalDist * 0.45))
                 or math.max(3.5, math.min(8.0, cached.totalDist * 0.45))
@@ -2229,17 +2377,22 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
             recalcDetected = (maxHoriz > (isDriving and 12.0 or 5.5)) or (maxDz > (isDriving and 7.0 or 4.5))
         end
 
-        if not offRoadChanged and not modeChanged and not routeOptsChanged and not strayedOff and not needMoreWindow and not rawShiftDetected and not recalcDetected and not movingTargetRefresh then
+        if not offRoadChanged and not flightChanged and not flightRevChanged and not modeChanged and not routeOptsChanged and not strayedOff and not needMoreWindow and not rawShiftDetected and not recalcDetected and not movingTargetRefresh then
             return cached, nil, false, nil
         end
 
+        if raw.reuseFlightCached then
+            raw, err = Route.readRaw(cfg, nil)
+            if not raw or not raw.hasGpsPath then return nil, nil, false, err end
+            rawDest = useOffRoad and raw.mappinPos or raw.points[#raw.points]
+        end
         local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving, forward2D)
         carryMovingState(fresh, cached, rawDest, raw.mappinPos)
-        if not useOffRoad and not offRoadChanged then
+        if not useOffRoad and not offRoadChanged and not flightChanged then
             preserveLockedManeuvers(fresh, cached, isDriving)
         end
-        -- Suppress recalc pulses while silently updating a moving objective.
-        local ev = (not cached.isMovingTarget) and (recalcDetected or strayedOff or offRoadChanged) and "recalc" or nil
+        -- Suppress recalc pulses while silently updating a moving objective or flight route transition.
+        local ev = (not cached.isMovingTarget) and (not raw.isFlight) and (not flightChanged) and (recalcDetected or strayedOff or offRoadChanged) and "recalc" or nil
         return fresh, ev, true, nil
     end
 

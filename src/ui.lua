@@ -1176,7 +1176,7 @@ local function drawRouteTab(cfg, DEF)
     local v, c
 
     if sectionHeader("Route & Display:", "beh_core", cfg, DEF, {
-        "prioritizePoi", "offRoadFallback", "overspeedWarn", "curveSparseChords", "pruneSpurs",
+        "prioritizePoi", "offRoadFallback", "followFlightRoute", "flightZOffset", "overspeedWarn", "curveSparseChords", "pruneSpurs",
         "smoothFade", "autoExposure", "daylightBoost"
     }, "Reset route, GPS cleanup, fade, and daylight boost settings.") then changed = true end
 
@@ -1187,6 +1187,16 @@ local function drawRouteTab(cfg, DEF)
     v, c = ImGui.Checkbox("Off-Road Direct Bearing", cfg.offRoadFallback)
     if c then cfg.offRoadFallback = v; changed = true end
     tip("Draw a terrain-following straight bearing when far off the road network or when road GPS has no path.", DEF.offRoadFallback)
+
+    v, c = ImGui.Checkbox("Follow Flight Route (Let There Be Flight)", cfg.followFlightRoute ~= false)
+    if c then cfg.followFlightRoute = v; changed = true end
+    tip("Follow Let There Be Flight's 3D aerial route while flying instead of the ground road GPS.", DEF.followFlightRoute)
+
+    if cfg.followFlightRoute ~= false then
+        v, c = ImGui.SliderFloat("Flight Beam Z Offset (m)", Config.flightZOffset(cfg), -4.0, 2.0, "%+.2f")
+        if c then cfg.flightZOffset = v; changed = true end
+        tip("Vertical offset for the aerial beam and callouts relative to Let There Be Flight's route line. Negative values lower the beam under the vehicle.", DEF.flightZOffset, "m")
+    end
 
     v, c = ImGui.Checkbox("High-Speed Turn Warning", cfg.overspeedWarn)
     if c then cfg.overspeedWarn = v; changed = true end
@@ -2181,8 +2191,10 @@ function UI.draw(ctx)
 
         if showTelemetry then
             ImGui.Separator()
-            local modeLabel = state.isDriving and string.format("Driving (%.0f m/s)", state.speed) or string.format("Walking (%.1f m/s)", state.moveSpeed)
-            local endTag = currentRoute and (currentRoute.isOffRoad and "off-road" or (currentRoute.endIsPortal and string.format("portal +%.0fm", currentRoute.mappinGap or 0) or "dest")) or ""
+            local modeLabel = (currentRoute and currentRoute.isFlight)
+                and string.format("Flying (%.0f m/s)", state.speed)
+                or (state.isDriving and string.format("Driving (%.0f m/s)", state.speed) or string.format("Walking (%.1f m/s)", state.moveSpeed))
+            local endTag = currentRoute and (currentRoute.isFlight and "flight" or (currentRoute.isOffRoad and "off-road" or (currentRoute.endIsPortal and string.format("portal +%.0fm", currentRoute.mappinGap or 0) or "dest"))) or ""
             local routeLabel = currentRoute and string.format("%s (%s, %.0fm, %s, #%d)", currentRoute.kind, currentRoute.state, currentRoute.totalDist, endTag, ctx.routeRebuilds) or "None"
             ImGui.Text(string.format("%s  |  %s  |  Horizon: %.0fm",
                 state.visible and "Active" or ("Hidden: " .. state.reason), modeLabel, state.horizon))

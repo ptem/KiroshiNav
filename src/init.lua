@@ -193,7 +193,9 @@ local function triggerPulse(reason, isManual, visualOnly)
     end
 
     local prof = state.isDriving and cfg.driving or cfg.walking
-    local effOffset = Config.effectiveNearOffset(prof, state.isDriving, state.isDriving and state.smoothSpeed or 0.0)
+    local isFlight = (currentRoute and currentRoute.isFlight == true)
+    local curSpd = state.isDriving and math.max(state.speed or 0.0, state.smoothSpeed or 0.0) or 0.0
+    local effOffset = Config.effectiveNearOffset(prof, state.isDriving, state.isDriving and state.smoothSpeed or 0.0, isFlight)
     local startS = math.max(0.4, effOffset)
     local sharedDecay = prof.pulseDecay or (state.isDriving and 1.2 or 1.0)
     local anyCallout = prof.showCallout or (prof.showDestinationCallout ~= false)
@@ -209,6 +211,11 @@ local function triggerPulse(reason, isManual, visualOnly)
         or math.max(0.12, sharedDecay, calloutDecay)
     local spd = math.max(2.0, prof.pulseSpeed or (state.isDriving and 125.0 or 30.0))
     local reach = prof.pulseReach or (state.isDriving and 210.0 or 58.0)
+    if isFlight then
+        -- Keep flight pulses racing well ahead of 300-400 MPH flight speeds.
+        spd = math.max(spd, curSpd * 1.45 + 65.0)
+        reach = math.min(600.0, math.max(reach, curSpd * 2.2 + 120.0))
+    end
     local travelT = math.max(0.05, math.max(0.0, reach - startS) / spd)
     local life = math.min(14.0, travelT + decayT + 0.08)
 
@@ -1136,6 +1143,19 @@ registerForEvent("onUpdate", function(dt)
     end
 end)
 
+local function computeFarScale(isFlight)
+    if not isFlight then return 1.0 end
+    local flSpd = math.max(state.speed or 0.0, state.smoothSpeed or 0.0)
+    return 1.0 + math.max(0.0, math.min(1.5, (flSpd - 50.0) / 100.0))
+end
+
+local function computeRouteZOffset(isFlight, profile)
+    if isFlight then
+        return Config.flightZOffset(cfg)
+    end
+    return profile.groundOffset
+end
+
 registerForEvent("onDraw", function()
     local prof = Perf.enabled
     local uiOpen = overlayOpen and cfg.showWindow
@@ -1173,7 +1193,8 @@ registerForEvent("onDraw", function()
 
     local profile = state.isDriving and cfg.driving or cfg.walking
     local rgb = Route.colorForState(currentRoute.state, cfg)
-    local zOff = profile.groundOffset
+    local isFlight = (currentRoute.isFlight == true)
+    local zOff = computeRouteZOffset(isFlight, profile)
     local visAlpha = state.visAlpha
     local lumBoost = 1.0 + (cfg.autoExposure and (state.daylightFactor * (cfg.daylightBoost or 0.28)) or 0.0)
     local urgency = state.turnUrgency or 0.0
@@ -1210,7 +1231,7 @@ registerForEvent("onDraw", function()
         end
 
         if steadyVisible and profile.steadyScope ~= "turns" then
-            steadyMaskFn = Render.makeLayerSteadyMasks(profile, currentRoute.totalDist, state.isDriving)
+            steadyMaskFn = Render.makeLayerSteadyMasks(profile, currentRoute.totalDist, state.isDriving, computeFarScale(isFlight))
         end
 
         local pulseMaskFn = pulse.active and Render.makeLayerPulseMasks(pulse.waves, profile, 0.5, currentRoute, state.isDriving) or nil
@@ -1225,6 +1246,7 @@ registerForEvent("onDraw", function()
             beamDrawOpts.cfg = cfg
             beamDrawOpts.profile = profile
             beamDrawOpts.isDriving = state.isDriving
+            beamDrawOpts.isFlight = isFlight
             beamDrawOpts.lumBoost = lumBoost
             beamDrawOpts.alphaMult = visAlpha
             beamDrawOpts.playerPos = state.playerPos
@@ -1242,6 +1264,7 @@ registerForEvent("onDraw", function()
             local calloutPulse = (pulseMaskFn and pulseMaskFn.callout) and (pulseMaskFn.callout(m) or 0.0) or 0.0
             calloutDrawOpts.rgb = rgb
             calloutDrawOpts.isDriving = state.isDriving
+            calloutDrawOpts.isFlight = isFlight
             calloutDrawOpts.playerPos = state.playerPos
             calloutDrawOpts.cfg = cfg
             calloutDrawOpts.pulseBoost = calloutPulse

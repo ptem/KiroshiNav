@@ -467,9 +467,11 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     end
 
     local isDriving = state.isDriving
+    local isFlight = (route.isFlight == true)
     local prof = isDriving and cfg.driving or cfg.walking
-    local zOff = prof.groundOffset or (isDriving and 0.14 or 0.08)
-    local lift = zOff + 0.05
+    local flightZ = Config.flightZOffset(cfg)
+    local zOff = isFlight and flightZ or (prof.groundOffset or (isDriving and 0.14 or 0.08))
+    local lift = isFlight and flightZ or (zOff + 0.05)
     local stride = 2
 
     local maxFar = Config.maxFarFade(prof, isDriving)
@@ -488,6 +490,9 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
         local endS = (state.chainedManeuver and state.chainedManeuver.s) or m.s
         minCheckS = math_max(minCheckS, m.s - padBefore)
         maxCheckS = math_min(maxCheckS, endS + padAfter)
+    end
+    if isFlight and maxCheckS > 320.0 then
+        maxCheckS = 320.0
     end
 
     local camOrigin = view.origin
