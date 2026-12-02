@@ -781,23 +781,18 @@ local chevronGeom = {}
 local chevronStyle = {}
 local CHEV_OFF_DRV = { -17.0, -9.2, -1.6, 5.8 }
 local CHEV_OFF_WLK = { -3.6, -1.9, -0.35, 1.25 }
-local CHEV_OFF_CHAIN_DRV = { -5.5, 2.0 }
-local CHEV_OFF_CHAIN_WLK = { -1.4, 0.5 }
 local chevOffSBend = { 0, 0, 0, 0, 0 }
 local chevCoreRgb = { 0, 0, 0 }
 
-local function drawTurnChevronsAt(list, view, m, baseA, isChained, isDriving, iconScale, urg, tNow, samples, occMap, cfg, playerPos, isFlight)
-    if iconScale <= 0.02 then return end
-    local halfW = (isDriving and 1.45 or 0.44) * iconScale * (isChained and 0.78 or 1.0)
-    local sweep = (isDriving and 1.95 or 0.60) * iconScale * (isChained and 0.78 or 1.0)
-    local depth = (isDriving and 0.72 or 0.22) * iconScale * (isChained and 0.78 or 1.0)
+local function drawTurnChevronsAt(list, view, m, baseA, isDriving, iconScale, urg, tNow, samples, occMap, cfg, playerPos, isFlight, minS)
+    if iconScale <= 0.02 or baseA <= 0.01 then return end
+    local halfW = (isDriving and 1.45 or 0.44) * iconScale
+    local sweep = (isDriving and 1.95 or 0.60) * iconScale
+    local depth = (isDriving and 0.72 or 0.22) * iconScale
     local tailSpan = sweep + depth * 0.45
 
     local offsets, count
-    if isChained then
-        offsets = isDriving and CHEV_OFF_CHAIN_DRV or CHEV_OFF_CHAIN_WLK
-        count = 2
-    elseif m.severity == "sbend" and m.sEndApex then
+    if m.severity == "sbend" and m.sEndApex then
         local lead = isDriving and 12.0 or 2.8
         local exit = isDriving and 6.0 or 1.4
         local s0 = m.s - lead
@@ -826,7 +821,7 @@ local function drawTurnChevronsAt(list, view, m, baseA, isChained, isDriving, ic
     for k = 1, count do
         local targetS = m.s + offsets[k]
         local rearEdgeS = targetS - tailSpan
-        if rearEdgeS > bumpClear then
+        if rearEdgeS > bumpClear and ((not minS) or targetS >= minS) then
             local pose = samples and sampleSplinePoseInto(chevPoseMain, samples, targetS, isDriving, isFlight) or nil
             if not pose and k == math.min(3, count) then
                 chevPoseMain.x = m.pos.x
@@ -995,9 +990,15 @@ local function drawGroundChevronCallout(list, view, maneuver, rgb, effAlpha, opt
             end
         end
     else
-        drawTurnChevronsAt(list, view, maneuver, effAlpha, false, isDriving, iconScale, urg, tNow, samples, occMap, cfg, playerPos, isFlight)
-        if isDriving and cfg.driving.showChainedHint and chainedNext and chainedNext.kind == "turn" then
-            drawTurnChevronsAt(list, view, chainedNext, effAlpha * 0.55, true, isDriving, iconScale, urg, tNow, samples, occMap, cfg, playerPos, isFlight)
+        drawTurnChevronsAt(list, view, maneuver, effAlpha, isDriving, iconScale, urg, tNow, samples, occMap, cfg, playerPos, isFlight, nil)
+        if chainedNext and chainedNext.kind == "turn" then
+            local secA = effAlpha * 0.78
+            if opts.chainedAlpha ~= nil then
+                local ratio = (opts.alpha and opts.alpha > 1e-4) and (effAlpha / opts.alpha) or 1.0
+                secA = clamp(opts.chainedAlpha * ratio, 0.0, 1.0)
+            end
+            local minSecS = (maneuver.sEndApex or maneuver.s) + (isDriving and 8.0 or 2.0)
+            drawTurnChevronsAt(list, view, chainedNext, secA, isDriving, iconScale, 0.0, tNow, samples, occMap, cfg, playerPos, isFlight, minSecS)
         end
     end
 
@@ -1112,7 +1113,8 @@ local function drawFloatingIconCallout(list, view, maneuver, rgb, effAlpha, opts
         end
     end
 
-    if iconScale > 0.02 and isDriving and cfg.driving.showChainedHint and chainedNext and chainedNext.kind == "turn" then
+    local chainedGapOk = chainedNext and ((chainedNext.s - maneuver.s) <= (cfg.driving.chainedMaxGap or 42.0))
+    if iconScale > 0.02 and isDriving and cfg.driving.showChainedHint and chainedGapOk and chainedNext.kind == "turn" then
         local secHalfPx = clamp(halfPx * 0.44, 13.0 * uiScale, 32.0 * uiScale)
         local rightEdge = math.max(maxX, sx + textW * 0.5)
         local secX = rightEdge + secHalfPx * 0.92 + 10.0 * uiScale

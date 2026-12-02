@@ -836,6 +836,30 @@ do
     assert(#fillRects == 0 and #multiRects == 0, "chevronFillLuminosity=0 must emit 0 fill rects")
     assert(#quads == chevCount * 14, "chevronFillLuminosity=0 must still draw outline quads")
 
+    -- Dual upcoming turns in ground chevron mode draw full chevrons for both turns without overlapping turn 1.
+    chevCfg.driving.chevronFillLuminosity = 0.65
+    chevCfg.driving.showChainedHint = false
+    mockQuestMappin.pos = { x = 60.0, y = 90.0, z = 0.0 }
+    mockMMCC.questPoints = {
+        { x = 0.0, y = 0.0, z = 0.0 },
+        { x = 0.0, y = 26.0, z = 0.0 },
+        { x = 50.0, y = 26.0, z = 0.0 },
+        { x = 50.0, y = 90.0, z = 0.0 },
+    }
+    local dualRoute = Route.sync(cfg, { x = 0.0, y = 0.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    local dualTurns = {}
+    for _, m in ipairs(dualRoute.maneuvers) do
+        if m.kind == "turn" then dualTurns[#dualTurns + 1] = m end
+    end
+    assert(#dualTurns >= 2, "expected 2 separate turns in dual-turn test route, got " .. tostring(#dualTurns))
+    quads, fillRects, multiRects, lineCalls = {}, {}, {}, 0
+    Callouts.drawTurnCallout({}, topView, dualTurns[1], {
+        rgb = { 255, 204, 42 }, alpha = 0.9, chainedAlpha = 0.75, chainedNext = dualTurns[2],
+        isDriving = true, playerPos = { x = 0.0, y = 0.0, z = 0.0 }, cfg = chevCfg,
+        samples = dualRoute.samples, timeSec = 1.0, urgency = 0.0,
+    })
+    assert((#quads / 14) >= 6, "dual upcoming turns must render chevrons for both turns, got " .. tostring(#quads / 14))
+
     ImGui = origImGui
     print("[PASS] ground chevrons keep seamless fill, rear-wing bumper clearance, non-strobe default, and fill/outline controls (" .. chevCount .. " chevrons)")
 end

@@ -610,7 +610,9 @@ end
 
 local function selectUpcomingManeuver(route, horizon, overspeedHorizon)
     if not route or not route.maneuvers then return nil, nil end
-    local minClear = state.isDriving and 2.5 or 1.0
+    local isDriving = state.isDriving
+    local profile = isDriving and cfg.driving or cfg.walking
+    local minClear = isDriving and 2.5 or 1.0
     local extH = overspeedHorizon or horizon
     local primary, secondary = nil, nil
 
@@ -620,11 +622,15 @@ local function selectUpcomingManeuver(route, horizon, overspeedHorizon)
             local inRange = (m.s <= horizon) or (extH > horizon and m.s <= extH and isSharpTurn(m))
             if inRange then
                 primary = m
-                if i < #route.maneuvers then
+                if m.kind == "turn" and i < #route.maneuvers then
                     local nxt = route.maneuvers[i + 1]
-                    local gap = nxt.s - m.s
-                    if state.isDriving and nxt.kind == "turn" and gap <= cfg.driving.chainedMaxGap then
-                        secondary = nxt
+                    if nxt.kind == "turn" then
+                        local gap = nxt.s - m.s
+                        local inChainedGap = isDriving and (gap <= (cfg.driving.chainedMaxGap or 42.0))
+                        local inGroundHorizon = (profile.calloutStyle == "ground") and (nxt.s <= horizon)
+                        if inChainedGap or inGroundHorizon then
+                            secondary = nxt
+                        end
                     end
                 end
                 break
@@ -1218,6 +1224,23 @@ local function makeTurnSteadyMask(m, profile, weight)
     return nil
 end
 
+local function hasMatchingManeuver(route, target, isDriving)
+    if not route or not route.maneuvers or not target or not target.pos then return false end
+    local maxD = isDriving and 16.0 or 6.0
+    local maxDSq = maxD * maxD
+    for i = 1, #route.maneuvers do
+        local om = route.maneuvers[i]
+        if om.kind == target.kind and om.pos then
+            local dx = om.pos.x - target.pos.x
+            local dy = om.pos.y - target.pos.y
+            if (dx * dx + dy * dy) <= maxDSq then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 local function drawRouteBeam(list, view, route, rgb, occMap, profile, steadyMask, pulseMask, alphaMult, lumBoost, prof, wipeDir, wipeFront, wipeBand)
     if (not steadyMask and not pulseMask) or alphaMult <= 0.005 then
         return 0.0, 0
@@ -1321,7 +1344,7 @@ registerForEvent("onDraw", function()
             wipeFront = startS + (endS - startS) * u
             local tailT = math.max(0.0, math.min(1.0, (fu - 0.82) / 0.18))
             fadeOutCap = 1.0 - tailT * tailT * (3.0 - 2.0 * tailT)
-            if m then
+            if m and not hasMatchingManeuver(fadeRoute, m, state.isDriving) then
                 calloutWipe = 1.0 - Render.smoothstep(wipeFront - wipeBand, wipeFront, m.s or 0.0)
             end
         end
@@ -1396,7 +1419,19 @@ registerForEvent("onDraw", function()
 
             if m.kind == "turn" then
                 if profile.showCallout then
-                    calloutDrawOpts.chainedNext = state.chainedManeuver
+                    local m2 = state.chainedManeuver
+                    calloutDrawOpts.chainedNext = m2
+                    if m2 and m2.kind == "turn" then
+                        local w2 = computeManeuverDistWeight(m2, effH, state.isDriving, 0.0)
+                        local wipe2 = (not wipeActive or hasMatchingManeuver(fadeRoute, m2, state.isDriving))
+                            and 1.0
+                            or (1.0 - Render.smoothstep(wipeFront - wipeBand, wipeFront, m2.s or 0.0))
+                        local a2 = cfg.opacity * visAlpha * wipe2 * w2
+                        if not state.isDriving then a2 = a2 * 0.80 end
+                        calloutDrawOpts.chainedAlpha = a2
+                    else
+                        calloutDrawOpts.chainedAlpha = nil
+                    end
                     calloutDrawOpts.alpha = turnAlpha
                     calloutDrawOpts.urgency = urgency
                     Callouts.drawTurnCallout(list, view, m, calloutDrawOpts)
@@ -1416,6 +1451,7 @@ registerForEvent("onDraw", function()
                     end
                     if profile.showDestinationCallout ~= false then
                         calloutDrawOpts.chainedNext = nil
+                        calloutDrawOpts.chainedAlpha = nil
                         calloutDrawOpts.alpha = turnAlpha * 0.85
                         calloutDrawOpts.urgency = 0.0
                         Callouts.drawTurnCallout(list, view, m, calloutDrawOpts)
@@ -1436,6 +1472,7 @@ registerForEvent("onDraw", function()
                     end
                     if profile.showCallout then
                         calloutDrawOpts.chainedNext = nil
+                        calloutDrawOpts.chainedAlpha = nil
                         calloutDrawOpts.alpha = turnAlpha * 0.85
                         calloutDrawOpts.urgency = 0.0
                         Callouts.drawTurnCallout(list, view, m, calloutDrawOpts)
