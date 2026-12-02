@@ -884,4 +884,119 @@ do
     print("[PASS] 3rd-person driving occludes behind own vehicle hull while 1st-person preserves self-exclusion")
 end
 
+-- 13. Bridge/overpass stability: no false vertical chord rebuilds, continuous arched deck lock,
+--     no overhead bridge grab when driving underneath, and refreshUnsnapped miss backoff.
+do
+    local origRay = mockSpatialQueries.SyncRaycastByCollisionGroup
+    local groundRays = 0
+
+    -- Arched overpass deck from y=0..100m peaking at z=4.0m (sparse GPS chord stays flat at z=0),
+    -- with a lower underpass road at z=0.0m directly underneath.
+    local function deckZ(y)
+        if y < 0.0 or y > 100.0 then return 0.0 end
+        return 4.0 * math.sin(math.pi * y / 100.0)
+    end
+    local streamMaxY = 100.0
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" then
+            groundRays = groundRays + 1
+            if from.y > streamMaxY then return false, nil end
+            local dz = deckZ(from.y)
+            -- Upper arched bridge deck
+            if dz > 0.05 and from.z >= dz and to.z <= dz then
+                return true, { position = { x = from.x, y = from.y, z = dz }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+            -- Lower road underneath at z=0
+            if from.z >= 0.0 and to.z <= 0.0 then
+                return true, { position = { x = from.x, y = from.y, z = 0.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+
+    -- 13a: Smooth arched overpass stays locked to upper deck (z=4.0m apex) despite sparse GPS chord at z=0 and lower road underneath.
+    mockQuestMappin.pos = { x = 0.0, y = 160.0, z = 0.0 }
+    mockMMCC.questPoints = {
+        { x = 0.0, y = 0.0, z = 0.0 },
+        { x = 0.0, y = 100.0, z = 0.0 },
+        { x = 0.0, y = 160.0, z = 0.0 },
+    }
+    local bridgeRoute = Route.sync(cfg, { x = 0.0, y = 1.0, z = deckZ(1.0) }, true, nil, { x = 0.0, y = 1.0 })
+    assert(bridgeRoute and #bridgeRoute.samples > 80, "bridge route build failed")
+    local peakZ = 0.0
+    for _, s in ipairs(bridgeRoute.samples) do
+        if s.y >= 45.0 and s.y <= 55.0 then
+            if s.z > peakZ then peakZ = s.z end
+            assert(s.z > 3.2, string.format("overpass beam snapped down off bridge deck at y=%.1f: z=%.2f (expected ~%.2f)", s.y, s.z, deckZ(s.y)))
+        end
+    end
+    assert(peakZ > 3.7, "overpass beam failed to ride arched deck crest, peakZ=" .. tostring(peakZ))
+
+    -- 13b: Sliding raw.points[1].z upward by 1.8m as V climbs the bridge arch must NOT trigger false rawShiftDetected rebuilds.
+    mockMMCC.questPoints = {
+        { x = 0.0, y = 16.0, z = 1.8 },
+        { x = 0.0, y = 100.0, z = 0.0 },
+        { x = 0.0, y = 160.0, z = 0.0 },
+    }
+    local syncedBridge, evBridge, rebBridge = Route.sync(cfg, { x = 0.0, y = 16.0, z = deckZ(16.0) }, true, bridgeRoute, { x = 0.0, y = 1.0 })
+    assert(rebBridge == false and evBridge == nil and syncedBridge == bridgeRoute,
+        "1.8m arched-bridge vertical chord sag must not trigger false route rebuild")
+
+    -- Genuine 6.0m vertical deck swap (upper deck <-> lower road) MUST still rebuild.
+    mockMMCC.questPoints = {
+        { x = 0.0, y = 16.0, z = 6.5 },
+        { x = 0.0, y = 100.0, z = 6.5 },
+        { x = 0.0, y = 160.0, z = 6.5 },
+    }
+    local _, _, rebDeckSwap = Route.sync(cfg, { x = 0.0, y = 16.0, z = deckZ(16.0) }, true, bridgeRoute, { x = 0.0, y = 1.0 })
+    assert(rebDeckSwap == true, "genuine 6.5m deck level swap must still rebuild")
+
+    -- 13c: Driving underneath a 3.0m overpass in open air when lower road is missing must NOT grab overhead deck via Stage B.
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" then
+            -- Only overhead deck at z=3.0 exists (lower road unstreamed/gap); Stage A from 1.35 misses in open air.
+            if from.z >= 3.0 and to.z <= 3.0 then
+                return true, { position = { x = from.x, y = from.y, z = 3.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+    local underZ, underHit, underBlocked = World.snapGroundPoint(0.0, 50.0, 0.0, nil, 1.25, 1.65, mockSpatialQueries, 5.5)
+    assert(underHit == false and underBlocked == false and math.abs(underZ) < 1e-4,
+        string.format("open-air Stage A miss under 3m overpass must not grab overhead deck: z=%.2f hit=%s", underZ, tostring(underHit)))
+
+    -- 13d: refreshUnsnapped backs off on unstreamed misses instead of hammering rays every 0.15s tick.
+    streamMaxY = 50.0
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" then
+            groundRays = groundRays + 1
+            if from.y <= streamMaxY and from.z >= 0.0 and to.z <= 0.0 then
+                return true, { position = { x = from.x, y = from.y, z = 0.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+    mockQuestMappin.pos = { x = 0.0, y = 140.0, z = 0.0 }
+    mockMMCC.questPoints = makeLine(0.0, { 0, 50, 100, 140 })
+    local streamRoute = Route.sync(cfg, { x = 0.0, y = 0.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    -- Samples 50..115m already missed during buildSpline, so immediate refreshUnsnapped must fire 0 rays.
+    groundRays = 0
+    Route.refreshUnsnapped(streamRoute, true)
+    assert(groundRays == 0, "immediate refreshUnsnapped after buildSpline miss must fire 0 rays (backoff), got " .. tostring(groundRays))
+    -- Advance 20m closer (past 16m retry threshold) while still unstreamed -> probes once (up to budget), then backs off again.
+    Route.updatePlayerProgress(streamRoute, { x = 0.0, y = 20.0, z = 0.0 })
+    groundRays = 0
+    Route.refreshUnsnapped(streamRoute, true)
+    assert(groundRays > 0, "refreshUnsnapped should re-probe after advancing >= 16m")
+    -- Stream chunk in and advance another 20m -> samples snap cleanly.
+    streamMaxY = 140.0
+    Route.updatePlayerProgress(streamRoute, { x = 0.0, y = 40.0, z = 0.0 })
+    groundRays = 0
+    local snapped = Route.refreshUnsnapped(streamRoute, true)
+    assert(snapped > 0 and groundRays > 0, "refreshUnsnapped must snap once chunk streams in and player approaches >= 16m")
+
+    mockSpatialQueries.SyncRaycastByCollisionGroup = origRay
+    print("[PASS] overpass deck lock, vertical chord sag stability, no overhead grab, and refreshUnsnapped backoff")
+end
+
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")

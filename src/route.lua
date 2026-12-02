@@ -877,7 +877,7 @@ local function smoothSampleZRange(samples, lo, hi)
 end
 
 -- Returns (samples, totalRouteDist, reachedDest); reachedDest reflects raw clipping, not Chaikin shortening.
-local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, queries)
+local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, queries, playerPos)
     if #pts < 2 then return {}, 0.0, true end
 
     local clipped, totalRouteDist, wasClipped = clipPolyline(pts, maxDist + ctrlStep * 2.0)
@@ -890,19 +890,23 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
 
     local maxRise = isDriving and 1.25 or 0.75
     local maxDrop = isDriving and 1.65 or 1.05
-    local maxDrift = isDriving and 3.2 or 1.8
+    local maxDrift = isDriving and 5.5 or 1.8
     local initialSnapMax = isDriving and 165.0 or 80.0
     local samples = {}
     local cumS = 0.0
     local prevSnappedZ = nil
+    if playerPos and dense[1] and dist2D(dense[1], playerPos) <= 4.5 and math.abs(dense[1].z - playerPos.z) <= 2.5 then
+        prevSnappedZ = playerPos.z
+    end
     local hitMaxDist = false
     for i = 1, #dense do
         local q = dense[i]
         if i > 1 then
             cumS = cumS + dist3D(dense[i - 1], q)
         end
+        local didProbe = (cumS <= initialSnapMax)
         local snappedZ, didHit, blocked
-        if cumS <= initialSnapMax then
+        if didProbe then
             snappedZ, didHit, blocked = World.snapGroundPoint(q.x, q.y, q.z, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
         else
             snappedZ, didHit, blocked = q.z, false, false
@@ -915,13 +919,15 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
                 prevSnappedZ = nil
             end
         end
+        local isUnsnapped = (not didHit) and (not blocked)
         samples[i] = {
             x = q.x,
             y = q.y,
             z = didHit and snappedZ or q.z,
             rawZ = q.z,
             rawSnappedZ = didHit and snappedZ or nil,
-            unsnapped = (not didHit) and (not blocked),
+            unsnapped = isUnsnapped,
+            snapFailS = (didProbe and isUnsnapped) and cumS or nil,
             arc = cumS,
             s = cumS,
         }
@@ -1395,11 +1401,14 @@ local function extractTrajectoryShifts(samples, maneuvers, isDriving, profile)
     return shifts
 end
 
--- Z-weighted 3D distance from pt to the nearest segment of a raw polyline.
+-- Selects the nearest segment of a raw polyline (Z-weighted so stacked decks match the same level)
+-- and returns separate (horizDist, absDz) so arched-bridge vertical chord sag does not mimic lateral lane swaps.
 local function minDistToPolyline(pt, poly)
-    if not poly or #poly < 2 then return math.huge end
+    if not poly or #poly < 2 then return math.huge, math.huge end
     local firstIdx = isFrontFoldBack(poly) and 2 or 1
-    local bestSq = math.huge
+    local bestScoreSq = math.huge
+    local bestHorizSq = math.huge
+    local bestAbsDz = math.huge
     for i = firstIdx, #poly - 1 do
         local a, b = poly[i], poly[i + 1]
         local vx, vy, vz = b.x - a.x, b.y - a.y, b.z - a.z
@@ -1411,13 +1420,16 @@ local function minDistToPolyline(pt, poly)
         end
         local dx = pt.x - (a.x + vx * t)
         local dy = pt.y - (a.y + vy * t)
-        local dz = (pt.z - (a.z + vz * t)) * 2.5
-        local dSq = dx * dx + dy * dy + dz * dz
-        if dSq < bestSq then
-            bestSq = dSq
+        local absDz = math.abs(pt.z - (a.z + vz * t))
+        local hSq = dx * dx + dy * dy
+        local scoreSq = hSq + (absDz * absDz) * 4.0
+        if scoreSq < bestScoreSq then
+            bestScoreSq = scoreSq
+            bestHorizSq = hSq
+            bestAbsDz = absDz
         end
     end
-    return math.sqrt(bestSq)
+    return math.sqrt(bestHorizSq), bestAbsDz
 end
 
 local function copyRawPoints(pts)
@@ -1682,7 +1694,7 @@ local function buildFresh(raw, cfg, playerPos, isDriving, forward2D)
     local buildWindow = isDriving and math.max(440.0, baseReach + 160.0) or math.max(140.0, baseReach + 65.0)
     local ctrlStep = isDriving and 3.5 or 1.5
     local sampleStep = isDriving and 1.15 or 0.45
-    local samples, totalDist, reachedDest = buildSpline(simplified, ctrlStep, sampleStep, buildWindow, isDriving, queries)
+    local samples, totalDist, reachedDest = buildSpline(simplified, ctrlStep, sampleStep, buildWindow, isDriving, queries, playerPos)
     if #samples < 2 then
         return nil
     end
@@ -1731,14 +1743,17 @@ local function buildFresh(raw, cfg, playerPos, isDriving, forward2D)
 end
 
 -- One-shot ground snap for distant samples that streamed in after route build; snapped samples stay immutable.
+-- Misses back off by player approach distance so unloaded distant chunks or bridge gaps are not hammered every tick.
 function Route.refreshUnsnapped(route, isDriving)
     if not route or not route.samples or #route.samples < 2 then return 0 end
     local samples = route.samples
     local n = #samples
-    local maxSnapS = isDriving and 145.0 or 70.0
+    local maxSnapS = isDriving and 115.0 or 55.0
+    local loadedGiveUpS = isDriving and 35.0 or 16.0
+    local retryApproach = isDriving and 16.0 or 8.0
     local maxRise = isDriving and 1.25 or 0.75
     local maxDrop = isDriving and 1.65 or 1.05
-    local maxDrift = isDriving and 3.2 or 1.8
+    local maxDrift = isDriving and 5.5 or 1.8
     local budget = 14
     local queries = nil
     local firstChanged, lastChanged = nil, nil
@@ -1747,7 +1762,7 @@ function Route.refreshUnsnapped(route, isDriving)
     for i = 1, n do
         local s = samples[i]
         if s.s > maxSnapS then break end
-        if s.unsnapped and s.s >= -2.0 then
+        if s.unsnapped and s.s >= -2.0 and ((not s.snapFailS) or (s.s <= s.snapFailS - retryApproach)) then
             queries = queries or Game.GetSpatialQueriesSystem()
             if not IsDefined(queries) then break end
             local anchorZ = nil
@@ -1762,11 +1777,15 @@ function Route.refreshUnsnapped(route, isDriving)
                 s.z = hz
                 s.rawSnappedZ = hz
                 s.unsnapped = false
+                s.snapFailS = nil
                 snappedCount = snappedCount + 1
                 if not firstChanged then firstChanged = i end
                 lastChanged = i
-            elseif blocked then
+            elseif blocked or s.s <= loadedGiveUpS then
                 s.unsnapped = false
+                s.snapFailS = nil
+            else
+                s.snapFailS = s.s
             end
             if budget <= 0 then break end
         end
@@ -2163,21 +2182,22 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
                 farDist = 18.0
             end
 
-            local maxDiv = 0.0
+            local maxHoriz, maxDz = 0.0, 0.0
             local probe = sampleRawAheadOfPlayer(raw.points, playerPos, nearDist, rawProbeBuf)
             if probe then
-                maxDiv = minDistToPolyline(probe, cached.rawPoints)
+                maxHoriz, maxDz = minDistToPolyline(probe, cached.rawPoints)
             end
             if farDist then
                 probe = sampleRawAheadOfPlayer(raw.points, playerPos, farDist, rawProbeBuf)
                 if probe then
-                    local d = minDistToPolyline(probe, cached.rawPoints)
-                    if d > maxDiv then maxDiv = d end
+                    local h, z = minDistToPolyline(probe, cached.rawPoints)
+                    if h > maxHoriz then maxHoriz = h end
+                    if z > maxDz then maxDz = z end
                 end
             end
 
-            rawShiftDetected = maxDiv > (isDriving and 2.5 or 1.8)
-            recalcDetected = maxDiv > (isDriving and 12.0 or 5.5)
+            rawShiftDetected = (maxHoriz > (isDriving and 2.5 or 1.8)) or (maxDz > (isDriving and 4.2 or 2.8))
+            recalcDetected = (maxHoriz > (isDriving and 12.0 or 5.5)) or (maxDz > (isDriving and 7.0 or 4.5))
         end
 
         if not offRoadChanged and not modeChanged and not routeOptsChanged and not strayedOff and not needMoreWindow and not rawShiftDetected and not recalcDetected and not movingTargetRefresh then

@@ -226,12 +226,15 @@ function World.snapGroundPoint(x, y, refZ, anchorZ, maxRise, maxDrop, queries, m
     local toA = seedZ - math_max(2.6, drop + 0.6)
     local hzA, insideA, hitAnyA = castDownwardGround(x, y, fromA, toA, 0.50, queries)
     if hzA and hzA <= (seedZ + rise) and hzA >= (seedZ - drop) then
-        if hasAnchor and driftLimit <= 4.0 then
+        if hasAnchor and driftLimit <= 6.0 then
             local errA = math_abs(hzA - refZ)
-            local recoverThresh = math_min(driftLimit * 0.65, 1.25)
+            local recoverThresh = isWalking and math_min(driftLimit * 0.65, 1.15) or 2.0
             if errA > recoverThresh then
                 local hzRef = castDownwardGround(x, y, refZ + 1.15, refZ - 1.40, 0.55, queries)
-                if hzRef and (math_abs(hzRef - refZ) + 0.45) < errA then
+                local smoothCont = math_abs(hzA - seedZ) <= (isWalking and 0.40 or 0.65)
+                local refReachable = hzRef and hzRef >= (seedZ - drop) and hzRef <= (seedZ + rise)
+                -- Never teleport off a continuous bridge/overpass deck onto a lower surface below drop.
+                if hzRef and (refReachable or not smoothCont) and (math_abs(hzRef - refZ) + 0.45) < errA then
                     return hzRef, true, false
                 end
             end
@@ -239,9 +242,10 @@ function World.snapGroundPoint(x, y, refZ, anchorZ, maxRise, maxDrop, queries, m
         return hzA, true, false
     end
 
-    -- Stage B: hill-crest recovery when seedZ was buried >1.35m underground.
+    -- Stage B: hill-crest recovery when seedZ was buried >1.35m underground (insideA == true).
+    -- Do not cast high into overhead bridge/overpass decks when Stage A missed in open air.
     local hitAnyB = false
-    if (not hzA) and (insideA or not hasAnchor) then
+    if (not hzA) and insideA then
         local upSpan = isWalking and math_max(1.8, rise + 0.6) or (hasAnchor and math_max(2.4, rise + 0.6) or 3.6)
         local hzB
         hzB, _, hitAnyB = castDownwardGround(x, y, seedZ + upSpan, seedZ - 0.5, 0.58, queries)
