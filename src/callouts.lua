@@ -292,6 +292,160 @@ end
 
 local fillXsScratch = {}
 local miterInX, miterInY, miterOutX, miterOutY = {}, {}, {}, {}
+local aaEY0, aaEY1, aaEX0, aaEDxDy, aaEAbs, aaEMinX, aaEMaxX = {}, {}, {}, {}, {}, {}, {}
+local aaIx, aaIl, aaIr = {}, {}, {}
+
+-- Preserves RGB at alpha == 0 so bilinear gradients fade in alpha instead of toward black.
+local function abgrKeepRgb(rgb, alpha01)
+    local a = math.floor(clamp(alpha01, 0.0, 1.0) * 255.0 + 0.5)
+    local r = clamp(math.floor(rgb[1] + 0.5), 0, 255)
+    local g = clamp(math.floor(rgb[2] + 0.5), 0, 255)
+    local b = clamp(math.floor(rgb[3] + 0.5), 0, 255)
+    return a * 0x1000000 + b * 0x10000 + g * 0x100 + r
+end
+
+-- Anti-aliased 1px scanline fill for concave polygons (e.g. ground chevrons) with zero internal
+-- triangulation seams and smooth sub-pixel edge ramps via AddRectFilledMultiColor.
+local function fillPolygonAA(list, sPts, rgb, baseAlpha)
+    local m = #sPts
+    if m < 3 or baseAlpha <= 0.004 then return end
+    if math.floor(clamp(baseAlpha, 0.0, 1.0) * 255.0 + 0.5) <= 0 then return end
+
+    local minY, maxY = 1e9, -1e9
+    local eCount = 0
+    local j = m
+    for i = 1, m do
+        local a, b = sPts[j], sPts[i]
+        local ay, by = a.y, b.y
+        if by < minY then minY = by end
+        if by > maxY then maxY = by end
+        local dy = by - ay
+        if math.abs(dy) > 1e-4 then
+            local x0, y0, x1, y1 = a.x, ay, b.x, by
+            if y0 > y1 then
+                x0, y0, x1, y1 = x1, y1, x0, y0
+                dy = -dy
+            end
+            eCount = eCount + 1
+            local dxdy = (x1 - x0) / dy
+            aaEY0[eCount] = y0
+            aaEY1[eCount] = y1
+            aaEX0[eCount] = x0
+            aaEDxDy[eCount] = dxdy
+            aaEAbs[eCount] = math.abs(dxdy)
+            aaEMinX[eCount] = x0 < x1 and x0 or x1
+            aaEMaxX[eCount] = x0 > x1 and x0 or x1
+        end
+        j = i
+    end
+    local spanY = maxY - minY
+    if eCount < 2 or spanY < 0.75 then return end
+
+    local step = spanY > 180.0 and (spanY / 180.0) or (spanY < 2.0 and (spanY * 0.5) or 1.0)
+    local colSolid = abgrKeepRgb(rgb, baseAlpha)
+    local colZero  = abgrKeepRgb(rgb, 0.0)
+    local useMulti = (ImGui.ImDrawListAddRectFilledMultiColor ~= nil)
+    local useRect  = (ImGui.ImDrawListAddRectFilled ~= nil)
+    local track = Perf.enabled
+    local emitted = 0
+
+    local y0 = minY
+    while y0 < maxY - 1e-4 do
+        local y1 = y0 + step
+        if y1 > maxY then y1 = maxY end
+        local rowH = y1 - y0
+        local ym = (y0 + y1) * 0.5
+        local count = 0
+        for e = 1, eCount do
+            local ey0, ey1 = aaEY0[e], aaEY1[e]
+            if ey0 <= ym and ey1 > ym then
+                local x = aaEX0[e] + (ym - ey0) * aaEDxDy[e]
+                local hw = aaEAbs[e] * rowH * 0.5
+                if hw < 0.5 then hw = 0.5 end
+                local lo = x - hw
+                local hi = x + hw
+                local eMin = aaEMinX[e] - 0.5
+                local eMax = aaEMaxX[e] + 0.5
+                if lo < eMin then lo = eMin end
+                if hi > eMax then hi = eMax end
+                count = count + 1
+                aaIx[count] = x
+                aaIl[count] = lo
+                aaIr[count] = hi
+            end
+        end
+        if count >= 2 then
+            for a = 2, count do
+                local kx, kl, kr = aaIx[a], aaIl[a], aaIr[a]
+                local b = a - 1
+                while b >= 1 and aaIx[b] > kx do
+                    aaIx[b + 1] = aaIx[b]
+                    aaIl[b + 1] = aaIl[b]
+                    aaIr[b + 1] = aaIr[b]
+                    b = b - 1
+                end
+                aaIx[b + 1] = kx
+                aaIl[b + 1] = kl
+                aaIr[b + 1] = kr
+            end
+            for k = 1, count - 1, 2 do
+                local xL, l0, l1 = aaIx[k], aaIl[k], aaIr[k]
+                local xR, r0, r1 = aaIx[k + 1], aaIl[k + 1], aaIr[k + 1]
+                if k > 1 then
+                    local midPrev = (aaIx[k - 1] + xL) * 0.5
+                    if l0 < midPrev then l0 = midPrev end
+                end
+                if k + 2 <= count then
+                    local midNext = (xR + aaIx[k + 2]) * 0.5
+                    if r1 > midNext then r1 = midNext end
+                end
+                if useMulti and useRect then
+                    if l1 < r0 then
+                        if l1 - l0 > 0.05 then
+                            ImGui.ImDrawListAddRectFilledMultiColor(list, l0, y0, l1, y1, colZero, colSolid, colSolid, colZero)
+                            if track then emitted = emitted + 1 end
+                        end
+                        if r0 - l1 > 0.05 then
+                            ImGui.ImDrawListAddRectFilled(list, l1, y0, r0, y1, colSolid, 0.0)
+                            if track then emitted = emitted + 1 end
+                        end
+                        if r1 - r0 > 0.05 then
+                            ImGui.ImDrawListAddRectFilledMultiColor(list, r0, y0, r1, y1, colSolid, colZero, colZero, colSolid)
+                            if track then emitted = emitted + 1 end
+                        end
+                    else
+                        local xMid = (xL + xR) * 0.5
+                        local wSum = math.max(1.0, (l1 - l0) + (r1 - r0))
+                        local cov = clamp((xR - xL) / (0.5 * wSum), 0.0, 1.0)
+                        local peakA = baseAlpha * cov
+                        if peakA > 0.004 then
+                            local colPeak = abgrKeepRgb(rgb, peakA)
+                            if xMid - l0 > 0.05 then
+                                ImGui.ImDrawListAddRectFilledMultiColor(list, l0, y0, xMid, y1, colZero, colPeak, colPeak, colZero)
+                                if track then emitted = emitted + 1 end
+                            end
+                            if r1 - xMid > 0.05 then
+                                ImGui.ImDrawListAddRectFilledMultiColor(list, xMid, y0, r1, y1, colPeak, colZero, colZero, colPeak)
+                                if track then emitted = emitted + 1 end
+                            end
+                        end
+                    end
+                elseif xR - xL > 0.4 then
+                    if useRect then
+                        ImGui.ImDrawListAddRectFilled(list, xL, y0, xR, y1, colSolid, 0.0)
+                    else
+                        ImGui.ImDrawListAddLine(list, xL, ym, xR, ym, colSolid, rowH)
+                    end
+                    if track then emitted = emitted + 1 end
+                end
+            end
+        end
+        y0 = y1
+    end
+    if track and emitted > 0 then
+        Perf.curDrawOps = Perf.curDrawOps + emitted
+    end
+end
 
 -- Scanline-fills concave or convex 2D polygons with 2.6px overlapping row spans (step 2.0px)
 -- to avoid ImGui's 0.5px AA edge inset and internal triangulation seams.
@@ -531,6 +685,7 @@ end
 local chevPoseMain = { x = 0, y = 0, z = 0, tx = 0, ty = 1, tz = 0, s = 0, idx = 1 }
 local chevProjPt   = { x = 0, y = 0, z = 0 }
 local chevFillRgb  = { 0, 0, 0 }
+local chevRidgeRgb = { 0, 0, 0 }
 -- Closed 6-vertex perimeter ordered { FL, FT, FR, BR, BT, BL } so edges 1..2 are the leading V.
 local chevPoly = {
     { x = 0, y = 0 }, { x = 0, y = 0 }, { x = 0, y = 0 },
@@ -579,16 +734,6 @@ local function drawGroundChevron(list, view, geom, style)
     if not (xFT and xFL and xFR and xBT and xBL and xBR) then return end
     if not (okFT or okFL or okFR or okBT or okBL or okBR) then return end
 
-    chevFillRgb[1] = rgb[1] + (255 - rgb[1]) * 0.10
-    chevFillRgb[2] = rgb[2] + (255 - rgb[2]) * 0.10
-    chevFillRgb[3] = rgb[3] + (255 - rgb[3]) * 0.10
-    local fillCol = abgr(chevFillRgb, alpha * 0.30)
-    if fillCol ~= 0 then
-        ImGui.ImDrawListAddQuadFilled(list, xFT, yFT, xFL, yFL, xBL, yBL, xBT, yBT, fillCol)
-        ImGui.ImDrawListAddQuadFilled(list, xFT, yFT, xFR, yFR, xBR, yBR, xBT, yBT, fillCol)
-        if Perf.enabled then Perf.curDrawOps = Perf.curDrawOps + 2 end
-    end
-
     chevPoly[1].x, chevPoly[1].y = xFL, yFL
     chevPoly[2].x, chevPoly[2].y = xFT, yFT
     chevPoly[3].x, chevPoly[3].y = xFR, yFR
@@ -596,18 +741,38 @@ local function drawGroundChevron(list, view, geom, style)
     chevPoly[5].x, chevPoly[5].y = xBT, yBT
     chevPoly[6].x, chevPoly[6].y = xBL, yBL
 
-    local distScale = clamp(22.0 / math.max(6.0, dFT), 0.72, 1.50)
-    local bloomCol = abgr(rgb, alpha * 0.18)
-    local rimCol   = abgr(rgb, alpha * 0.62)
-    local ridgeCol = abgr(coreRgb, alpha * 0.96)
-    if bloomCol ~= 0 then
-        strokeClosedPolyMitered(list, chevPoly, bloomCol, 3.6 * distScale, true)
+    local fillLum = style.fillLum == nil and 0.60 or style.fillLum
+    if fillLum > 0.005 then
+        local fillOver = fillLum > 1.0 and clamp((fillLum - 1.0) / 0.60, 0.0, 1.0) or 0.0
+        local fillLift = 0.10 + fillOver * 0.42
+        chevFillRgb[1] = rgb[1] + (255 - rgb[1]) * fillLift
+        chevFillRgb[2] = rgb[2] + (255 - rgb[2]) * fillLift
+        chevFillRgb[3] = rgb[3] + (255 - rgb[3]) * fillLift
+        local fillA = clamp(alpha * (0.60 * math.min(fillLum, 1.0) + fillOver * 0.32), 0.0, 0.94)
+        fillPolygonAA(list, chevPoly, chevFillRgb, fillA)
     end
-    if rimCol ~= 0 then
-        strokeClosedPolyMitered(list, chevPoly, rimCol, 1.25 * distScale, false)
-    end
-    if ridgeCol ~= 0 then
-        strokeClosedPolyMitered(list, chevPoly, ridgeCol, 1.85 * distScale, false, 2)
+
+    local outLum = style.outlineLum == nil and 1.00 or style.outlineLum
+    if outLum > 0.005 then
+        local outOver = outLum > 1.0 and clamp((outLum - 1.0) / 0.60, 0.0, 1.0) or 0.0
+        local outScale = math.min(outLum, 1.0) + outOver * 0.25
+        local distScale = clamp(22.0 / math.max(6.0, dFT), 0.72, 1.50)
+        local bloomCol = abgr(rgb, alpha * 0.18 * outScale)
+        local rimCol   = abgr(rgb, alpha * 0.62 * outScale)
+        local ridgeLift = outOver * 0.45
+        chevRidgeRgb[1] = coreRgb[1] + (255 - coreRgb[1]) * ridgeLift
+        chevRidgeRgb[2] = coreRgb[2] + (255 - coreRgb[2]) * ridgeLift
+        chevRidgeRgb[3] = coreRgb[3] + (255 - coreRgb[3]) * ridgeLift
+        local ridgeCol = abgr(chevRidgeRgb, alpha * 0.96 * outScale)
+        if bloomCol ~= 0 then
+            strokeClosedPolyMitered(list, chevPoly, bloomCol, 3.6 * distScale, true)
+        end
+        if rimCol ~= 0 then
+            strokeClosedPolyMitered(list, chevPoly, rimCol, 1.25 * distScale, false)
+        end
+        if ridgeCol ~= 0 then
+            strokeClosedPolyMitered(list, chevPoly, ridgeCol, 1.85 * distScale, false, 2)
+        end
     end
 end
 
@@ -620,11 +785,12 @@ local CHEV_OFF_CHAIN_WLK = { -1.4, 0.5 }
 local chevOffSBend = { 0, 0, 0, 0, 0 }
 local chevCoreRgb = { 0, 0, 0 }
 
-local function drawTurnChevronsAt(list, view, m, baseA, isChained, isDriving, iconScale, urg, tNow, samples, occMap, cfg)
+local function drawTurnChevronsAt(list, view, m, baseA, isChained, isDriving, iconScale, urg, tNow, samples, occMap, cfg, playerPos)
     if iconScale <= 0.02 then return end
     local halfW = (isDriving and 1.45 or 0.44) * iconScale * (isChained and 0.78 or 1.0)
     local sweep = (isDriving and 1.95 or 0.60) * iconScale * (isChained and 0.78 or 1.0)
     local depth = (isDriving and 0.72 or 0.22) * iconScale * (isChained and 0.78 or 1.0)
+    local tailSpan = sweep + depth * 0.45
 
     local offsets, count
     if isChained then
@@ -645,13 +811,21 @@ local function drawTurnChevronsAt(list, view, m, baseA, isChained, isDriving, ic
         count = 4
     end
 
-    local minS = isDriving and 2.5 or 0.85
-    local cascadeHz = (isDriving and 1.85 or 1.45) + 3.4 * urg
-    local wavePos = (tNow * cascadeHz) % 1.0
+    -- Fade chevrons out before their swept-back wing tips reach the front bumper / feet.
+    local bumpClear = isDriving and 2.8 or 0.55
+    local fadeBand  = isDriving and 2.0 or 0.60
+    local profile = isDriving and cfg.driving or cfg.walking
+    local strobe = (profile and profile.chevronStrobe == true)
+    local wavePos = 0.0
+    if strobe then
+        local cascadeHz = (isDriving and 1.85 or 1.45) + 3.4 * urg
+        wavePos = (tNow * cascadeHz) % 1.0
+    end
 
     for k = 1, count do
         local targetS = m.s + offsets[k]
-        if targetS >= minS then
+        local rearEdgeS = targetS - tailSpan
+        if rearEdgeS > bumpClear then
             local pose = samples and sampleSplinePoseInto(chevPoseMain, samples, targetS, isDriving) or nil
             if not pose and k == math.min(3, count) then
                 chevPoseMain.x = m.pos.x
@@ -665,20 +839,35 @@ local function drawTurnChevronsAt(list, view, m, baseA, isChained, isDriving, ic
                 pose = chevPoseMain
             end
             if pose then
-                local occMult = evalPointOccMult(pose.s, pose.idx, occMap, cfg)
-                if occMult > 0.01 then
-                    local slot = (count > 1) and ((k - 1) / (count - 1)) or 0.5
-                    local dWave = math.abs(wavePos - slot)
-                    if dWave > 0.5 then dWave = 1.0 - dWave end
-                    local crest = math.exp(-((dWave / (0.22 + 0.06 * urg)) ^ 2))
-                    local waveA = (0.52 + (0.48 + 0.14 * urg) * crest)
-                    local chevA = clamp(baseA * waveA * occMult, 0.0, 1.0)
-                    chevronGeom.pose = pose
-                    chevronGeom.halfW = halfW
-                    chevronGeom.sweepBack = sweep
-                    chevronGeom.bandDepth = depth
-                    chevronStyle.alpha = chevA
-                    drawGroundChevron(list, view, chevronGeom, chevronStyle)
+                local clearDist = rearEdgeS
+                if playerPos then
+                    local rx = (pose.x - pose.tx * tailSpan) - playerPos.x
+                    local ry = (pose.y - pose.ty * tailSpan) - playerPos.y
+                    local dRear = math.sqrt(rx * rx + ry * ry)
+                    if dRear < clearDist then clearDist = dRear end
+                end
+                local nearA = smoothstep(bumpClear, bumpClear + fadeBand, clearDist)
+                if nearA > 0.01 then
+                    local occCenter = evalPointOccMult(pose.s, pose.idx, occMap, cfg)
+                    local occRear   = evalPointOccMult(rearEdgeS, nil, occMap, cfg)
+                    local occMult   = occCenter < occRear and occCenter or occRear
+                    if occMult > 0.01 then
+                        local waveA = 1.0
+                        if strobe then
+                            local slot = (count > 1) and ((k - 1) / (count - 1)) or 0.5
+                            local dWave = math.abs(wavePos - slot)
+                            if dWave > 0.5 then dWave = 1.0 - dWave end
+                            local crest = math.exp(-((dWave / (0.22 + 0.06 * urg)) ^ 2))
+                            waveA = (0.52 + (0.48 + 0.14 * urg) * crest)
+                        end
+                        local chevA = clamp(baseA * nearA * waveA * occMult, 0.0, 1.0)
+                        chevronGeom.pose = pose
+                        chevronGeom.halfW = halfW
+                        chevronGeom.sweepBack = sweep
+                        chevronGeom.bandDepth = depth
+                        chevronStyle.alpha = chevA
+                        drawGroundChevron(list, view, chevronGeom, chevronStyle)
+                    end
                 end
             end
         end
@@ -706,9 +895,12 @@ local function drawGroundChevronCallout(list, view, maneuver, rgb, effAlpha, opt
     chevCoreRgb[3] = rgb[3] + (255 - rgb[3]) * 0.16
     local urg = clamp(urgency or 0.0, 0.0, 1.0)
     local tNow = timeSec or 0.0
+    local strobe = (profile.chevronStrobe == true)
     chevronGeom.zLift = zLift
     chevronStyle.rgb = rgb
     chevronStyle.coreRgb = chevCoreRgb
+    chevronStyle.fillLum = clamp(profile.chevronFillLuminosity == nil and 0.60 or profile.chevronFillLuminosity, 0.0, 1.60)
+    chevronStyle.outlineLum = clamp(profile.chevronOutlineLuminosity == nil and 1.00 or profile.chevronOutlineLuminosity, 0.0, 1.60)
 
     if maneuver.kind == "dest" then
         if iconScale > 0.02 then
@@ -757,32 +949,45 @@ local function drawGroundChevronCallout(list, view, maneuver, rgb, effAlpha, opt
                 local fx, fy = maneuver.tx or 0.0, maneuver.ty or 1.0
                 local fl = math.sqrt(fx * fx + fy * fy)
                 if fl < 1e-4 then fx, fy = 0.0, 1.0 else fx, fy = fx / fl, fy / fl end
-                local wave = (tNow * 1.9) % 1.0
+                local tailSpan = sweep + depth * 0.45
+                local bumpClear = isDriving and 2.8 or 0.55
+                local fadeBand  = isDriving and 2.0 or 0.60
+                local wave = strobe and ((tNow * 1.9) % 1.0) or 0.0
                 for k = 0, 2 do
                     local off = (k - 1.2) * step
-                    local pose = {
-                        x = maneuver.pos.x + fx * off,
-                        y = maneuver.pos.y + fy * off,
-                        z = maneuver.pos.z,
-                        tx = fx, ty = fy,
-                    }
-                    local slot = k / 2.0
-                    local dW = math.abs(wave - slot)
-                    if dW > 0.5 then dW = 1.0 - dW end
-                    local crest = math.exp(-((dW / 0.26) ^ 2))
-                    chevronGeom.pose = pose
-                    chevronGeom.halfW = halfW
-                    chevronGeom.sweepBack = sweep
-                    chevronGeom.bandDepth = depth
-                    chevronStyle.alpha = a * (0.48 + 0.52 * crest)
-                    drawGroundChevron(list, view, chevronGeom, chevronStyle)
+                    local rearEdgeS = (maneuver.s + off) - tailSpan
+                    if rearEdgeS > bumpClear then
+                        local pose = {
+                            x = maneuver.pos.x + fx * off,
+                            y = maneuver.pos.y + fy * off,
+                            z = maneuver.pos.z,
+                            tx = fx, ty = fy,
+                        }
+                        local nearA = smoothstep(bumpClear, bumpClear + fadeBand, rearEdgeS)
+                        local chevA = a * nearA
+                        if strobe then
+                            local slot = k / 2.0
+                            local dW = math.abs(wave - slot)
+                            if dW > 0.5 then dW = 1.0 - dW end
+                            local crest = math.exp(-((dW / 0.26) ^ 2))
+                            chevA = chevA * (0.48 + 0.52 * crest)
+                        end
+                        if chevA > 0.015 then
+                            chevronGeom.pose = pose
+                            chevronGeom.halfW = halfW
+                            chevronGeom.sweepBack = sweep
+                            chevronGeom.bandDepth = depth
+                            chevronStyle.alpha = chevA
+                            drawGroundChevron(list, view, chevronGeom, chevronStyle)
+                        end
+                    end
                 end
             end
         end
     else
-        drawTurnChevronsAt(list, view, maneuver, effAlpha, false, isDriving, iconScale, urg, tNow, samples, occMap, cfg)
+        drawTurnChevronsAt(list, view, maneuver, effAlpha, false, isDriving, iconScale, urg, tNow, samples, occMap, cfg, playerPos)
         if isDriving and cfg.driving.showChainedHint and chainedNext and chainedNext.kind == "turn" then
-            drawTurnChevronsAt(list, view, chainedNext, effAlpha * 0.55, true, isDriving, iconScale, urg, tNow, samples, occMap, cfg)
+            drawTurnChevronsAt(list, view, chainedNext, effAlpha * 0.55, true, isDriving, iconScale, urg, tNow, samples, occMap, cfg, playerPos)
         end
     end
 
@@ -949,15 +1154,6 @@ function Callouts.drawTurnCallout(list, view, maneuver, opts)
         if effAlpha <= 0.01 then return end
         drawGroundChevronCallout(list, view, maneuver, drawRgb, effAlpha, opts)
     end
-end
-
--- Preserves RGB at alpha == 0 so bilinear gradients fade in alpha instead of toward black.
-local function abgrKeepRgb(rgb, alpha01)
-    local a = math.floor(clamp(alpha01, 0.0, 1.0) * 255.0 + 0.5)
-    local r = clamp(math.floor(rgb[1] + 0.5), 0, 255)
-    local g = clamp(math.floor(rgb[2] + 0.5), 0, 255)
-    local b = clamp(math.floor(rgb[3] + 0.5), 0, 255)
-    return a * 0x1000000 + b * 0x10000 + g * 0x100 + r
 end
 
 local washXs, washYs = {}, {}

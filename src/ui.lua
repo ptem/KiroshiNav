@@ -981,6 +981,7 @@ local function drawModeCalloutsTab(tagId, prof, defProf, isDriving)
         local iconResetKeys = {
             "showCallout", "calloutStyle", "calloutHeight", "calloutIconScale", "calloutTextScale",
             "calloutLuminosity", "calloutPulseLuminosity", "calloutPulseDecay",
+            "chevronStrobe", "chevronFillLuminosity", "chevronOutlineLuminosity",
             "showDestinationCallout", "destinationRadius",
         }
         if sectionHeader("Turn & Destination Icons:", tagId .. "_tag", prof, defProf, iconResetKeys,
@@ -1006,6 +1007,18 @@ local function drawModeCalloutsTab(tagId, prof, defProf, isDriving)
                 v, c = ImGui.SliderFloat("Height (m)##" .. tagId, prof.calloutHeight, hLo, hHi, "%.2f")
                 if c then prof.calloutHeight = v; changed = true end
                 tip("Height in meters above the ground for the floating turn icon.", defProf.calloutHeight, "m")
+            else
+                v, c = ImGui.Checkbox("Chevron Strobe##" .. tagId, prof.chevronStrobe == true)
+                if c then prof.chevronStrobe = v; changed = true end
+                tip("Animate a cascading brightness wave forward along the ground chevrons.", defProf.chevronStrobe)
+
+                v, c = ImGui.SliderFloat("Fill Luminosity##chev_fill_" .. tagId, prof.chevronFillLuminosity, 0.0, 1.60, "%.2f")
+                if c then prof.chevronFillLuminosity = v; changed = true end
+                tip("Brightness of the chevron interior fill. 0.00 hides the fill.", defProf.chevronFillLuminosity)
+
+                v, c = ImGui.SliderFloat("Outline Luminosity##chev_out_" .. tagId, prof.chevronOutlineLuminosity, 0.0, 1.60, "%.2f")
+                if c then prof.chevronOutlineLuminosity = v; changed = true end
+                tip("Brightness of the chevron outline and edge glow. 0.00 shows only the filled shape.", defProf.chevronOutlineLuminosity)
             end
 
             v, c = ImGui.SliderFloat("Icon Scale##" .. tagId, prof.calloutIconScale, 0.0, 3.0, "%.2fx")
@@ -1225,7 +1238,7 @@ local function drawOcclusionTab(cfg, DEF)
 
     v, c = ImGui.Checkbox("Include Vehicles & Dynamic Props", cfg.occlusionDynamic)
     if c then cfg.occlusionDynamic = v; changed = true end
-    tip("Also occlude ground beams and chevrons behind traffic and movable props (up to 90m driving, 32m walking). Floating turn icons are not occluded.", DEF.occlusionDynamic)
+    tip("Also occlude ground beams and chevrons behind traffic, movable props, and your own vehicle in 3rd-person (up to 90m driving, 32m walking). Floating turn icons are not occluded.", DEF.occlusionDynamic)
 
     v, c = ImGui.SliderFloat("Occlusion Margin (m)", cfg.occlusionMargin == nil and 0.0 or cfg.occlusionMargin, 0.0, 1.50, "%.2f")
     if c then cfg.occlusionMargin = v; changed = true end

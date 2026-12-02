@@ -665,13 +665,14 @@ do
     print("[PASS] walking occlusion uses stride 2 (" .. staticRays .. " static / " .. totalRays .. " total rays for 40 samples)")
 end
 
--- 11. Ground turn chevrons on a tight 90-deg corner near samples[1].s: symmetric non-inverted wings, mitered strokes.
+-- 11. Ground turn chevrons on a tight 90-deg corner: symmetric non-inverted wings, mitered strokes,
+-- rear-wing bumper clearance fade, uniform non-strobe default, and fill/outline controls.
 do
-    mockQuestMappin.pos = { x = 80.0, y = 13.0, z = 0.0 }
+    mockQuestMappin.pos = { x = 80.0, y = 24.0, z = 0.0 }
     mockMMCC.questPoints = {
         { x = 0.0, y = 0.0, z = 0.0 },
-        { x = 0.0, y = 13.0, z = 0.0 },
-        { x = 80.0, y = 13.0, z = 0.0 },
+        { x = 0.0, y = 24.0, z = 0.0 },
+        { x = 80.0, y = 24.0, z = 0.0 },
     }
     local cornerRoute = Route.sync(cfg, { x = 0.0, y = 0.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
     assert(cornerRoute and #cornerRoute.samples > 10, "tight corner route build failed")
@@ -683,6 +684,8 @@ do
     assert(turnM, "expected a turn maneuver on tight 90-deg corner")
 
     local quads = {}
+    local fillRects = {}
+    local multiRects = {}
     local lineCalls = 0
     local origImGui = ImGui
     ImGui = {
@@ -692,7 +695,12 @@ do
         ImDrawListAddLine = function()
             lineCalls = lineCalls + 1
         end,
-        ImDrawListAddRectFilled = function() end,
+        ImDrawListAddRectFilled = function(_, x0, y0, x1, y1, col)
+            fillRects[#fillRects + 1] = { x0, y0, x1, y1, col }
+        end,
+        ImDrawListAddRectFilledMultiColor = function(_, x0, y0, x1, y1, cUL, cUR, cBR, cBL)
+            multiRects[#multiRects + 1] = { x0, y0, x1, y1, cUL, cUR, cBR, cBL }
+        end,
         ImDrawListAddText = function() end,
         CalcTextSize = function() return 24, 14 end,
     }
@@ -701,10 +709,11 @@ do
     chevCfg.driving.calloutStyle = "ground"
     chevCfg.driving.calloutIconScale = 1.0
     chevCfg.driving.calloutTextScale = 0.0
+    assert(chevCfg.driving.chevronStrobe == false, "chevronStrobe must default to false")
 
     -- Top-down camera directly above the corner looking straight down (-Z) so screen areas reflect true road symmetry.
     local topView = {
-        origin = { x = 4.0, y = 10.0, z = 45.0 },
+        origin = { x = 4.0, y = 18.0, z = 45.0 },
         right = { x = 1.0, y = 0.0, z = 0.0 },
         up = { x = 0.0, y = 1.0, z = 0.0 },
         forward = { x = 0.0, y = 0.0, z = -1.0 },
@@ -715,40 +724,164 @@ do
         h = 1080,
     }
 
-    Callouts.drawTurnCallout({}, topView, turnM, {
-        rgb = { 255, 204, 42 },
-        alpha = 0.9,
-        isDriving = true,
-        playerPos = { x = 0.0, y = 0.0, z = 0.0 },
-        cfg = chevCfg,
-        samples = cornerRoute.samples,
-        timeSec = 1.0,
-        urgency = 0.6,
-    })
+    local function drawChev(tSec, pPos, mOverride)
+        quads, fillRects, multiRects, lineCalls = {}, {}, {}, 0
+        Callouts.drawTurnCallout({}, topView, mOverride or turnM, {
+            rgb = { 255, 204, 42 },
+            alpha = 0.9,
+            isDriving = true,
+            playerPos = pPos or { x = 0.0, y = 0.0, z = 0.0 },
+            cfg = chevCfg,
+            samples = cornerRoute.samples,
+            timeSec = tSec,
+            urgency = 0.6,
+        })
+    end
 
-    ImGui = origImGui
-
-    -- Each chevron emits 2 fill quads + 6 bloom + 6 rim + 2 leading ridge = 16 quads and 0 unmitered AddLine calls.
+    drawChev(1.0)
+    -- Seamless AA scanline fill emits AddRectFilled + AddRectFilledMultiColor (0 seam quads);
+    -- mitered outline emits 6 bloom + 6 rim + 2 leading ridge = 14 quads per chevron and 0 AddLine calls.
     assert(lineCalls == 0, "ground chevrons should use mitered quads instead of unmitered AddLine, got " .. tostring(lineCalls))
-    assert(#quads >= 48 and (#quads % 16) == 0, "expected >= 3 chevrons (16 quads each), got " .. tostring(#quads))
+    assert(#fillRects > 0 and #multiRects > 0, "expected seamless AA scanline fill rects for ground chevrons")
+    assert(#quads >= 42 and (#quads % 14) == 0, "expected >= 3 chevrons (14 outline quads each), got " .. tostring(#quads))
 
     local function quadArea(q)
         local x1, y1, x2, y2, x3, y3, x4, y4 = q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8]
         local a1 = (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1)
         local a2 = (x3 - x1) * (y4 - y1) - (y3 - y1) * (x4 - x1)
         -- Both triangles of a convex non-bowtie quad must share the same sign.
-        assert(a1 * a2 > 0.0, string.format("bowtie/inverted chevron wing quad detected (a1=%.2f, a2=%.2f)", a1, a2))
+        assert(a1 * a2 > 0.0, string.format("bowtie/inverted chevron stroke quad detected (a1=%.2f, a2=%.2f)", a1, a2))
         return math.abs(a1 + a2) * 0.5
     end
 
-    local chevCount = #quads / 16
+    local chevCount = #quads / 14
+    -- Check the 3 far chevrons (all fully past bumpClear + fadeBand = 4.8m) share uniform color/alpha when strobe is off.
+    local lastRidgeCol = quads[#quads - 1][9]
     for c = 0, chevCount - 1 do
-        local leftArea = quadArea(quads[c * 16 + 1])
-        local rightArea = quadArea(quads[c * 16 + 2])
+        -- Leading-V ridge quads (indices 13 and 14 of each chevron's 14 outline quads) represent left and right wings.
+        local leftArea = quadArea(quads[c * 14 + 13])
+        local rightArea = quadArea(quads[c * 14 + 14])
         local ratio = math.max(leftArea, rightArea) / math.max(1e-4, math.min(leftArea, rightArea))
         assert(ratio < 1.15, string.format("chevron %d wings pinched/asymmetric (left=%.1f right=%.1f ratio=%.2f)", c + 1, leftArea, rightArea, ratio))
+        if c >= chevCount - 3 then
+            assert(quads[c * 14 + 13][9] == lastRidgeCol, "chevron strobe off must keep uniform alpha across clear chevrons")
+        end
     end
-    print("[PASS] ground chevrons on tight 90-deg corner keep symmetric non-bowtie wings and mitered strokes (" .. chevCount .. " chevrons)")
+
+    -- Moving car right up to the turn (y=11m -> m.s=13m; offsets -17 and -9.2 sit behind/on hood)
+    -- must cull both hood-overlapping chevrons while keeping the 2 clear chevrons ahead.
+    local closeRoute = Route.sync(cfg, { x = 0.0, y = 11.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    local closeM = nil
+    for _, m in ipairs(closeRoute.maneuvers) do
+        if m.kind == "turn" then closeM = m; break end
+    end
+    assert(closeM, "expected close turn maneuver")
+    quads, fillRects, multiRects, lineCalls = {}, {}, {}, 0
+    Callouts.drawTurnCallout({}, topView, closeM, {
+        rgb = { 255, 204, 42 }, alpha = 0.9, isDriving = true,
+        playerPos = { x = 0.0, y = 11.0, z = 0.0 }, cfg = chevCfg,
+        samples = closeRoute.samples, timeSec = 1.0, urgency = 0.6,
+    })
+    assert((#quads / 14) == 2, "expected hood-overlapping chevrons culled when rear wings reach bumper, got " .. tostring(#quads / 14))
+
+    -- Strobe enabled varies chevron alpha across slots.
+    chevCfg.driving.chevronStrobe = true
+    drawChev(1.0)
+    local distinctCols = {}
+    for c = 0, (#quads / 14) - 1 do distinctCols[quads[c * 14 + 13][9]] = true end
+    local nDistinct = 0
+    for _ in pairs(distinctCols) do nDistinct = nDistinct + 1 end
+    assert(nDistinct >= 2, "chevron strobe on should vary brightness across chevrons")
+
+    -- Outline luminosity = 0.0 disables all outline quads while keeping the seamless filled shape.
+    chevCfg.driving.chevronStrobe = false
+    chevCfg.driving.chevronOutlineLuminosity = 0.0
+    drawChev(1.0)
+    assert(#quads == 0, "chevronOutlineLuminosity=0 must emit 0 outline quads, got " .. tostring(#quads))
+    assert(#fillRects > 0 and #multiRects > 0, "chevronOutlineLuminosity=0 must still draw filled chevron shapes")
+
+    -- Fill luminosity = 0.0 disables fill rects while keeping mitered outline quads.
+    chevCfg.driving.chevronOutlineLuminosity = 1.0
+    chevCfg.driving.chevronFillLuminosity = 0.0
+    drawChev(1.0)
+    assert(#fillRects == 0 and #multiRects == 0, "chevronFillLuminosity=0 must emit 0 fill rects")
+    assert(#quads == chevCount * 14, "chevronFillLuminosity=0 must still draw outline quads")
+
+    ImGui = origImGui
+    print("[PASS] ground chevrons keep seamless fill, rear-wing bumper clearance, non-strobe default, and fill/outline controls (" .. chevCount .. " chevrons)")
+end
+
+-- 12. 3rd-person driving self-vehicle occlusion vs 1st-person cockpit self-exclusion.
+do
+    local origRay = mockSpatialQueries.SyncRaycastByCollisionGroup
+    -- Simulate V's own car hull around playerPos (0, 0, 0): hood/body z<=1.05 for y in [-2.2, 2.4], cabin roof z<=1.45 for y in [-1.4, 0.7].
+    local function rayHitsBox(from, to, x0, x1, y0, y1, z0, z1)
+        local dx, dy, dz = to.x - from.x, to.y - from.y, to.z - from.z
+        local tMin, tMax = 0.0, 1.0
+        local function slab(f, d, lo, hi)
+            if math.abs(d) < 1e-6 then
+                return f >= lo and f <= hi
+            end
+            local t1, t2 = (lo - f) / d, (hi - f) / d
+            if t1 > t2 then t1, t2 = t2, t1 end
+            if t1 > tMin then tMin = t1 end
+            if t2 < tMax then tMax = t2 end
+            return tMin <= tMax
+        end
+        return slab(from.x, dx, x0, x1)
+            and slab(from.y, dy, y0, y1)
+            and slab(from.z, dz, z0, z1)
+    end
+    local function rayHitsOwnCar(from, to)
+        return rayHitsBox(from, to, -1.0, 1.0, -2.2, 2.4, 0.1, 1.05)
+            or rayHitsBox(from, to, -0.9, 0.9, -1.4, 0.7, 0.9, 1.45)
+    end
+
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Vehicle" and rayHitsOwnCar(from, to) then
+            return true, nil
+        end
+        return false, nil
+    end
+
+    local samples = {}
+    for i = 0, 20 do
+        local y = -2.0 + i * 1.0
+        samples[#samples + 1] = { x = 0.0, y = y, z = 0.0, s = y }
+    end
+    local occCfg = Config.deepCopy(cfg)
+    occCfg.occlusionMode = "ghost"
+    occCfg.occlusionDynamic = true
+    occCfg.driving.coreLuminosity = 0.8
+    local st = { isDriving = true, horizon = 30.0, playerPos = { x = 0.0, y = 0.0, z = 0.0 }, forward2D = { x = 0.0, y = 1.0 } }
+    local pulse = { active = true, reach = 30.0 }
+
+    -- 1st-person camera inside cabin (dist ~0.55m <= 2.4m): selfRadius=3.25 must keep road ahead unoccluded.
+    local fppView = {
+        origin = { x = 0.0, y = 0.0, z = 1.3 },
+        forward = { x = 0.0, y = 0.98, z = -0.20 },
+        right = { x = 1.0, y = 0.0, z = 0.0 },
+        up = { x = 0.0, y = 0.20, z = 0.98 },
+        tanHalfFov = 0.577, aspect = 16 / 9, w = 1920, h = 1080,
+    }
+    local fppOcc = World.computeRouteOcclusion(fppView, { samples = samples }, st, pulse, occCfg)
+    assert(fppOcc[12] ~= true and fppOcc[18] ~= true, "1st-person driving must not self-occlude road ahead through windshield")
+
+    -- 3rd-person camera behind/above car (dist > 5.5m > 2.4m): selfRadius=0 allows car hull to occlude road hidden behind hood/roof.
+    local tppView = {
+        origin = { x = 0.0, y = -5.5, z = 2.2 },
+        forward = { x = 0.0, y = 0.96, z = -0.28 },
+        right = { x = 1.0, y = 0.0, z = 0.0 },
+        up = { x = 0.0, y = 0.28, z = 0.96 },
+        tanHalfFov = 0.577, aspect = 16 / 9, w = 1920, h = 1080,
+    }
+    local tppOcc = World.computeRouteOcclusion(tppView, { samples = samples }, st, pulse, occCfg)
+    -- Sample 5 is y=2.0m (directly under/behind hood); sample 19 is y=16.0m (well past hood).
+    assert(tppOcc[5] == true, "3rd-person driving should occlude road sample hidden behind own car hood")
+    assert(tppOcc[19] ~= true, "3rd-person driving should keep clear road ahead of hood unoccluded")
+
+    mockSpatialQueries.SyncRaycastByCollisionGroup = origRay
+    print("[PASS] 3rd-person driving occludes behind own vehicle hull while 1st-person preserves self-exclusion")
 end
 
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")

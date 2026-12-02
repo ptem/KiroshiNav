@@ -469,7 +469,7 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     local stride = 2
 
     local maxFar = Config.maxFarFade(prof, isDriving)
-    local minCheckS = -2.0
+    local minCheckS = isDriving and -3.5 or -2.0
     local maxCheckS = math_max(state.horizon or 0.0, maxFar) + 30.0
     if pulse and pulse.active then
         maxCheckS = math_max(maxCheckS, (pulse.reach or 0.0) + 5.0)
@@ -482,12 +482,14 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
         local padBefore = isDriving and 26.0 or 8.0
         local padAfter = isDriving and 16.0 or 6.0
         local endS = (state.chainedManeuver and state.chainedManeuver.s) or m.s
-        minCheckS = math_max(-2.0, m.s - padBefore)
+        minCheckS = math_max(minCheckS, m.s - padBefore)
         maxCheckS = math_min(maxCheckS, endS + padAfter)
     end
 
+    local camOrigin = view.origin
     local dynOpts = nil
     if cfg.occlusionDynamic == true then
+        local selfRad = isDriving and 3.25 or 0.85
         if state and state.playerPos then
             local fx = (state.forward2D and state.forward2D.x) or 0.0
             local fy = (state.forward2D and state.forward2D.y) or 0.0
@@ -496,11 +498,22 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
             occSelfCenter.y = state.playerPos.y + fy * fwdBias
             occSelfCenter.z = state.playerPos.z + (isDriving and 0.75 or 0.90)
             occDynOpts.selfCenter = occSelfCenter
+            -- In 3rd-person driving the camera sits outside the vehicle hull, so allow Vehicle
+            -- raycasts to occlude segments hidden behind V's own car; keep the sphere in 1st-person
+            -- so the cockpit/windshield does not self-occlude.
+            if isDriving then
+                local cdx = camOrigin.x - occSelfCenter.x
+                local cdy = camOrigin.y - occSelfCenter.y
+                local cdz = camOrigin.z - occSelfCenter.z
+                if (cdx * cdx + cdy * cdy + cdz * cdz) > 5.76 then -- > 2.4m
+                    selfRad = 0.0
+                end
+            end
         else
             occDynOpts.selfCenter = nil
         end
         occDynOpts.maxDist = isDriving and 90.0 or 32.0
-        occDynOpts.selfRadius = isDriving and 3.25 or 0.85
+        occDynOpts.selfRadius = selfRad
         dynOpts = occDynOpts
     end
 
@@ -510,7 +523,6 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     local aspect = view.aspect or 1.7777
     local limitXScale = tanHalf * aspect * 1.65
     local limitYScale = tanHalf * 1.55
-    local camOrigin = view.origin
     if not occFromVec then
         occFromVec = Vector4.new(camOrigin.x, camOrigin.y, camOrigin.z, 1.0)
     else
