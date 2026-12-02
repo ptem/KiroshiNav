@@ -935,6 +935,36 @@ Render.drawSplineBeam({}, mockView, mockSamples, {
     isDriving = true, lumBoost = 1.0, alphaMult = 1.0, playerPos = { x = 0, y = 0, z = 0 }, speed = 0.0,
 })
 assert(Perf.curDrawOps > 0, "Visible steady beam must emit draw ops")
+local fullSteadyOps = Perf.curDrawOps
+-- Verify spatial smoothstep wipe masks incoming/outgoing halves cleanly.
+Perf.curDrawOps = 0
+Render.drawSplineBeam({}, mockView, mockSamples, {
+    rgb = { 96, 220, 245 }, zOffset = 0.09,
+    steadyMaskFn = Render.makeLayerSteadyMasks(steadyCfg.driving, 40.0, true),
+    pulseMaskFn = nil, occlusionMap = {}, cfg = steadyCfg, profile = steadyCfg.driving,
+    isDriving = true, lumBoost = 1.0, alphaMult = 1.0, playerPos = { x = 0, y = 0, z = 0 }, speed = 0.0,
+    wipeDir = 1, wipeFront = -4.0, wipeBand = 16.0,
+})
+assert(Perf.curDrawOps == 0, "wipeDir=1 before start must emit 0 ops, got " .. tostring(Perf.curDrawOps))
+Perf.curDrawOps = 0
+Render.drawSplineBeam({}, mockView, mockSamples, {
+    rgb = { 96, 220, 245 }, zOffset = 0.09,
+    steadyMaskFn = Render.makeLayerSteadyMasks(steadyCfg.driving, 40.0, true),
+    pulseMaskFn = nil, occlusionMap = {}, cfg = steadyCfg, profile = steadyCfg.driving,
+    isDriving = true, lumBoost = 1.0, alphaMult = 1.0, playerPos = { x = 0, y = 0, z = 0 }, speed = 0.0,
+    wipeDir = 1, wipeFront = 22.0, wipeBand = 12.0,
+})
+assert(Perf.curDrawOps > 0 and Perf.curDrawOps < fullSteadyOps,
+    string.format("wipeDir=1 mid-sweep must emit partial ops (0 < %d < %d)", Perf.curDrawOps, fullSteadyOps))
+Perf.curDrawOps = 0
+Render.drawSplineBeam({}, mockView, mockSamples, {
+    rgb = { 96, 220, 245 }, zOffset = 0.09,
+    steadyMaskFn = Render.makeLayerSteadyMasks(steadyCfg.driving, 40.0, true),
+    pulseMaskFn = nil, occlusionMap = {}, cfg = steadyCfg, profile = steadyCfg.driving,
+    isDriving = true, lumBoost = 1.0, alphaMult = 1.0, playerPos = { x = 0, y = 0, z = 0 }, speed = 0.0,
+    wipeDir = -1, wipeFront = 60.0, wipeBand = 12.0,
+})
+assert(Perf.curDrawOps == 0, "wipeDir=-1 past end must emit 0 ops, got " .. tostring(Perf.curDrawOps))
 
 -- Regression test: near-fade zone must not flare/distort pulseRibbonRadius near the player.
 do

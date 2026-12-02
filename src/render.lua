@@ -136,8 +136,6 @@ Render.getBaseFontSize = getBaseFontSize
 Render.estimateTextWidth = estimateTextWidth
 Render.drawCornerBrackets = drawCornerBrackets
 
-Render.hasVisibleSteady = Config.hasVisibleSteady
-
 -- Constant shell glow profile (5 concentric strips).
 local SHELL_WFRAC   = { 1.00,  0.76,  0.56,  0.38,  0.22 }
 local SHELL_AWEIGHT = { 0.055, 0.072, 0.090, 0.110, 0.130 }
@@ -1412,12 +1410,20 @@ function Render.drawSplineBeam(list, view, samples, opts)
     local pRampShell = pulseKind == "pulse_layers" and pulseMaskFn.rampShell or 0.0
     local pRampRib   = pulseKind == "pulse_layers" and pulseMaskFn.rampRib or 0.0
     local pBackFade  = (stBackFade > 0.0) and stBackFade or (isDriving and 3.0 or 1.2)
+    local wipeDir    = opts.wipeDir or 0
+    local wipeFront  = opts.wipeFront or 0.0
+    local wipeLo     = wipeFront - math_max(0.5, opts.wipeBand or 24.0)
 
     for i = 1, n do
         local s = samples[i]
         local sv = s.s
         local arc = s.arc
         local occ = useSmoothOcc and 1.0 or ((activeOcc and activeOcc[i]) and ghostMult or 1.0)
+        if wipeDir ~= 0 then
+            local w = smoothstep(wipeLo, wipeFront, sv)
+            if wipeDir > 0 then w = 1.0 - w end
+            occ = occ * w
+        end
         local onOccEdge = occEdges ~= nil and (occEdges[i] ~= nil or occEdges[i - 1] ~= nil)
         local cz = s.z + zOffset
         local needCenter = false

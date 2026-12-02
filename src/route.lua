@@ -2625,4 +2625,40 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
     return fresh, "new_route", true, nil
 end
 
+-- Returns true when a route rebuild visibly moves the spline within horizon (skips imperceptible
+-- far-window extensions so they do not waste double draw ops on an invisible cross-fade).
+function Route.shouldCrossFade(oldRoute, newRoute, changeEvent, horizon, cfg)
+    if cfg and cfg.recalcCrossFade == false then return false end
+    if not oldRoute or not newRoute then return false end
+    local oldS = oldRoute.samples
+    local newS = newRoute.samples
+    if not oldS or #oldS < 2 or not newS or #newS < 2 then return false end
+    if changeEvent == "new_route" or ((oldRoute.isFlight == true) ~= (newRoute.isFlight == true)) then
+        return true
+    end
+
+    local isFlight = (newRoute.isFlight == true)
+    local isDriving = (newRoute.isDriving == true)
+    local checkH = isFlight and 260.0 or (isDriving and 150.0 or 45.0)
+    if horizon and horizon > 20.0 then
+        checkH = math.min(checkH, horizon)
+    end
+    local minS = math.max(0.0, oldS[1].s or 0.0, newS[1].s or 0.0)
+    local maxS = math.min(checkH, oldS[#oldS].s or 0.0, newS[#newS].s or 0.0)
+    if (maxS - minS) < 4.0 then return true end
+    local steps = 10
+    for k = 0, steps do
+        local s = minS + (maxS - minS) * (k / steps)
+        local ox, oy, oz = sampleCoordsAtS(oldS, s)
+        local nx, ny, nz = sampleCoordsAtS(newS, s)
+        if ox and nx then
+            local dx, dy, dz = ox - nx, oy - ny, oz - nz
+            if (dx * dx + dy * dy + dz * dz) >= 0.04 then -- >= 0.20m
+                return true
+            end
+        end
+    end
+    return false
+end
+
 return Route

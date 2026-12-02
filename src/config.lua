@@ -19,6 +19,8 @@ Config.DEFAULTS = {
     },
     opacity = 0.88,
     smoothFade = true,
+    recalcCrossFade = true,          -- cross-fade route beam on rebuilds instead of hard-cutting
+    recalcCrossFadeDuration = 0.28,  -- seconds (0.10..0.60)
     autoExposure = true,
     daylightBoost = 0.28,
     offRoadFallback = true,

@@ -29,6 +29,9 @@ local radarLensTimer = 0.25
 local currentRoute = nil
 local routeRebuilds = 0
 local occlusionMap = {}
+local fadeRoute = nil
+local fadeElapsed = 0.0
+local fadeDuration = 0.28
 local lastError = nil
 local beamDrawOpts = {}
 local calloutDrawOpts = {}
@@ -108,6 +111,20 @@ local EVENT_REASONS = { "scanner", "new_route", "recalc", "mount", "turn", "shif
 
 local function resetPulsedAnchors()
     pulse.pulsedAnchors = {}
+end
+
+local function remapPulseWaves(oldRoute, newRoute)
+    if not oldRoute or not newRoute or #pulse.waves == 0 then return end
+    local dArc = (newRoute.playerArc or 0.0) - (oldRoute.playerArc or 0.0)
+    for i = 1, #pulse.waves do
+        local w = pulse.waves[i]
+        if w.route == oldRoute then
+            w.route = newRoute
+            if w.originArc then w.originArc = w.originArc + dArc end
+            if w.startArc then w.startArc = w.startArc + dArc end
+            if w.reachArc then w.reachArc = w.reachArc + dArc end
+        end
+    end
 end
 
 local function alreadyPulsedAnchor(pos, radius)
@@ -758,6 +775,9 @@ registerForEvent("onUpdate", function(dt)
             state.visAlpha = math.max(0.0, state.visAlpha - dt / 0.18)
             state.uTurnAlpha = math.max(0.0, state.uTurnAlpha - dt / 0.14)
         end
+        if state.visAlpha <= 0.005 then
+            fadeRoute = nil
+        end
         if prof then
             perfFlags.isDriving = state.isDriving
             perfFlags.visible = false
@@ -791,6 +811,9 @@ registerForEvent("onUpdate", function(dt)
         state.visible = false
         state.reason = "moving_target"
         state.visAlpha = cfg.smoothFade and math.max(0.0, state.visAlpha - dt / 0.20) or 0.0
+        if state.visAlpha <= 0.005 then
+            fadeRoute = nil
+        end
         state.wrongWay = false
         state.wrongWayTimer = 0.0
         state.uTurnChimed = false
@@ -884,20 +907,41 @@ registerForEvent("onUpdate", function(dt)
         Route.updatePlayerProgress(currentRoute, state.playerPos)
         if prof then progressMs = progressMs + (Perf.nowSec() - t0) * 1000.0 end
     end
+    if fadeRoute then
+        fadeElapsed = fadeElapsed + dt
+        if fadeElapsed >= fadeDuration then
+            fadeRoute = nil
+        else
+            Route.updatePlayerProgress(fadeRoute, state.playerPos)
+        end
+    end
 
     routeTimer = routeTimer + dt
     if routeTimer >= 0.15 then
         routeTimer = 0.0
         routeTick = true
         if prof then t0 = Perf.nowSec() end
+        local prevRoute = currentRoute
         local synced, changeEvent, rebuilt, err = Route.sync(cfg, state.playerPos, state.isDriving, currentRoute, state.forward2D)
         lastError = err
         currentRoute = synced
-        if rebuilt then
+        if not synced then
+            fadeRoute = nil
+        elseif rebuilt then
             routeRebuilt = true
             routeRebuilds = routeRebuilds + 1
             occlusionMap = {}
             occTimer = 0.05
+            if prevRoute and changeEvent ~= "new_route" then
+                remapPulseWaves(prevRoute, synced)
+            end
+            if prevRoute and state.visAlpha > 0.01 and Route.shouldCrossFade(prevRoute, synced, changeEvent, state.horizon, cfg) then
+                fadeRoute = prevRoute
+                fadeElapsed = 0.0
+                local dur = cfg.recalcCrossFadeDuration or 0.28
+                if dur < 0.10 then dur = 0.10 elseif dur > 0.60 then dur = 0.60 end
+                fadeDuration = dur
+            end
         end
         if synced then
             if not rebuilt then
@@ -1156,6 +1200,54 @@ local function computeRouteZOffset(isFlight, profile)
     return profile.groundOffset
 end
 
+local function computeManeuverDistWeight(m, effH, isDriving, urgency)
+    local approachFade = 1.0 - math.max(0.0, math.min(1.0, (m.s - effH * 0.72) / math.max(1.0, effH * 0.28)))
+    if urgency and urgency > 0.05 then
+        approachFade = math.max(approachFade, 0.60 + 0.40 * urgency)
+    end
+    local closeFade = math.max(0.0, math.min(1.0, (m.s - (isDriving and 2.5 or 1.0)) / (isDriving and 6.0 or 2.0)))
+    return (0.25 + 0.75 * approachFade) * closeFade
+end
+
+local function makeTurnSteadyMask(m, profile, weight)
+    if m.kind == "turn" then
+        return Render.makeTurnAlphaFn(m, profile.turnLeadIn, profile.turnLeadOut, weight)
+    elseif m.kind == "dest" or m.kind == "portal" then
+        return Render.makeTurnAlphaFn(m, profile.turnLeadIn, 2.0, weight)
+    end
+    return nil
+end
+
+local function drawRouteBeam(list, view, route, rgb, occMap, profile, steadyMask, pulseMask, alphaMult, lumBoost, prof, wipeDir, wipeFront, wipeBand)
+    if (not steadyMask and not pulseMask) or alphaMult <= 0.005 then
+        return 0.0, 0
+    end
+    local rFlight = (route.isFlight == true)
+    beamDrawOpts.rgb = rgb
+    beamDrawOpts.zOffset = computeRouteZOffset(rFlight, profile)
+    beamDrawOpts.steadyMaskFn = steadyMask
+    beamDrawOpts.pulseMaskFn = pulseMask
+    beamDrawOpts.occlusionMap = occMap
+    beamDrawOpts.cfg = cfg
+    beamDrawOpts.profile = profile
+    beamDrawOpts.isDriving = state.isDriving
+    beamDrawOpts.isFlight = rFlight
+    beamDrawOpts.lumBoost = lumBoost
+    beamDrawOpts.alphaMult = alphaMult
+    beamDrawOpts.playerPos = state.playerPos
+    beamDrawOpts.speed = state.isDriving and state.smoothSpeed or 0.0
+    beamDrawOpts.wipeDir = wipeDir or 0
+    beamDrawOpts.wipeFront = wipeFront or 0.0
+    beamDrawOpts.wipeBand = wipeBand or 24.0
+    local tStart = prof and Perf.nowSec() or 0.0
+    if prof then Perf.curDrawOps = 0 end
+    Render.drawSplineBeam(list, view, route.samples, beamDrawOpts)
+    if prof then
+        return (Perf.nowSec() - tStart) * 1000.0, Perf.curDrawOps
+    end
+    return 0.0, 0
+end
+
 registerForEvent("onDraw", function()
     local prof = Perf.enabled
     local uiOpen = overlayOpen and cfg.showWindow
@@ -1206,27 +1298,73 @@ registerForEvent("onDraw", function()
 
         local m = state.activeManeuver
         local steadyVisible = Config.hasVisibleSteady(profile, state.isDriving)
+        local wipeActive = (fadeRoute ~= nil and fadeRoute.samples ~= nil and #fadeRoute.samples >= 2)
+        local wipeFront, wipeBand, fadeOutCap = 0.0, 24.0, 0.0
+        local calloutWipe = 1.0
+        if wipeActive then
+            local fu = math.max(0.0, math.min(1.0, fadeElapsed / math.max(0.05, fadeDuration)))
+            local u = fu * fu * (3.0 - 2.0 * fu)
+            local curFar = Config.maxFarFade(profile, state.isDriving) * computeFarScale(isFlight)
+            local oldFar = Config.maxFarFade(profile, state.isDriving) * computeFarScale(fadeRoute.isFlight == true)
+            local maxReach = math.max(curFar, oldFar, profile.pulseReach or 0.0, state.horizon or 0.0)
+            local maxS = math.max(fadeRoute.samples[#fadeRoute.samples].s or 0.0, currentRoute.samples[#currentRoute.samples].s or 0.0)
+            local sweepReach = math.max(18.0, math.min(maxReach, maxS))
+            if isFlight or fadeRoute.isFlight then
+                wipeBand = math.max(35.0, math.min(90.0, sweepReach * 0.22))
+            elseif state.isDriving then
+                wipeBand = math.max(16.0, math.min(36.0, sweepReach * 0.22))
+            else
+                wipeBand = math.max(5.0, math.min(14.0, sweepReach * 0.25))
+            end
+            local startS = -4.0
+            local endS = sweepReach + wipeBand
+            wipeFront = startS + (endS - startS) * u
+            local tailT = math.max(0.0, math.min(1.0, (fu - 0.82) / 0.18))
+            fadeOutCap = 1.0 - tailT * tailT * (3.0 - 2.0 * tailT)
+            if m then
+                calloutWipe = 1.0 - Render.smoothstep(wipeFront - wipeBand, wipeFront, m.s or 0.0)
+            end
+        end
+
+        if prof then viewMs = (Perf.nowSec() - t0) * 1000.0 end
+
+        -- Route recalc / new waypoint spatial smoothstep wipe: outgoing beam dissolves ahead of front.
+        local overspeedH = computeOverspeedHorizon(state.horizon)
+        local effH = math.max(state.horizon, overspeedH)
+        if wipeActive and fadeOutCap > 0.005 then
+            local fSteadyMask = nil
+            if steadyVisible then
+                if profile.steadyScope == "turns" then
+                    local fm = selectUpcomingManeuver(fadeRoute, state.horizon, overspeedH)
+                    if fm then
+                        local fWeight = computeManeuverDistWeight(fm, effH, state.isDriving, 0.0)
+                        fSteadyMask = makeTurnSteadyMask(fm, profile, fWeight)
+                    end
+                else
+                    fSteadyMask = Render.makeLayerSteadyMasks(profile, fadeRoute.totalDist, state.isDriving, computeFarScale(fadeRoute.isFlight == true))
+                end
+            end
+            local fPulseMask = pulse.active and Render.makeLayerPulseMasks(pulse.waves, profile, 0.5, fadeRoute, state.isDriving) or nil
+            local ms, ops = drawRouteBeam(
+                list, view, fadeRoute, Route.colorForState(fadeRoute.state, cfg),
+                nil, profile, fSteadyMask, fPulseMask, visAlpha * fadeOutCap, lumBoost, prof,
+                -1, wipeFront, wipeBand
+            )
+            beamMs = beamMs + ms
+            drawBeam = drawBeam + ops
+        end
+
         local steadyMaskFn = nil
         local turnAlpha = 0.0
 
         if m then
-            local effH = math.max(state.horizon, computeOverspeedHorizon(state.horizon))
-            local approachFade = 1.0 - math.max(0.0, math.min(1.0, (m.s - effH * 0.72) / math.max(1.0, effH * 0.28)))
-            if urgency > 0.05 then
-                approachFade = math.max(approachFade, 0.60 + 0.40 * urgency)
-            end
-            local closeFade = math.max(0.0, math.min(1.0, (m.s - (state.isDriving and 2.5 or 1.0)) / (state.isDriving and 6.0 or 2.0)))
-            local distWeight = (0.25 + 0.75 * approachFade) * closeFade
-            turnAlpha = cfg.opacity * visAlpha * distWeight
+            local distWeight = computeManeuverDistWeight(m, effH, state.isDriving, urgency)
+            turnAlpha = cfg.opacity * visAlpha * calloutWipe * distWeight
             if not state.isDriving then
                 turnAlpha = turnAlpha * 0.80
             end
             if steadyVisible and profile.steadyScope == "turns" then
-                if m.kind == "turn" then
-                    steadyMaskFn = Render.makeTurnAlphaFn(m, profile.turnLeadIn, profile.turnLeadOut, distWeight)
-                elseif m.kind == "dest" or m.kind == "portal" then
-                    steadyMaskFn = Render.makeTurnAlphaFn(m, profile.turnLeadIn, 2.0, distWeight)
-                end
+                steadyMaskFn = makeTurnSteadyMask(m, profile, distWeight)
             end
         end
 
@@ -1235,29 +1373,12 @@ registerForEvent("onDraw", function()
         end
 
         local pulseMaskFn = pulse.active and Render.makeLayerPulseMasks(pulse.waves, profile, 0.5, currentRoute, state.isDriving) or nil
-        if prof then viewMs = (Perf.nowSec() - t0) * 1000.0 end
-
-        if steadyMaskFn or pulseMaskFn then
-            beamDrawOpts.rgb = rgb
-            beamDrawOpts.zOffset = zOff
-            beamDrawOpts.steadyMaskFn = steadyMaskFn
-            beamDrawOpts.pulseMaskFn = pulseMaskFn
-            beamDrawOpts.occlusionMap = occlusionMap
-            beamDrawOpts.cfg = cfg
-            beamDrawOpts.profile = profile
-            beamDrawOpts.isDriving = state.isDriving
-            beamDrawOpts.isFlight = isFlight
-            beamDrawOpts.lumBoost = lumBoost
-            beamDrawOpts.alphaMult = visAlpha
-            beamDrawOpts.playerPos = state.playerPos
-            beamDrawOpts.speed = state.isDriving and state.smoothSpeed or 0.0
-            if prof then Perf.curDrawOps = 0; t0 = Perf.nowSec() end
-            Render.drawSplineBeam(list, view, currentRoute.samples, beamDrawOpts)
-            if prof then
-                beamMs = (Perf.nowSec() - t0) * 1000.0
-                drawBeam = Perf.curDrawOps
-            end
-        end
+        local curMs, curOps = drawRouteBeam(
+            list, view, currentRoute, rgb, occlusionMap, profile, steadyMaskFn, pulseMaskFn, visAlpha, lumBoost, prof,
+            wipeActive and 1 or 0, wipeFront, wipeBand
+        )
+        beamMs = beamMs + curMs
+        drawBeam = drawBeam + curOps
 
         if prof then Perf.curDrawOps = 0; t0 = Perf.nowSec() end
         if m then

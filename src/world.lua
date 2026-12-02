@@ -339,14 +339,6 @@ local function isOccludedXYZ(camOrigin, tx, ty, tz, queries, dynOpts, fromStatic
     return false
 end
 
--- Static LOS from camOrigin (pulled back up to 0.20m to avoid pavement self-hit),
--- plus optional Vehicle/Dynamic checks starting outside V's exclusion sphere.
-function World.isOccluded(camOrigin, target, queries, dynOpts)
-    queries = queries or Game.GetSpatialQueriesSystem()
-    if not IsDefined(queries) then return false end
-    return isOccludedXYZ(camOrigin, target.x, target.y, target.z, queries, dynOpts)
-end
-
 function World.hasClearLOS(a, b, queries)
     local dx = b.x - a.x
     local dy = b.y - a.y

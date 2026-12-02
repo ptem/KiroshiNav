@@ -75,14 +75,6 @@ local function tip(text, defaultVal, suffix)
     end
 end
 
-local function beginGroup(label)
-    if ImGui.CollapsingHeader then
-        return ImGui.CollapsingHeader(label)
-    end
-    ImGui.Text(label)
-    return true
-end
-
 local function sectionHeader(title, id, targetTbl, defaultTbl, keys, tipText)
     ImGui.Text(title)
     ImGui.SameLine()
@@ -1177,7 +1169,7 @@ local function drawRouteTab(cfg, DEF)
 
     if sectionHeader("Route & Display:", "beh_core", cfg, DEF, {
         "prioritizePoi", "offRoadFallback", "followFlightRoute", "flightZOffset", "overspeedWarn", "curveSparseChords", "pruneSpurs",
-        "smoothFade", "autoExposure", "daylightBoost"
+        "smoothFade", "recalcCrossFade", "recalcCrossFadeDuration", "autoExposure", "daylightBoost"
     }, "Reset route, GPS cleanup, fade, and daylight boost settings.") then changed = true end
 
     v, c = ImGui.Checkbox("Prioritize Custom Waypoint over Quest", cfg.prioritizePoi)
@@ -1213,6 +1205,17 @@ local function drawRouteTab(cfg, DEF)
     v, c = ImGui.Checkbox("Smooth Visibility Fade", cfg.smoothFade)
     if c then cfg.smoothFade = v; changed = true end
     tip("Fade navigation in and out over ~0.2s on ADS, dialogue, combat, and vehicle transitions instead of hard-cutting.", DEF.smoothFade)
+
+    v, c = ImGui.Checkbox("Smooth Route Transitions", cfg.recalcCrossFade ~= false)
+    if c then cfg.recalcCrossFade = v; changed = true end
+    tip("Sweep a smooth near-to-far dissolve wave from the old route to the new route when GPS recalculates or switches instead of snapping in one frame.", DEF.recalcCrossFade)
+
+    if cfg.recalcCrossFade ~= false then
+        local durVal = cfg.recalcCrossFadeDuration == nil and DEF.recalcCrossFadeDuration or cfg.recalcCrossFadeDuration
+        v, c = ImGui.SliderFloat("Route Transition Duration (s)##rt_cf_dur", durVal, 0.10, 0.60, "%.2f")
+        if c then cfg.recalcCrossFadeDuration = v; changed = true end
+        tip("Seconds for the smoothstep dissolve wave to sweep from near the player to the horizon on route changes.", DEF.recalcCrossFadeDuration, "s")
+    end
 
     v, c = ImGui.Checkbox("Auto-Exposure (Daylight Boost)", cfg.autoExposure)
     if c then cfg.autoExposure = v; changed = true end

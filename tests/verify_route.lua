@@ -1195,8 +1195,40 @@ do
     print("[PASS] Let There Be Flight 3D aerial route, revision sync, toggle, and landing transition")
 end
 
--- 15. Rebuild GC budget, sunken-tunnel continuous chaining, ramp/curb/kiosk guards, and stationary strayedOff stability.
+-- 15. Cross-fade gating, rebuild GC budget, sunken-tunnel continuous chaining, and stationary strayedOff stability.
 do
+    local function straightRoute(xOff, zOff, step, count, isDriving, isFlight)
+        local samples = {}
+        local arc = 0.0
+        for i = 0, count do
+            local x, y, z = xOff, i * step, zOff
+            if i > 0 then arc = arc + step end
+            samples[#samples + 1] = { x = x, y = y, z = z, arc = arc, s = arc }
+        end
+        return {
+            isDriving = isDriving,
+            isFlight = isFlight or false,
+            samples = samples,
+            maneuvers = {},
+            baseTotalDist = arc,
+            totalDist = arc,
+            playerArc = 0.0,
+        }
+    end
+
+    -- 15a: Route.shouldCrossFade triggers on visible shifts / new_route / flight change, skips tiny 5cm shifts & off toggle.
+    local oldR = straightRoute(0.0, 0.0, 2.0, 60, true, false)
+    assert(Route.shouldCrossFade(oldR, straightRoute(3.5, 0.0, 2.0, 60, true, false), nil, 150.0, cfg) == true,
+        "3.5m lane shift should cross-fade")
+    assert(Route.shouldCrossFade(oldR, straightRoute(0.05, 0.0, 2.0, 60, true, false), nil, 150.0, cfg) == false,
+        "imperceptible 5cm rebuild should skip cross-fade")
+    assert(Route.shouldCrossFade(oldR, straightRoute(0.05, 0.0, 2.0, 60, true, false), "new_route", 150.0, cfg) == true,
+        "new_route should always cross-fade")
+    assert(Route.shouldCrossFade(oldR, straightRoute(0.0, 0.0, 2.0, 60, true, true), nil, 150.0, cfg) == true,
+        "ground <-> flight transition should cross-fade")
+    assert(Route.shouldCrossFade(oldR, straightRoute(10.0, 0.0, 2.0, 60, true, false), nil, 150.0, { recalcCrossFade = false }) == false,
+        "recalcCrossFade=false must disable cross-fade")
+
     -- 15b: Sunken tunnel dropping -8.0m below sparse GPS chord (rawZ=0.0) with overhead street deck at z=0.0
     --      must stay chained to the tunnel floor through both buildSpline and refreshUnsnapped.
     local origRay = mockSpatialQueries.SyncRaycastByCollisionGroup
