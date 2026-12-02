@@ -938,44 +938,202 @@ local function chaikinSmoothSoA(ix, iy, iz, nIn, passes, ox, oy, oz)
     return cx, cy, cz, cn, nx, ny, nz
 end
 
--- Removes 1-sample prop spikes and applies 2-pass Z smoothing clamped >= rawSnappedZ - 0.02
--- so convex hill crests do not sink beneath the road.
-local function smoothSampleZRange(samples, lo, hi)
+-- Interpolate isolated 1..3 sample seam misses or wall-blocked corner clips between snapped neighbors.
+local function bridgeSeamGaps(samples, lo, hi)
+    local n = #samples
+    if n < 3 then return false end
+    local i = math.max(2, lo or 2)
+    local iMax = math.min(n - 1, hi or (n - 1))
+    local bridged = false
+    while i <= iMax do
+        if (not samples[i].rawSnappedZ) and samples[i - 1].rawSnappedZ then
+            local j = i
+            while j <= n - 1 and (not samples[j].rawSnappedZ) and (j - i) < 3 do
+                j = j + 1
+            end
+            if samples[j].rawSnappedZ then
+                local z0 = samples[i - 1].z
+                local z1 = samples[j].z
+                local span = j - (i - 1)
+                for k = i, j - 1 do
+                    local zInterp = z0 + (z1 - z0) * ((k - (i - 1)) / span)
+                    samples[k].z = zInterp
+                    samples[k].rawSnappedZ = zInterp
+                    samples[k].unsnapped = false
+                    samples[k].snapFailS = nil
+                end
+                bridged = true
+            end
+            i = j + 1
+        else
+            i = i + 1
+        end
+    end
+    return bridged
+end
+
+-- Removes 1-sample upward prop spikes and 1..2 sample downward deck-seam dips, then applies
+-- non-sinking Z smoothing (4 passes / 3.5cm tol driving, 2 passes / 2cm tol walking) so small
+-- speedbumps and metal plates drape smoothly without sinking below convex hill crests.
+local function smoothSampleZRange(samples, lo, hi, isDriving)
     local n = #samples
     if n < 3 then return end
     lo = math.max(1, lo)
     hi = math.min(n, hi)
     if hi - lo < 2 then return end
 
-    for i = math.max(2, lo), math.min(n - 1, hi) do
+    local iLo = math.max(2, lo)
+    local iHi = math.min(n - 1, hi)
+    for i = iLo, iHi do
         local s = samples[i]
         if s.rawSnappedZ and samples[i - 1].rawSnappedZ and samples[i + 1].rawSnappedZ then
             local zL = samples[i - 1].z
             local zR = samples[i + 1].z
-            if math.abs(zR - zL) < 0.35 and s.z > math.max(zL, zR) + 0.18 then
-                local mid = (zL + zR) * 0.5
-                s.z = mid
-                s.rawSnappedZ = mid
+            if math.abs(zR - zL) < 0.65 then
+                local isSpike = s.z > math.max(zL, zR) + 0.18
+                local isDip = s.z < math.min(zL, zR) - 0.18
+                if isSpike or isDip then
+                    local mid = (zL + zR) * 0.5
+                    s.z = mid
+                    s.rawSnappedZ = mid
+                end
             end
         end
     end
 
-    local buf = smoothZBuf
-    for _ = 1, 2 do
-        for i = math.max(2, lo), math.min(n - 1, hi) do
-            buf[i] = samples[i - 1].z * 0.25 + samples[i].z * 0.50 + samples[i + 1].z * 0.25
+    -- Catch 2-sample downward dips across wider bridge expansion joints or storm grates.
+    local iHi2 = math.min(n - 2, hi - 1)
+    for i = iLo, iHi2 do
+        local s1, s2 = samples[i], samples[i + 1]
+        if s1.rawSnappedZ and s2.rawSnappedZ and samples[i - 1].rawSnappedZ and samples[i + 2].rawSnappedZ then
+            local zL = samples[i - 1].z
+            local zR = samples[i + 2].z
+            local minN = math.min(zL, zR)
+            if math.abs(zR - zL) < 0.95 and s1.z < minN - 0.22 and s2.z < minN - 0.22 then
+                local z1 = zL + (zR - zL) * (1.0 / 3.0)
+                local z2 = zL + (zR - zL) * (2.0 / 3.0)
+                s1.z, s1.rawSnappedZ = z1, z1
+                s2.z, s2.rawSnappedZ = z2, z2
+            end
         end
-        for i = math.max(2, lo), math.min(n - 1, hi) do
+    end
+
+    local passes = isDriving and 4 or 2
+    local sinkTol = isDriving and 0.035 or 0.02
+    local buf = smoothZBuf
+    for _ = 1, passes do
+        for i = iLo, iHi do
+            local s = samples[i]
+            if s.rawSnappedZ and (not samples[i - 1].rawSnappedZ or not samples[i + 1].rawSnappedZ) then
+                -- Do not blend a snapped road edge with an unsnapped rawZ neighbor (e.g. tunnel/bridge chord).
+                buf[i] = s.z
+            else
+                buf[i] = samples[i - 1].z * 0.25 + s.z * 0.50 + samples[i + 1].z * 0.25
+            end
+        end
+        for i = iLo, iHi do
             local s = samples[i]
             local nz = buf[i]
             if not s.unsnapped and s.rawSnappedZ then
-                if nz < s.rawSnappedZ - 0.02 then
-                    nz = s.rawSnappedZ - 0.02
+                if nz < s.rawSnappedZ - sinkTol then
+                    nz = s.rawSnappedZ - sinkTol
                 end
             end
             s.z = nz
         end
     end
+end
+
+-- Carries the snapped road offset (z - rawZ) smoothly onto trailing unsnapped samples
+-- so the far beam does not drop off a vertical cliff at the streaming or snap horizon.
+local function projectUnsnappedTail(samples, searchFrom)
+    local n = #samples
+    if n < 2 then return end
+    local lo = math.max(1, searchFrom or 1)
+    local frontier = nil
+    for i = n, lo, -1 do
+        if samples[i].rawSnappedZ then
+            frontier = i
+            break
+        end
+    end
+    if (not frontier) or frontier >= n then return end
+    local f = samples[frontier]
+    local dz = (f.z or f.rawSnappedZ) - (f.rawZ or f.z)
+    local fArc = f.arc or 0.0
+    local taperSpan = 140.0
+    for i = frontier + 1, n do
+        local s = samples[i]
+        if s.rawSnappedZ then break end
+        local dArc = (s.arc or 0.0) - fArc
+        local w = 1.0 - (dArc / taperSpan)
+        if w < 0.0 then w = 0.0 elseif w > 1.0 then w = 1.0 end
+        s.z = (s.rawZ or s.z) + dz * w
+    end
+end
+
+-- Trims a driving route's final hop if it cuts through a solid wall/building (>= 3 blocked samples
+-- within the last 55m), and keeps trailing blocked/floating destination samples flat at ground Z
+-- instead of lifting into the air toward an elevated quest marker.
+local function trimBlockedDestTail(samples, isDriving, reachedDest)
+    if not reachedDest then return false end
+    local n = #samples
+    if n < 2 then return false end
+    local endArc = samples[n].arc or 0.0
+    local trimmed = false
+
+    if isDriving then
+        local scanStartArc = endArc - 55.0
+        local blockedRun = 0
+        local runStart = nil
+        for i = 1, n do
+            local s = samples[i]
+            if (s.arc or 0.0) >= scanStartArc then
+                local isBlocked = (not s.rawSnappedZ) and (not s.unsnapped)
+                if isBlocked then
+                    if blockedRun == 0 then runStart = i end
+                    blockedRun = blockedRun + 1
+                    if blockedRun >= 3 then
+                        local cutIdx = runStart - 1
+                        while cutIdx >= 1 and (not samples[cutIdx].rawSnappedZ) do
+                            cutIdx = cutIdx - 1
+                        end
+                        for k = cutIdx + 1, n do
+                            samples[k] = nil
+                        end
+                        n = cutIdx
+                        trimmed = true
+                        break
+                    end
+                else
+                    blockedRun = 0
+                    runStart = nil
+                end
+            end
+        end
+    end
+
+    if n < 2 then return trimmed end
+
+    local lastSnappedIdx = nil
+    for i = n, 1, -1 do
+        if samples[i].rawSnappedZ then
+            lastSnappedIdx = i
+            break
+        end
+    end
+    if lastSnappedIdx and lastSnappedIdx < n then
+        local groundZ = samples[lastSnappedIdx].z
+        for i = lastSnappedIdx + 1, n do
+            local s = samples[i]
+            if (not s.unsnapped) and (not s.rawSnappedZ) then
+                s.z = groundZ
+            elseif s.unsnapped and (s.z - groundZ) > 0.65 then
+                s.z = groundZ
+            end
+        end
+    end
+    return trimmed
 end
 
 -- Returns (samples, totalRouteDist, reachedDest); reachedDest reflects raw clipping, not Chaikin shortening.
@@ -990,13 +1148,17 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
     local cx, cy, cz, nCurv, dx, dy, dz = chaikinSmoothSoA(spBx, spBy, spBz, nBal, 3, spAx, spAy, spAz)
     local nDense = resampleUniformSoA(cx, cy, cz, nCurv, sampleStep, dx, dy, dz)
 
-    local maxRise = isDriving and 1.25 or 0.75
-    local maxDrop = isDriving and 1.65 or 1.05
+    local maxRise = isDriving and 1.05 or 0.75
+    local maxDrop = isDriving and 1.35 or 1.05
     local maxDrift = isDriving and 5.5 or 1.8
     local initialSnapMax = isDriving and 165.0 or 80.0
     local samples = {}
     local cumS = 0.0
     local prevSnappedZ = nil
+    local missRun = 0
+    local unstreamedRun = 0
+    local hadSnapped = false
+    local snapStopped = false
     if (not isFlight) and playerPos and nDense >= 1 then
         local pdx, pdy = dx[1] - playerPos.x, dy[1] - playerPos.y
         if (pdx * pdx + pdy * pdy) <= 4.5 * 4.5 and math.abs(dz[1] - playerPos.z) <= 2.5 then
@@ -1022,7 +1184,7 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
                 s = cumS,
             }
         else
-            local didProbe = (cumS <= initialSnapMax)
+            local didProbe = (cumS <= initialSnapMax) and (not snapStopped)
             local snappedZ, didHit, blocked
             if didProbe then
                 snappedZ, didHit, blocked = World.snapGroundPoint(qx, qy, qz, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
@@ -1030,10 +1192,30 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
                 snappedZ, didHit, blocked = qz, false, false
             end
             if didHit then
-                prevSnappedZ = snappedZ
-            else
-                -- Break height chain after consecutive misses so later probes use raw GPS Z.
-                if i > 2 and samples[i - 1] and not samples[i - 1].rawSnappedZ then
+                hadSnapped = true
+                missRun = 0
+                unstreamedRun = 0
+                -- Do not let a single-sample bridge expansion-joint crack drag the height chain down;
+                -- require two agreeing samples before accepting a sudden >0.65m drop.
+                local prevSampleZ = (i > 1 and samples[i - 1]) and samples[i - 1].rawSnappedZ or nil
+                if (not prevSnappedZ) or (snappedZ >= prevSnappedZ - 0.65)
+                    or (prevSampleZ and math.abs(prevSampleZ - snappedZ) <= 0.55) then
+                    prevSnappedZ = snappedZ
+                end
+            elseif didProbe then
+                missRun = missRun + 1
+                if blocked then
+                    unstreamedRun = 0
+                else
+                    unstreamedRun = unstreamedRun + 1
+                end
+                -- Stop driving probes only at an unstreamed open-air frontier, not on a loaded wall/kiosk.
+                if unstreamedRun >= 4 then
+                    prevSnappedZ = nil
+                    if isDriving and hadSnapped then
+                        snapStopped = true
+                    end
+                elseif missRun >= 4 and (not isDriving) then
                     prevSnappedZ = nil
                 end
             end
@@ -1056,37 +1238,15 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
         end
     end
 
+    local reachedDest = (not wasClipped) and (not hitMaxDist)
     if not isFlight then
-        -- Interpolate isolated 1..3 sample seam misses or wall-blocked corner clips between snapped neighbors.
         local n = #samples
-        local i = 2
-        while i <= n - 1 do
-            if (not samples[i].rawSnappedZ) and samples[i - 1].rawSnappedZ then
-                local j = i
-                while j <= n - 1 and (not samples[j].rawSnappedZ) and (j - i) < 3 do
-                    j = j + 1
-                end
-                if samples[j].rawSnappedZ then
-                    local z0 = samples[i - 1].z
-                    local z1 = samples[j].z
-                    local span = j - (i - 1)
-                    for k = i, j - 1 do
-                        local zInterp = z0 + (z1 - z0) * ((k - (i - 1)) / span)
-                        samples[k].z = zInterp
-                        samples[k].rawSnappedZ = zInterp
-                        samples[k].unsnapped = false
-                    end
-                end
-                i = j + 1
-            else
-                i = i + 1
-            end
-        end
-
-        smoothSampleZRange(samples, 1, n)
+        bridgeSeamGaps(samples, 2, n - 1)
+        smoothSampleZRange(samples, 1, n, isDriving)
+        projectUnsnappedTail(samples, 1)
+        trimBlockedDestTail(samples, isDriving, reachedDest)
     end
 
-    local reachedDest = (not wasClipped) and (not hitMaxDist)
     return samples, totalRouteDist, reachedDest
 end
 
@@ -1880,6 +2040,7 @@ local function buildFresh(raw, cfg, playerPos, isDriving, forward2D)
         lateralDist = 0.0,
         verticalDist = 0.0,
         lastPlayerIdx = 1,
+        builtPlayerPos = playerPos and { x = playerPos.x, y = playerPos.y, z = playerPos.z } or nil,
         dest = { x = rawDest.x, y = rawDest.y, z = rawDest.z },
         mappinPos = raw.mappinPos,
         lastRawDest = { x = rawDest.x, y = rawDest.y, z = rawDest.z },
@@ -1893,60 +2054,95 @@ local function buildFresh(raw, cfg, playerPos, isDriving, forward2D)
 end
 
 -- One-shot ground snap for distant samples that streamed in after route build; snapped samples stay immutable.
--- Misses back off by player approach distance so unloaded distant chunks or bridge gaps are not hammered every tick.
+-- Driving requires a nearby snapped anchor (within 3 samples) so it can step across 1..2 sample road seams
+-- without ever jumping over an unstreamed gap onto an overhead deck or casting under a tunnel floor.
 function Route.refreshUnsnapped(route, isDriving)
     if not route or route.isFlight or not route.samples or #route.samples < 2 then return 0 end
     local samples = route.samples
     local n = #samples
-    local maxSnapS = isDriving and 115.0 or 55.0
-    local loadedGiveUpS = isDriving and 35.0 or 16.0
+    local maxSnapS = isDriving and 145.0 or 55.0
     local retryApproach = isDriving and 16.0 or 8.0
-    local maxRise = isDriving and 1.25 or 0.75
-    local maxDrop = isDriving and 1.65 or 1.05
+    local maxRise = isDriving and 1.05 or 0.75
+    local maxDrop = isDriving and 1.35 or 1.05
     local maxDrift = isDriving and 5.5 or 1.8
     local budget = 14
     local queries = nil
     local firstChanged, lastChanged = nil, nil
     local snappedCount = 0
+    local blockedCount = 0
 
     for i = 1, n do
         local s = samples[i]
         if s.s > maxSnapS then break end
-        if s.unsnapped and s.s >= -2.0 and ((not s.snapFailS) or (s.s <= s.snapFailS - retryApproach)) then
-            queries = queries or Game.GetSpatialQueriesSystem()
-            if not IsDefined(queries) then break end
+        if s.unsnapped and s.s >= -2.0 then
             local anchorZ = nil
-            if i > 1 and samples[i - 1].rawSnappedZ then
-                anchorZ = samples[i - 1].z
-            elseif i < n and samples[i + 1].rawSnappedZ then
-                anchorZ = samples[i + 1].z
+            for back = 1, 3 do
+                local pi = i - back
+                if pi >= 1 and samples[pi].rawSnappedZ then
+                    anchorZ = samples[pi].rawSnappedZ
+                    break
+                end
             end
-            local hz, didHit, blocked = World.snapGroundPoint(s.x, s.y, s.rawZ or s.z, anchorZ, maxRise, maxDrop, queries, maxDrift)
-            budget = budget - 1
-            if didHit then
-                s.z = hz
-                s.rawSnappedZ = hz
-                s.unsnapped = false
-                s.snapFailS = nil
-                snappedCount = snappedCount + 1
-                if not firstChanged then firstChanged = i end
-                lastChanged = i
-            elseif blocked or s.s <= loadedGiveUpS then
-                s.unsnapped = false
-                s.snapFailS = nil
-            else
-                s.snapFailS = s.s
+            if not anchorZ and (not isDriving) and i < n and samples[i + 1].rawSnappedZ then
+                anchorZ = samples[i + 1].rawSnappedZ
             end
-            if budget <= 0 then break end
+            if isDriving and (not anchorZ) and i > 1 then
+                break
+            end
+            if (not s.snapFailS) or (s.s <= s.snapFailS - retryApproach) then
+                queries = queries or Game.GetSpatialQueriesSystem()
+                if not IsDefined(queries) then break end
+                local hz, didHit, blocked = World.snapGroundPoint(s.x, s.y, s.rawZ or s.z, anchorZ, maxRise, maxDrop, queries, maxDrift)
+                budget = budget - 1
+                if didHit then
+                    s.z = hz
+                    s.rawSnappedZ = hz
+                    s.unsnapped = false
+                    s.snapFailS = nil
+                    snappedCount = snappedCount + 1
+                    if not firstChanged then firstChanged = i end
+                    lastChanged = i
+                elseif blocked then
+                    s.unsnapped = false
+                    s.snapFailS = nil
+                    blockedCount = blockedCount + 1
+                else
+                    s.snapFailS = s.s
+                end
+                if budget <= 0 then break end
+            end
         end
     end
 
     if snappedCount > 0 and firstChanged and lastChanged then
-        smoothSampleZRange(samples, firstChanged - 1, lastChanged + 1)
+        local bLo = math.max(2, firstChanged - 3)
+        local sLo = math.max(1, bLo - (isDriving and 3 or 1))
+        bridgeSeamGaps(samples, bLo, lastChanged)
+        smoothSampleZRange(samples, sLo, lastChanged + 1, isDriving)
+        projectUnsnappedTail(samples, lastChanged)
         if route.maneuvers then
             for _, m in ipairs(route.maneuvers) do
-                if m.idx and m.idx >= firstChanged - 1 and m.idx <= lastChanged + 1 and samples[m.idx] and m.pos then
+                if m.idx and m.idx >= sLo and samples[m.idx] and m.pos then
                     m.pos.z = samples[m.idx].z
+                end
+            end
+        end
+    end
+    if (snappedCount > 0 or blockedCount > 0) and route.reachedDest then
+        if trimBlockedDestTail(samples, isDriving, true) and #samples >= 2 then
+            local newEnd = samples[#samples]
+            route.cachedWindowEnd = newEnd.arc or route.cachedWindowEnd
+            route.baseTotalDist = math.min(route.baseTotalDist or newEnd.arc, newEnd.arc)
+            if route.maneuvers then
+                for _, m in ipairs(route.maneuvers) do
+                    if m.idx and m.idx > #samples then
+                        m.idx = #samples
+                        m.arc = newEnd.arc
+                        m.s = newEnd.s
+                        if m.pos then
+                            m.pos.x, m.pos.y, m.pos.z = newEnd.x, newEnd.y, newEnd.z
+                        end
+                    end
                 end
             end
         end
@@ -2057,13 +2253,18 @@ local function shouldUseOffRoad(raw, cfg, playerPos, isDriving, cached)
         return false
     end
 
+    local wasOffRoad = (cached and cached.isOffRoad == true)
     if not raw.hasGpsPath then
+        -- When road GPS drops out at the curb on approach while driving, stop cleanly instead of
+        -- cutting across sidewalks/lots; still engage for genuine off-road driving (>= 65m, or already off-road).
+        if isDriving and (not wasOffRoad) and directDist < 65.0 then
+            return false
+        end
         -- Do not draw a straight line through city buildings when a meta-quest has no GPS path.
         return hasOpenOffRoadCorridor(playerPos, raw.mappinPos)
     end
 
     local distToRoad, gpsTotalDist = measureRawRoadGap(raw.points, playerPos)
-    local wasOffRoad = (cached and cached.isOffRoad == true)
     local enterDist = isDriving and 55.0 or 28.0
     local exitDist  = isDriving and 32.0 or 16.0
 
@@ -2143,7 +2344,7 @@ local function buildOffRoad(raw, cfg, playerPos, isDriving)
         }
     end
 
-    smoothSampleZRange(samples, 1, #samples)
+    smoothSampleZRange(samples, 1, #samples, isDriving)
     local reachedDest = (totalDist <= buildWindow + 0.5)
     local lastSample = samples[#samples]
     local endTx, endTy = tangent2D(samples, #samples)
@@ -2192,6 +2393,7 @@ local function buildOffRoad(raw, cfg, playerPos, isDriving)
         lateralDist = 0.0,
         verticalDist = 0.0,
         lastPlayerIdx = 1,
+        builtPlayerPos = playerPos and { x = playerPos.x, y = playerPos.y, z = playerPos.z } or nil,
         dest = { x = target.x, y = target.y, z = target.z },
         mappinPos = raw.mappinPos,
         lastRawDest = { x = target.x, y = target.y, z = target.z },
@@ -2334,7 +2536,10 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
             or (cached.pruneSpurs ~= (cfg.pruneSpurs ~= false))
         )
         local lateralThresh = useOffRoad and (isDriving and 12.0 or 5.0) or (isDriving and 18.0 or 7.0)
-        local strayedOff = (not raw.isFlight) and ((cached.lateralDist > lateralThresh) or ((cached.verticalDist or 0.0) > 5.5))
+        local movedSinceBuild = (not playerPos) or (not cached.builtPlayerPos)
+            or (dist3D(playerPos, cached.builtPlayerPos) >= (isDriving and 12.0 or 3.5))
+        local strayedOff = (not raw.isFlight) and movedSinceBuild
+            and ((cached.lateralDist > lateralThresh) or ((cached.verticalDist or 0.0) > 5.5))
         local minAhead = computeMinAhead(cfg, isDriving, raw.isFlight == true)
         local needMoreWindow = (not cached.reachedDest) and ((cached.cachedWindowEnd - cached.playerArc) < minAhead)
 
@@ -2373,8 +2578,28 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
                 end
             end
 
-            rawShiftDetected = (maxHoriz > (isDriving and 2.5 or 1.8)) or (maxDz > (isDriving and 4.2 or 2.8))
+            rawShiftDetected = (maxHoriz > (isDriving and 4.2 or 1.8)) or (maxDz > (isDriving and 4.2 or 2.8))
             recalcDetected = (maxHoriz > (isDriving and 12.0 or 5.5)) or (maxDz > (isDriving and 7.0 or 4.5))
+        end
+
+        -- While driving squarely on the cached road, require transient GPSSystem shifts
+        -- (overpass ramp / side-street flickers) to persist for 4 ticks (~0.60s) unless the
+        -- new raw path snapped noticeably closer to the vehicle (mount sidewalk -> road settle).
+        if isDriving and (rawShiftDetected or recalcDetected) then
+            local rawPlayerH = (playerPos and raw.points and #raw.points >= 2)
+                and minDistToPolyline(playerPos, raw.points) or math.huge
+            local snappedCloser = (rawPlayerH + 1.5) < (cached.lateralDist or 0.0)
+            if (not snappedCloser) and (cached.lateralDist or 0.0) <= 8.0 then
+                cached.rawShiftTicks = (cached.rawShiftTicks or 0) + 1
+                if cached.rawShiftTicks < 4 then
+                    rawShiftDetected = false
+                    recalcDetected = false
+                end
+            else
+                cached.rawShiftTicks = 0
+            end
+        elseif not (rawShiftDetected or recalcDetected) then
+            cached.rawShiftTicks = 0
         end
 
         if not offRoadChanged and not flightChanged and not flightRevChanged and not modeChanged and not routeOptsChanged and not strayedOff and not needMoreWindow and not rawShiftDetected and not recalcDetected and not movingTargetRefresh then

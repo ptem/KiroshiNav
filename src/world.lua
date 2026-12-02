@@ -206,9 +206,9 @@ local function castDownwardGround(x, y, fromZ, toZ, minNormalZ, queries)
 end
 
 -- Two-stage neighbor-chained ground snap; returns (snappedZ, didHit, blocked).
--- Stage A starts at seedZ + 1.35m (under doorways/overpasses) and recovers to refZ on ramp drift.
--- Stage B handles hill crests; walking (maxDrift <= 2.0) stays capped at rise. blocked = true on any
--- Static hit so refreshUnsnapped only retries unstreamed chunks.
+-- Driving chains continuously from anchorZ without a rawZ drift cliff (decimated highway chords
+-- can sit 6-10m off arched decks or sunken tunnel floors). Walking keeps a rawZ drift leash and
+-- caps Stage B at rise so paths do not climb walls or boxes.
 function World.snapGroundPoint(x, y, refZ, anchorZ, maxRise, maxDrop, queries, maxDrift)
     queries = queries or Game.GetSpatialQueriesSystem()
     if not IsDefined(queries) then
@@ -219,22 +219,20 @@ function World.snapGroundPoint(x, y, refZ, anchorZ, maxRise, maxDrop, queries, m
     local drop = maxDrop or 1.80
     local driftLimit = maxDrift or 3.2
     local isWalking = (driftLimit <= 2.0)
-    local hasAnchor = (anchorZ ~= nil) and (math_abs(anchorZ - refZ) <= driftLimit)
+    local hasAnchor = (anchorZ ~= nil) and ((not isWalking) or (math_abs(anchorZ - refZ) <= driftLimit))
     local seedZ = hasAnchor and anchorZ or refZ
 
-    local fromA = seedZ + 1.35
+    local fromA = seedZ + ((not isWalking and hasAnchor) and 1.15 or 1.35)
     local toA = seedZ - math_max(2.6, drop + 0.6)
     local hzA, insideA, hitAnyA = castDownwardGround(x, y, fromA, toA, 0.50, queries)
     if hzA and hzA <= (seedZ + rise) and hzA >= (seedZ - drop) then
-        if hasAnchor and driftLimit <= 6.0 then
+        if isWalking and hasAnchor then
             local errA = math_abs(hzA - refZ)
-            local recoverThresh = isWalking and math_min(driftLimit * 0.65, 1.15) or 2.0
+            local recoverThresh = math_min(driftLimit * 0.65, 1.15)
             if errA > recoverThresh then
                 local hzRef = castDownwardGround(x, y, refZ + 1.15, refZ - 1.40, 0.55, queries)
-                local smoothCont = math_abs(hzA - seedZ) <= (isWalking and 0.40 or 0.65)
                 local refReachable = hzRef and hzRef >= (seedZ - drop) and hzRef <= (seedZ + rise)
-                -- Never teleport off a continuous bridge/overpass deck onto a lower surface below drop.
-                if hzRef and (refReachable or not smoothCont) and (math_abs(hzRef - refZ) + 0.45) < errA then
+                if hzRef and refReachable and (math_abs(hzRef - refZ) + 0.45) < errA then
                     return hzRef, true, false
                 end
             end

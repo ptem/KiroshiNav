@@ -311,20 +311,49 @@ do
     -- 3d: Player swerving 4m sideways while raw.points stays on the same lane must not trigger rebuild.
     local s4, ev4, reb4 = Route.sync(cfg, { x = 4.0, y = 45.0, z = 0.0 }, true, cached)
     assert(reb4 == false and ev4 == nil and s4 == cached, "player lane swerve with unchanged raw.points must not rebuild")
-    print("[PASS] points[1] slide, unclamped overshoot, trimmed nodes, and swerve do not cause false rebuilds")
+
+    -- 3e: Minor 3.5m single-lane intersection jitter in raw.points while driving must not rebuild.
+    local laneJitterPts = makeLine(3.5, { 45, 70, 110, 160, 235 })
+    laneJitterPts[#laneJitterPts].x = 0.0
+    mockMMCC.questPoints = laneJitterPts
+    for tick = 1, 5 do
+        local sj, evj, rebj = Route.sync(cfg, { x = 0.0, y = 45.0 + tick * 2.0, z = 0.0 }, true, cached)
+        assert(rebj == false and evj == nil and sj == cached, "3.5m single-lane driving jitter must not trigger rebuild")
+    end
+    print("[PASS] points[1] slide, unclamped overshoot, trimmed nodes, swerve, and lane jitter do not cause false rebuilds")
 end
 
--- 4. Genuine street-level reroute (>12m driving, >5.5m walking) still emits "recalc".
+-- 4. Transient driving overpass flickers (1..3 ticks while on cached) are ignored;
+--    sustained street-level reroutes (4 ticks driving / immediate walking) emit "recalc".
 do
     mockQuestMappin.pos = { x = 0.0, y = 235.0, z = 0.0 }
-    mockMMCC.questPoints = makeLine(0.0, { 0, 30, 80, 150, 235 })
+    local origDrv = makeLine(0.0, { 0, 30, 80, 150, 235 })
+    mockMMCC.questPoints = origDrv
     local cachedDrv = Route.sync(cfg, { x = 0.0, y = 5.0, z = 0.0 }, true, nil)
 
     local rerouteDrv = makeLine(16.0, { 0, 30, 80, 150, 235 })
     rerouteDrv[#rerouteDrv].x = 0.0
     mockMMCC.questPoints = rerouteDrv
-    local _, evDrv, rebDrv = Route.sync(cfg, { x = 0.0, y = 8.0, z = 0.0 }, true, cachedDrv)
-    assert(rebDrv == true and evDrv == "recalc", "16m driving reroute must emit recalc, got " .. tostring(evDrv))
+    -- 2-tick transient flicker while driving right on cached (x=0) must be ignored and reset when GPS snaps back.
+    for tick = 1, 2 do
+        local _, evTmp, rebTmp = Route.sync(cfg, { x = 0.0, y = 5.0 + tick * 2.0, z = 0.0 }, true, cachedDrv)
+        assert(rebTmp == false and evTmp == nil, "transient 1..2 tick driving overpass flicker must be debounced")
+    end
+    mockMMCC.questPoints = origDrv
+    local _, evBack, rebBack = Route.sync(cfg, { x = 0.0, y = 11.0, z = 0.0 }, true, cachedDrv)
+    assert(rebBack == false and evBack == nil and (cachedDrv.rawShiftTicks or 0) == 0,
+        "snapping back to original road must reset debounce counter")
+
+    -- Sustained 4-tick (0.60s) driving reroute rebuilds and emits "recalc".
+    mockMMCC.questPoints = rerouteDrv
+    local evDrv, rebDrv = nil, false
+    for tick = 1, 4 do
+        _, evDrv, rebDrv = Route.sync(cfg, { x = 0.0, y = 12.0 + tick * 2.0, z = 0.0 }, true, cachedDrv)
+        if tick < 4 then
+            assert(rebDrv == false, "driving reroute while on cached should wait for 4-tick confirmation")
+        end
+    end
+    assert(rebDrv == true and evDrv == "recalc", "sustained 16m driving reroute must emit recalc, got " .. tostring(evDrv))
 
     mockQuestMappin.pos = { x = 0.0, y = 100.0, z = 0.0 }
     mockMMCC.questPoints = makeLine(0.0, { 0, 15, 40, 70, 100 })
@@ -335,7 +364,7 @@ do
     mockMMCC.questPoints = rerouteWalk
     local _, evWalk, rebWalk = Route.sync(cfg, { x = 0.0, y = 4.0, z = 0.0 }, false, cachedWalk)
     assert(rebWalk == true and evWalk == "recalc", "8m walking reroute must emit recalc, got " .. tostring(evWalk))
-    print("[PASS] genuine street-level reroutes still emit recalc")
+    print("[PASS] transient overpass flickers debounced; sustained street-level reroutes emit recalc")
 end
 
 -- 5. Short route (<22m driving) still catches sidewalk -> road swap via near probe.
@@ -932,6 +961,27 @@ do
     end
     assert(peakZ > 3.7, "overpass beam failed to ride arched deck crest, peakZ=" .. tostring(peakZ))
 
+    -- 13a2: Bridge expansion-joint crack (1-sample ray drop hitting girder 1.1m below deck) must be flattened.
+    local crackRay = mockSpatialQueries.SyncRaycastByCollisionGroup
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(self, from, to, group)
+        if group == "Static" and math.abs(from.y - 29.7) < 0.65 then
+            local dz = deckZ(from.y) - 1.1
+            if from.z >= dz and to.z <= dz then
+                return true, { position = { x = from.x, y = from.y, z = dz }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return crackRay(self, from, to, group)
+    end
+    local seamRoute = Route.sync(cfg, { x = 0.0, y = 1.0, z = deckZ(1.0) }, true, nil, { x = 0.0, y = 1.0 })
+    mockSpatialQueries.SyncRaycastByCollisionGroup = crackRay
+    for _, s in ipairs(seamRoute.samples) do
+        if s.y >= 26.0 and s.y <= 34.0 then
+            local expectZ = deckZ(s.y)
+            assert(math.abs(s.z - expectZ) < 0.25,
+                string.format("bridge expansion-joint 1-sample dip must be smoothed at y=%.1f: z=%.2f (expected %.2f)", s.y, s.z, expectZ))
+        end
+    end
+
     -- 13b: Sliding raw.points[1].z upward by 1.8m as V climbs the bridge arch must NOT trigger false rawShiftDetected rebuilds.
     mockMMCC.questPoints = {
         { x = 0.0, y = 16.0, z = 1.8 },
@@ -942,14 +992,17 @@ do
     assert(rebBridge == false and evBridge == nil and syncedBridge == bridgeRoute,
         "1.8m arched-bridge vertical chord sag must not trigger false route rebuild")
 
-    -- Genuine 6.0m vertical deck swap (upper deck <-> lower road) MUST still rebuild.
+    -- Sustained genuine 6.0m vertical deck swap (upper deck <-> lower road) MUST still rebuild after confirmation.
     mockMMCC.questPoints = {
         { x = 0.0, y = 16.0, z = 6.5 },
         { x = 0.0, y = 100.0, z = 6.5 },
         { x = 0.0, y = 160.0, z = 6.5 },
     }
-    local _, _, rebDeckSwap = Route.sync(cfg, { x = 0.0, y = 16.0, z = deckZ(16.0) }, true, bridgeRoute, { x = 0.0, y = 1.0 })
-    assert(rebDeckSwap == true, "genuine 6.5m deck level swap must still rebuild")
+    local rebDeckSwap = false
+    for _ = 1, 4 do
+        _, _, rebDeckSwap = Route.sync(cfg, { x = 0.0, y = 16.0, z = deckZ(16.0) }, true, bridgeRoute, { x = 0.0, y = 1.0 })
+    end
+    assert(rebDeckSwap == true, "sustained 6.5m deck level swap must still rebuild")
 
     -- 13c: Driving underneath a 3.0m overpass in open air when lower road is missing must NOT grab overhead deck via Stage B.
     mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
@@ -1140,6 +1193,194 @@ do
     _G.FlightGuidance = nil
     mockSpatialQueries.SyncRaycastByCollisionGroup = origRay
     print("[PASS] Let There Be Flight 3D aerial route, revision sync, toggle, and landing transition")
+end
+
+-- 15. Rebuild GC budget, sunken-tunnel continuous chaining, ramp/curb/kiosk guards, and stationary strayedOff stability.
+do
+    -- 15b: Sunken tunnel dropping -8.0m below sparse GPS chord (rawZ=0.0) with overhead street deck at z=0.0
+    --      must stay chained to the tunnel floor through both buildSpline and refreshUnsnapped.
+    local origRay = mockSpatialQueries.SyncRaycastByCollisionGroup
+    local function tunnelFloorZ(y)
+        if y <= 20.0 then return 0.0 end
+        if y >= 100.0 then return -8.0 end
+        return -8.0 * ((y - 20.0) / 80.0)
+    end
+    local streamHoleY = nil
+    local seamCrackY = nil
+    local tunRayCount = 0
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" then
+            tunRayCount = tunRayCount + 1
+            if streamHoleY and from.y >= streamHoleY and from.y <= streamHoleY + 5.0 then
+                -- Unstreamed tunnel floor gap, while overhead street at z=0.0 still exists.
+                if from.z >= 0.0 and to.z <= 0.0 then
+                    return true, { position = { x = from.x, y = from.y, z = 0.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+                end
+                return false, nil
+            end
+            if seamCrackY and from.y >= seamCrackY and from.y <= seamCrackY + 1.0 then
+                return false, nil
+            end
+            local fz = tunnelFloorZ(from.y)
+            -- Overhead street deck at z=0.0 once tunnel is subterranean (y >= 50m).
+            if from.y >= 50.0 and from.z >= 0.0 and to.z <= 0.0 then
+                return true, { position = { x = from.x, y = from.y, z = 0.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+            if from.z >= fz and to.z <= fz then
+                return true, { position = { x = from.x, y = from.y, z = fz }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+    mockQuestMappin.pos = { x = 0.0, y = 260.0, z = 0.0 }
+    mockMMCC.questPoints = {
+        { x = 0.0, y = 0.0, z = 0.0 },
+        { x = 0.0, y = 260.0, z = 0.0 }, -- decimated chord stays at z=0.0 right on top of overhead street
+    }
+    local tunRoute = Route.sync(cfg, { x = 0.0, y = 1.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(tunRoute and #tunRoute.samples > 160, "tunnel route build failed")
+    for _, s in ipairs(tunRoute.samples) do
+        if s.y >= 100.0 and s.y <= 155.0 then
+            assert(s.z < -7.4, string.format("sunken tunnel sample snapped up to overhead street at y=%.1f: z=%.2f (expected -8.0)", s.y, s.z))
+        elseif s.y >= 166.0 and s.y <= 172.0 then
+            -- Unsnapped tail immediately past initialSnapMax must project from frontier (-8.0) with no vertical cliff to rawZ=0.0.
+            assert(s.unsnapped == true and math.abs(s.rawZ) < 0.05 and s.z < -7.2,
+                string.format("unsnapped tunnel tail dropped to rawZ cliff at y=%.1f: z=%.2f rawZ=%.2f", s.y, s.z, s.rawZ or 0.0))
+        end
+    end
+    -- Advance into tunnel so samples at y=166..195m enter refreshUnsnapped; put an unstreamed hole at y=170..175m.
+    streamHoleY = 170.0
+    Route.updatePlayerProgress(tunRoute, { x = 0.0, y = 100.0, z = -8.0 })
+    Route.refreshUnsnapped(tunRoute, true)
+    -- Subsequent ticks while hole is in 16m backoff must NOT walk past the gap or burn rays with anchorZ=nil.
+    local raysBeforeBackoff = tunRayCount
+    for step = 1, 5 do
+        Route.updatePlayerProgress(tunRoute, { x = 0.0, y = 100.0 + step * 2.0, z = -8.0 })
+        Route.refreshUnsnapped(tunRoute, true)
+    end
+    assert(tunRayCount == raysBeforeBackoff,
+        string.format("refreshUnsnapped must fire 0 rays while unstreamed driving gap is in backoff, fired %d", tunRayCount - raysBeforeBackoff))
+    for _, s in ipairs(tunRoute.samples) do
+        if s.y >= 160.0 and s.y <= 195.0 and s.rawSnappedZ then
+            assert(s.z < -7.4, string.format("refreshUnsnapped jumped over unstreamed gap onto overhead street at y=%.1f: z=%.2f", s.y, s.z))
+        end
+    end
+    -- Stream floor back in with a 1-sample road seam crack at y=178..179m and advance past backoff.
+    streamHoleY = nil
+    seamCrackY = 178.0
+    Route.updatePlayerProgress(tunRoute, { x = 0.0, y = 120.0, z = -8.0 })
+    Route.refreshUnsnapped(tunRoute, true)
+    Route.refreshUnsnapped(tunRoute, true)
+    local deepSnapped = 0
+    for _, s in ipairs(tunRoute.samples) do
+        if s.y >= 170.0 and s.y <= 185.0 then
+            assert(s.rawSnappedZ ~= nil, string.format("tunnel sample at y=%.1f left unsnapped after seam crack", s.y))
+            assert(s.z < -7.4, string.format("resumed tunnel sample snapped to overhead street at y=%.1f: z=%.2f", s.y, s.z))
+            deepSnapped = deepSnapped + 1
+        end
+    end
+    assert(deepSnapped >= 10, "refreshUnsnapped should resume snapping and bridge 1-sample seam crack on tunnel floor")
+    mockSpatialQueries.SyncRaycastByCollisionGroup = origRay
+
+    -- 15c: Parked >18m laterally off the highway GPS (entry ramp) must NOT loop strayedOff rebuilds every tick.
+    mockQuestMappin.pos = { x = 0.0, y = 180.0, z = 0.0 }
+    mockMMCC.questPoints = makeLine(0.0, { 0, 60, 120, 180 })
+    local rampCarPos = { x = 22.0, y = 10.0, z = 0.0 }
+    local rampR1, _, rampReb1 = Route.sync(cfg, rampCarPos, true, nil, { x = 0.0, y = 1.0 })
+    assert(rampReb1 == true and rampR1 ~= nil, "initial ramp build should succeed")
+    -- Stay parked at exact same spot: subsequent ticks must NOT rebuild.
+    local rampR2, _, rampReb2 = Route.sync(cfg, rampCarPos, true, rampR1, { x = 0.0, y = 1.0 })
+    assert(rampReb2 == false and rampR2 == rampR1, "parked car 22m off highway must not enter strayedOff rebuild storm")
+    -- Moving >= 12m while still off-route allows a rebuild again.
+    local rampR3, _, rampReb3 = Route.sync(cfg, { x = 22.0, y = 25.0, z = 0.0 }, true, rampR1, { x = 0.0, y = 1.0 })
+    assert(rampReb3 == true and rampR3 ~= rampR1, "driving >= 12m while still strayed off should allow refresh")
+
+    -- 15d: Rebuild GC check: a 550+ sample flight spline rebuild must allocate < 450 KB (SoA Chaikin + binary-search sampleCoordsAtS).
+    local gcFlPts = {}
+    for i = 0, 180 do
+        gcFlPts[#gcFlPts + 1] = { x = math.sin(i * 0.08) * 18.0, y = i * 10.0, z = 60.0 + math.cos(i * 0.05) * 8.0 }
+    end
+    local gcRev = 1
+    _G.FlightGuidance = {
+        IsFlying = function() return true end,
+        HasRoute = function() return true end,
+        GetRouteRevision = function() return gcRev end,
+        GetRoute = function() return gcFlPts end,
+    }
+    -- Warm up SoA scratch buffers once, then measure a second rebuild cleanly.
+    local gcWarm = Route.sync(cfg, { x = 0.0, y = 0.0, z = 68.0 }, true, nil, { x = 0.0, y = 1.0 })
+    gcRev = 2
+    collectgarbage("collect")
+    collectgarbage("stop")
+    local memBefore = collectgarbage("count")
+    local gcRebuilt, _, didGcReb = Route.sync(cfg, { x = 0.0, y = 0.0, z = 68.0 }, true, gcWarm, { x = 0.0, y = 1.0 })
+    local memDeltaKb = collectgarbage("count") - memBefore
+    collectgarbage("restart")
+    _G.FlightGuidance = nil
+    assert(didGcReb and gcRebuilt and #gcRebuilt.samples > 500, "GC test flight rebuild must produce >500 samples")
+    assert(memDeltaKb < 450.0, string.format("550-sample flight rebuild GC must stay < 450 KB, got %.1f KB", memDeltaKb))
+
+    -- 15e: Driving curb arrival (road GPS drops out 30m from pin) stops cleanly instead of cutting across the sidewalk;
+    --      genuine Badlands off-road driving (>= 65m) and walking across the lot still work.
+    mockMMCC.questPoints = {}
+    mockQuestMappin.pos = { x = 0.0, y = 30.0, z = 0.0 }
+    local curbStop = Route.sync(cfg, { x = 0.0, y = 0.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(curbStop == nil, "driving with no GPS path 30m from curb pin must stop cleanly instead of cutting sidewalk")
+    local walkLot = Route.sync(cfg, { x = 0.0, y = 0.0, z = 0.0 }, false, nil, { x = 0.0, y = 1.0 })
+    assert(walkLot and walkLot.isOffRoad == true, "walking across a 30m open lot should still get off-road bearing")
+    mockQuestMappin.pos = { x = 0.0, y = 120.0, z = 0.0 }
+    local badlands = Route.sync(cfg, { x = 0.0, y = 0.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(badlands and badlands.isOffRoad == true, "driving >= 65m off-road with no GPS path should engage off-road bearing")
+    local badlandsClose = Route.sync(cfg, { x = 0.0, y = 95.0, z = 0.0 }, true, badlands, { x = 0.0, y = 1.0 })
+    assert(badlandsClose and badlandsClose.isOffRoad == true, "already-off-road driving should stay active while approaching pin")
+
+    -- 15f: Driving last hop cutting through a 3m kiosk wall toward a floating (+2.5m) quest pin
+    --      must truncate cleanly before the wall instead of stabbing through it and lifting into the air.
+    local origRay15f = mockSpatialQueries.SyncRaycastByCollisionGroup
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" then
+            -- 3.5m tall yellow kiosk wall across y=14..19m (hits roof above from.z -> startedInside -> blocked=true).
+            if from.y >= 14.0 and from.y <= 19.0 then
+                return true, { position = { x = from.x, y = from.y, z = from.z }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+            if from.z >= 0.0 and to.z <= 0.0 then
+                return true, { position = { x = from.x, y = from.y, z = 0.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+    mockQuestMappin.pos = { x = 0.0, y = 36.0, z = 2.5 }
+    mockMMCC.questPoints = {
+        { x = 0.0, y = 0.0, z = 0.0 },
+        { x = 0.0, y = 36.0, z = 2.5 }, -- floating quest door behind kiosk wall
+    }
+    local kioskRoute = Route.sync(cfg, { x = 0.0, y = 0.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(kioskRoute and #kioskRoute.samples >= 5, "kiosk approach route should keep street segment before wall")
+    local lastK = kioskRoute.samples[#kioskRoute.samples]
+    assert(lastK.y < 14.5, string.format("driving last hop must stop before 3m kiosk wall (y<14.5), ended at y=%.1f", lastK.y))
+    for _, s in ipairs(kioskRoute.samples) do
+        assert(s.z < 0.35, string.format("driving last hop must not lift into air at y=%.1f: z=%.2f", s.y, s.z))
+    end
+    -- Open destination with floating pin (+2.5m) blocked only on final 2 samples stays flat on ground.
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" then
+            if from.y >= 34.0 then
+                return true, { position = { x = from.x, y = from.y, z = from.z }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+            if from.z >= 0.0 and to.z <= 0.0 then
+                return true, { position = { x = from.x, y = from.y, z = 0.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+    local floatPinRoute = Route.sync(cfg, { x = 0.0, y = 0.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(floatPinRoute and #floatPinRoute.samples > 25, "open parking-lot route should reach door")
+    for _, s in ipairs(floatPinRoute.samples) do
+        assert(s.z < 0.35, string.format("floating quest pin must not lift tail into air at y=%.1f: z=%.2f", s.y, s.z))
+    end
+    mockSpatialQueries.SyncRaycastByCollisionGroup = origRay15f
+
+    print(string.format("[PASS] Cross-fade gating, -8m sunken tunnel chaining, ramp/curb/kiosk guards, and rebuild GC=%.1f KB", memDeltaKb))
 end
 
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")
