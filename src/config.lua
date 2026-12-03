@@ -53,6 +53,7 @@ Config.DEFAULTS = {
     hideInAutodrive = true,
     hideAsPassenger = true,
     hideOnMetro = true,
+    hideInRaces = true,
     hideWhenVehicleOff = true,
     hideWithoutRadarLens = true,
 

@@ -168,6 +168,16 @@ StatusEffectSystem = {
     ObjectHasStatusEffectWithTag = function() return false end,
 }
 
+local mockRacingInProgress = false
+
+vehicleRaceUI = {
+    PreRaceSetup = 0,
+    CountdownStart = 1,
+    RaceStart = 2,
+    RaceEnd = 3,
+    Disable = 4,
+}
+
 Game = {
     GetPlayer = function() return mockPlayer end,
     GetAllBlackboardDefs = function() return mockDefs end,
@@ -178,6 +188,9 @@ Game = {
     end,
     GetPhotoModeSystem = function()
         return { IsPhotoModeActive = function() return false end }
+    end,
+    GetRacingSystem = function()
+        return { IsRaceInProgress = function() return mockRacingInProgress end }
     end,
     GetTimeSystem = function()
         return {
@@ -394,10 +407,14 @@ end
 -- 6. End-to-end init.lua mount transition: do not burn modeChanged during "mounting" on stale sidewalk points.
 do
     local events = {}
+    local observers = {}
     function registerForEvent(name, fn)
         events[name] = fn
     end
     function registerInput() end
+    function Observe(cls, method, fn)
+        observers[cls .. ":" .. method] = fn
+    end
 
     -- Spy on Route.sync calls driven by init.lua's onUpdate.
     local origSync = Route.sync
@@ -475,8 +492,123 @@ do
     assert(syncCalls[4].avgX > 4.5,
         "post-dismount walking spline must move onto sidewalk, got " .. tostring(syncCalls[4].avgX))
 
+    -- Race auto-hide (default on): hides while RacingSystem:IsRaceInProgress() or race HUD is active,
+    -- clears cleanly on RaceEnd/Disable/OnUninitialize/dismount, and respects hideInRaces = false.
+    assert(Config.DEFAULTS.hideInRaces == true, "hideInRaces must default to true")
+    assert(type(observers["hudCarRaceController:OnForwardVehicleRaceUIEvent"]) == "function",
+        "init.lua must observe hudCarRaceController:OnForwardVehicleRaceUIEvent")
+    assert(type(observers["hudCarRaceController:OnUninitialize"]) == "function",
+        "init.lua must observe hudCarRaceController:OnUninitialize")
+
+    -- Capture live UI draw context to inspect state.visible / state.reason and cfg.hideInRaces.
+    local uiMod = require("ui")
+    local origUIDraw = uiMod.draw
+    local origConfigSave = Config.save
+    local origImGui = ImGui
+    local origImGuiCond = ImGuiCond
+    local origImGuiWindowFlags = ImGuiWindowFlags
+    local lastUIState, lastUICfg = nil, nil
+    uiMod.draw = function(ctx)
+        lastUIState = ctx.state
+        lastUICfg = ctx.cfg
+    end
+    Config.save = function() return true end
+    ImGuiCond = { Always = 1 }
+    ImGuiWindowFlags = {}
+    ImGui = {
+        SetNextWindowPos = function() end,
+        SetNextWindowSize = function() end,
+        Begin = function() return false end,
+        End = function() end,
+    }
+    events.onOverlayOpen()
+
+    -- Seat in vehicle on road: active normally.
+    mockPlayer.mounted = true
+    mockBlackboardState.vehicle = 0
+    mockPlayer.pos = { x = 0.0, y = 5.0, z = 0.0 }
+    mockMMCC.questPoints = makeLine(0.0, { 0, 25, 60, 120, 180, 235 })
+    events.onUpdate(0.16)
+    events.onDraw()
+    assert(lastUIState and lastUIState.visible == true and lastUIState.reason == "ok",
+        "driving outside a race must be visible")
+
+    -- Case 1: RacingSystem reports active race -> hidden with reason "race" and Route.sync skipped.
+    local callsBeforeRace = #syncCalls
+    mockRacingInProgress = true
+    events.onUpdate(0.20)
+    events.onDraw()
+    assert(lastUIState.visible == false and lastUIState.reason == "race",
+        "RacingSystem:IsRaceInProgress() must hide driving nav with reason='race', got " .. tostring(lastUIState.reason))
+    assert(#syncCalls == callsBeforeRace, "Route.sync must not run while hidden in race")
+
+    -- Case 2: Toggling hideInRaces off restores driving navigation even while race is active.
+    lastUICfg.hideInRaces = false
+    events.onUpdate(0.20)
+    events.onDraw()
+    assert(lastUIState.visible == true and lastUIState.reason == "ok",
+        "disabling hideInRaces must allow navigation during a race")
+    lastUICfg.hideInRaces = true
+    mockRacingInProgress = false
+    events.onUpdate(0.20)
+    events.onDraw()
+    assert(lastUIState.visible == true and lastUIState.reason == "ok",
+        "ending RacingSystem race must restore navigation")
+
+    -- Case 3: Race HUD countdown/start event hides before IsRaceInProgress() flips, clears on RaceEnd/Disable/dismount.
+    observers["hudCarRaceController:OnForwardVehicleRaceUIEvent"](nil, { mode = vehicleRaceUI.CountdownStart })
+    events.onUpdate(0.20)
+    events.onDraw()
+    assert(lastUIState.visible == false and lastUIState.reason == "race",
+        "CountdownStart race HUD event must hide driving nav")
+
+    observers["hudCarRaceController:OnForwardVehicleRaceUIEvent"](nil, { mode = vehicleRaceUI.RaceEnd })
+    events.onUpdate(0.20)
+    events.onDraw()
+    assert(lastUIState.visible == true and lastUIState.reason == "ok",
+        "RaceEnd event must clear race HUD hide state")
+
+    observers["hudCarRaceController:OnForwardVehicleRaceUIEvent"](nil, { mode = vehicleRaceUI.PreRaceSetup })
+    events.onUpdate(0.20)
+    events.onDraw()
+    assert(lastUIState.visible == false and lastUIState.reason == "race",
+        "PreRaceSetup event must hide driving nav")
+
+    -- Dismounting clears stale raceHudActive so walking or next vehicle is never stuck hidden.
+    mockPlayer.mounted = false
+    events.onUpdate(0.20)
+    mockPlayer.mounted = true
+    events.onUpdate(0.20)
+    events.onDraw()
+    assert(lastUIState.visible == true and lastUIState.reason == "ok",
+        "dismount must clear raceHudActive so next mount is not stuck hidden")
+
+    -- PreRaceSetup arriving right before seating (while still on foot) must survive until seated.
+    mockPlayer.mounted = false
+    events.onUpdate(0.20)
+    observers["hudCarRaceController:OnForwardVehicleRaceUIEvent"](nil, { mode = vehicleRaceUI.PreRaceSetup })
+    events.onUpdate(0.016)
+    mockPlayer.mounted = true
+    events.onUpdate(0.016)
+    events.onDraw()
+    assert(lastUIState.visible == false and lastUIState.reason == "race",
+        "PreRaceSetup received just before seating must still hide once mounted")
+    observers["hudCarRaceController:OnUninitialize"](nil)
+    events.onUpdate(0.20)
+    events.onDraw()
+    assert(lastUIState.visible == true and lastUIState.reason == "ok",
+        "hudCarRaceController:OnUninitialize must clear raceHudActive")
+
+    events.onOverlayClose()
+    uiMod.draw = origUIDraw
+    Config.save = origConfigSave
+    ImGui = origImGui
+    ImGuiCond = origImGuiCond
+    ImGuiWindowFlags = origImGuiWindowFlags
+    Observe = nil
+
     Route.sync = origSync
-    print("[PASS] init.lua avoids 1-frame pre-transition mount build, defers mounting, and catches delayed dismount swap")
+    print("[PASS] init.lua avoids 1-frame pre-transition mount build, defers mounting, catches dismount swap, and auto-hides in races")
 end
 
 local function countTurns(maneuvers)

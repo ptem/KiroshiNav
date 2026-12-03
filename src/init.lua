@@ -47,6 +47,7 @@ local playerPosBuf = { x = 0.0, y = 0.0, z = 0.0 }
 local prevPlayerPosBuf = { x = 0.0, y = 0.0, z = 0.0 }
 local cachedOverlayFlags = nil
 local metroRideTag = nil
+local raceHudActive = false
 
 local HARD_HIDE_REASONS = {
     init = true,
@@ -338,6 +339,34 @@ local function callIsAutodrive()
     return IsDefined(bb) and bb:GetBool(defs.UI_AutodriveData.AutoDriveEnabled)
 end
 
+local function callIsRaceInProgress()
+    local rs = Game.GetRacingSystem and Game.GetRacingSystem() or nil
+    return IsDefined(rs) and rs:IsRaceInProgress() == true
+end
+
+local function isRaceEndMode(mode)
+    if mode == nil then return true end
+    if vehicleRaceUI then
+        if vehicleRaceUI.RaceEnd and mode == vehicleRaceUI.RaceEnd then return true end
+        if vehicleRaceUI.Disable and mode == vehicleRaceUI.Disable then return true end
+        if EnumInt then
+            local okM, mv = pcall(EnumInt, mode)
+            if okM and mv ~= nil then
+                if vehicleRaceUI.RaceEnd then
+                    local okE, ev = pcall(EnumInt, vehicleRaceUI.RaceEnd)
+                    if okE and mv == ev then return true end
+                end
+                if vehicleRaceUI.Disable then
+                    local okD, dv = pcall(EnumInt, vehicleRaceUI.Disable)
+                    if okD and mv == dv then return true end
+                end
+            end
+        end
+    end
+    local s = tostring(mode)
+    return s:find("RaceEnd", 1, true) ~= nil or s:find("Disable", 1, true) ~= nil
+end
+
 local function callVehSpeed(vehicle)
     return math.abs(vehicle:GetCurrentSpeed())
 end
@@ -378,6 +407,7 @@ local function updateContext()
     initEnums()
     local player = Game.GetPlayer()
     if not IsDefined(player) then
+        raceHudActive = false
         state.visible = false
         state.reason = "no_player"
         return false
@@ -450,6 +480,7 @@ local function updateContext()
         -- ~1 frame before gamePSMVehicle.Transition sets "mounting" (which primes 0.15).
         routeTimer = 0.10
     elseif not mounted and state.prevIsDriving then
+        raceHudActive = false
         state.mountPulsePending = false
         state.mountWaitTimer = 0.0
         state.mountSeatedTimer = 0.0
@@ -529,6 +560,21 @@ local function updateContext()
             if okAd and isAd then
                 state.visible = false
                 state.reason = "autodrive"
+                return false
+            end
+        end
+
+        if cfg.hideInRaces then
+            local inRace = raceHudActive
+            if not inRace then
+                local okRace, rActive = pcall(callIsRaceInProgress)
+                if okRace and rActive then
+                    inRace = true
+                end
+            end
+            if inRace then
+                state.visible = false
+                state.reason = "race"
                 return false
             end
         end
@@ -674,6 +720,17 @@ end
 registerForEvent("onInit", function()
     cfg = Config.load(CONFIG_PATH)
     profileStore = Profiles.loadStore(PROFILES_PATH)
+    raceHudActive = false
+    if Observe then
+        pcall(Observe, "hudCarRaceController", "OnForwardVehicleRaceUIEvent", function(_, evt)
+            if evt and evt.mode ~= nil then
+                raceHudActive = not isRaceEndMode(evt.mode)
+            end
+        end)
+        pcall(Observe, "hudCarRaceController", "OnUninitialize", function()
+            raceHudActive = false
+        end)
+    end
     Audio.stopTrace(0.05, true)
     Audio.ensureTracerReady(true)
     spdlog.info("[KiroshiNav] Initialized.")
