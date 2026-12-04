@@ -19,8 +19,11 @@ local rayFromVec = nil
 local rayToVec = nil
 local rayDynFromVec = nil
 local occFromVec = nil
-local occFilterStatic = nil
+local occFilterGround = nil
+local occFilterStaticAll = nil
+local occFilterVehOnly = nil
 local occFilterVehDyn = nil
+local occFilterStaticVeh = nil
 local occFilterAll = nil
 
 local function setVec4(v, x, y, z)
@@ -44,16 +47,32 @@ local function buildOccFiltersInner()
     local fV = QueryFilter.AddGroup("Vehicle")
     local fD = QueryFilter.AddGroup("Dynamic")
     if not fS or not fV or not fD then return nil end
+    local fT = QueryFilter.AddGroup("Terrain")
+    local fDest = QueryFilter.AddGroup("Destructible")
+
+    local fGround = QueryFilter.ZERO()
+    fGround.mask1 = fS.mask1 + (fT and fT.mask1 or 0)
+    fGround.mask2 = fS.mask2 + (fT and fT.mask2 or 0)
+
+    local fStatAll = QueryFilter.ZERO()
+    fStatAll.mask1 = fGround.mask1 + (fDest and fDest.mask1 or 0)
+    fStatAll.mask2 = fGround.mask2 + (fDest and fDest.mask2 or 0)
+
     local fVD = QueryFilter.ZERO()
-    fVD.mask1 = fV.mask1 + fD.mask1
-    fVD.mask2 = fV.mask2 + fD.mask2
+    fVD.mask1 = fV.mask1 + fD.mask1 + (fDest and fDest.mask1 or 0)
+    fVD.mask2 = fV.mask2 + fD.mask2 + (fDest and fDest.mask2 or 0)
+
+    local fStatVeh = QueryFilter.ZERO()
+    fStatVeh.mask1 = fGround.mask1 + fV.mask1
+    fStatVeh.mask2 = fGround.mask2 + fV.mask2
+
     local fAll = QueryFilter.ZERO()
-    fAll.mask1 = fS.mask1 + fV.mask1 + fD.mask1
-    fAll.mask2 = fS.mask2 + fV.mask2 + fD.mask2
-    return fS, fVD, fAll
+    fAll.mask1 = fGround.mask1 + fVD.mask1
+    fAll.mask2 = fGround.mask2 + fVD.mask2
+    return fGround, fStatAll, fV, fVD, fStatVeh, fAll
 end
 
--- Lazily caches combined physicsQueryFilter bitmasks so occlusion collapses 3 PhysX rays into 1-2.
+-- Lazily caches combined physicsQueryFilter bitmasks so occlusion collapses 3-5 groups into 1-2 PhysX rays.
 local function ensureOccFilters(queries)
     if not queries or not queries.SyncRaycastByQueryFilter then
         return false
@@ -64,10 +83,13 @@ local function ensureOccFilters(queries)
     if not QueryFilter or not QueryFilter.AddGroup or not QueryFilter.ZERO then
         return false
     end
-    local ok, fS, fVD, fAll = pcall(buildOccFiltersInner)
-    if ok and fS and fVD and fAll then
-        occFilterStatic = fS
+    local ok, fGround, fStatAll, fV, fVD, fStatVeh, fAll = pcall(buildOccFiltersInner)
+    if ok and fGround and fStatAll and fV and fVD and fStatVeh and fAll then
+        occFilterGround = fGround
+        occFilterStaticAll = fStatAll
+        occFilterVehOnly = fV
         occFilterVehDyn = fVD
+        occFilterStaticVeh = fStatVeh
         occFilterAll = fAll
         return true
     end
@@ -227,7 +249,12 @@ local function castDownwardGround(x, y, fromZ, toZ, minNormalZ, queries)
         setVec4(rayToVec, x, y, toZ)
     end
     if Perf.enabled then Perf.curRayGround = Perf.curRayGround + 1 end
-    local ok, hit, trace = pcall(callSyncRaycast, queries, rayFromVec, rayToVec, "Static", true, false)
+    local ok, hit, trace
+    if ensureOccFilters(queries) then
+        ok, hit, trace = pcall(callSyncRaycastFilter, queries, rayFromVec, rayToVec, occFilterGround, true, false)
+    else
+        ok, hit, trace = pcall(callSyncRaycast, queries, rayFromVec, rayToVec, "Static", true, false)
+    end
     if not (ok and hit and trace and trace.position) then
         return nil, false, false
     end
@@ -360,17 +387,20 @@ local function isOccludedXYZ(camOrigin, tx, ty, tz, queries, dynOpts, fromStatic
         local invD = 1.0 / dist
         local ux, uy, uz = dx * invD, dy * invD, dz * invD
         local tStart = computeSelfClearT(camOrigin, ux, uy, uz, dynOpts.selfCenter, dynOpts.selfRadius)
+        local includeProps = (dynOpts.includeProps == true)
         if useQF and tStart <= 0.01 then
-            -- No self-exclusion offset needed (e.g. 3rd-person driving): test Static|Vehicle|Dynamic in 1 ray.
+            -- No self-exclusion offset needed (e.g. 3rd-person driving): test static + vehicles (+ props) in 1 ray.
             if Perf.enabled then Perf.curRayOccS = Perf.curRayOccS + 1 end
-            local okA, hitA = pcall(callSyncRaycastFilter, queries, fromStatic, rayToVec, occFilterAll, false, false)
+            local fCombined = includeProps and occFilterAll or occFilterStaticVeh
+            local okA, hitA = pcall(callSyncRaycastFilter, queries, fromStatic, rayToVec, fCombined, false, false)
             return okA and hitA == true
         end
 
         if Perf.enabled then Perf.curRayOccS = Perf.curRayOccS + 1 end
         local okS, hitS
         if useQF then
-            okS, hitS = pcall(callSyncRaycastFilter, queries, fromStatic, rayToVec, occFilterStatic, true, false)
+            local fStatic = includeProps and occFilterStaticAll or occFilterGround
+            okS, hitS = pcall(callSyncRaycastFilter, queries, fromStatic, rayToVec, fStatic, true, false)
         else
             okS, hitS = pcall(callSyncRaycast, queries, fromStatic, rayToVec, "Static", true, false)
         end
@@ -392,22 +422,25 @@ local function isOccludedXYZ(camOrigin, tx, ty, tz, queries, dynOpts, fromStatic
                 fromDyn = fromStatic
             end
             if useQF then
-                -- Self-exclusion active (1st-person / walking): test Vehicle|Dynamic together in 1 ray.
+                -- Self-exclusion active (1st-person / walking): test Vehicle (+ Dynamic|Destructible) in 1 dynamicOnly ray.
                 if Perf.enabled then Perf.curRayOccV = Perf.curRayOccV + 1 end
-                local okVD, hitVD = pcall(callSyncRaycastFilter, queries, fromDyn, rayToVec, occFilterVehDyn, false, false)
+                local fDyn = includeProps and occFilterVehDyn or occFilterVehOnly
+                local okVD, hitVD = pcall(callSyncRaycastFilter, queries, fromDyn, rayToVec, fDyn, false, true)
                 if okVD and hitVD == true then
                     return true
                 end
             else
                 if Perf.enabled then Perf.curRayOccV = Perf.curRayOccV + 1 end
-                local okV, hitV = pcall(callSyncRaycast, queries, fromDyn, rayToVec, "Vehicle", false, false)
+                local okV, hitV = pcall(callSyncRaycast, queries, fromDyn, rayToVec, "Vehicle", false, true)
                 if okV and hitV == true then
                     return true
                 end
-                if Perf.enabled then Perf.curRayOccD = Perf.curRayOccD + 1 end
-                local okD, hitD = pcall(callSyncRaycast, queries, fromDyn, rayToVec, "Dynamic", false, false)
-                if okD and hitD == true then
-                    return true
+                if includeProps then
+                    if Perf.enabled then Perf.curRayOccD = Perf.curRayOccD + 1 end
+                    local okD, hitD = pcall(callSyncRaycast, queries, fromDyn, rayToVec, "Dynamic", false, true)
+                    if okD and hitD == true then
+                        return true
+                    end
                 end
             end
         end
@@ -417,7 +450,7 @@ local function isOccludedXYZ(camOrigin, tx, ty, tz, queries, dynOpts, fromStatic
     if Perf.enabled then Perf.curRayOccS = Perf.curRayOccS + 1 end
     local okS, hitS
     if useQF then
-        okS, hitS = pcall(callSyncRaycastFilter, queries, fromStatic, rayToVec, occFilterStatic, true, false)
+        okS, hitS = pcall(callSyncRaycastFilter, queries, fromStatic, rayToVec, occFilterGround, true, false)
     else
         okS, hitS = pcall(callSyncRaycast, queries, fromStatic, rayToVec, "Static", true, false)
     end
@@ -441,12 +474,17 @@ function World.hasClearLOS(a, b, queries)
         setVec4(rayToVec, b.x, b.y, b.z)
     end
     if Perf.enabled then Perf.curRayLos = Perf.curRayLos + 1 end
-    local ok, hit = pcall(callSyncRaycast, queries, rayFromVec, rayToVec, "Static", true, false)
+    local ok, hit
+    if ensureOccFilters(queries) then
+        ok, hit = pcall(callSyncRaycastFilter, queries, rayFromVec, rayToVec, occFilterGround, true, false)
+    else
+        ok, hit = pcall(callSyncRaycast, queries, rayFromVec, rayToVec, "Static", true, false)
+    end
     return not (ok and hit == true)
 end
 
 -- Reused occlusion scratch buffers (zero per-tick table allocations).
-local NEAR_OCC_S = 36.0
+local NEAR_OCC_S = 18.0
 local occMapBuf = {}
 local occEdgesBuf = {}
 local occSubA = {}
@@ -458,8 +496,14 @@ local occFarArcPool = {}
 local occFarArcCount = 0
 local occFarRoute = nil
 local occSelfCenter = { x = 0.0, y = 0.0, z = 0.0 }
-local occDynOpts = { enabled = true, maxDist = 90.0, selfCenter = occSelfCenter, selfRadius = 3.25 }
+local occDynOpts = { enabled = true, includeProps = true, maxDist = 90.0, selfCenter = occSelfCenter, selfRadius = 3.25 }
 local lastOccMaxIdx = 0
+
+local function resolveOccTargets(cfg)
+    local t = cfg and cfg.occlusionTargets
+    if t == "static" or t == "vehicles" then return t end
+    return "all"
+end
 
 local function clearOccBuffers()
     for i = 1, lastOccMaxIdx do
@@ -474,7 +518,9 @@ local function clearOccBuffers()
 end
 
 local function prepareOccDynOpts(camOrigin, state, cfg, maxCheckS)
-    if cfg.occlusionDynamic ~= true then return nil end
+    local targets = resolveOccTargets(cfg)
+    if targets == "static" then return nil end
+    occDynOpts.includeProps = (targets == "all")
     local isDriving = state.isDriving
     local selfRad = isDriving and 3.25 or 0.85
     if state and state.playerPos then
@@ -818,7 +864,8 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     local camOrigin = view.origin
     local dynOpts = prepareOccDynOpts(camOrigin, state, cfg, maxCheckS)
     local useQF = ensureOccFilters(queries)
-    local checkFlightMid = isFlight and dynOpts ~= nil and (dynOpts.selfRadius == 0.0)
+    local useNearStep1 = isDriving and dynOpts ~= nil and (dynOpts.selfRadius == 0.0)
+    local checkFlightMid = isFlight and useNearStep1
 
     local bisectSteps = computeBisectSteps(occFade)
     local tanHalf = view.tanHalfFov or 0.84
@@ -841,7 +888,7 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     while i <= n do
         local s = samples[i]
         local step = stride
-        if isDriving and s.s >= (minCheckS - 8.0) and s.s <= NEAR_OCC_S then
+        if useNearStep1 and s.s >= (minCheckS - 8.0) and s.s <= NEAR_OCC_S then
             step = 1
         elseif isFlight then
             if s.s > 420.0 then
@@ -849,7 +896,7 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
             elseif s.s > 140.0 then
                 step = 4
             end
-        elseif isDriving and s.s > 95.0 then
+        elseif isDriving and s.s > 65.0 then
             step = 4
         elseif not isDriving then
             if s.s > 55.0 then
@@ -1011,7 +1058,7 @@ end
 -- Fast per-frame near-vehicle occlusion refresh synced to camera view (3rd-person driving/flight only).
 -- Eliminates 30Hz car-hull strobe at high speeds while preserving world-locked far shadows.
 function World.refreshNearOcclusion(view, route, state, cfg, pulse)
-    if cfg.occlusionMode == "off" or cfg.occlusionDynamic ~= true or not state.isDriving
+    if cfg.occlusionMode == "off" or resolveOccTargets(cfg) == "static" or not state.isDriving
         or not view or not route or not route.samples then
         return occMapBuf
     end

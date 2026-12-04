@@ -25,12 +25,14 @@ local runtimeSec = 0.0
 
 local routeTimer = 0.0
 local occTimer = 0.0
+local occNearTimer = 0.0
 local occDue = true
+local occNextStep = 0.035
 local occLastRoute = nil
 local occLastPulse = false
 local occLastManS = -999.0
 local occLastMode = nil
-local occLastDyn = nil
+local occLastTargets = nil
 local occLastCamX, occLastCamY, occLastCamZ = 0.0, 0.0, 0.0
 local occLastFwdX, occLastFwdY, occLastFwdZ = 0.0, 1.0, 0.0
 local occStaticIdleSec = 0.0
@@ -544,6 +546,8 @@ end
 local function resetOccSnapshot()
     occLastRoute = nil
     occStaticIdleSec = 0.0
+    occNearTimer = 0.0
+    occNextStep = 0.035
 end
 
 local function occCameraUnchanged(view)
@@ -558,12 +562,12 @@ local function occCameraUnchanged(view)
     return dot >= 0.9999 -- < ~0.8 deg
 end
 
-local function recordOccSnapshot(view, route, pulseActive, manS, mode, dyn)
+local function recordOccSnapshot(view, route, pulseActive, manS, mode, targets)
     occLastRoute = route
     occLastPulse = pulseActive == true
     occLastManS = manS
     occLastMode = mode
-    occLastDyn = dyn == true
+    occLastTargets = targets
     occStaticIdleSec = 0.0
     if view and view.origin and view.forward then
         occLastCamX, occLastCamY, occLastCamZ = view.origin.x, view.origin.y, view.origin.z
@@ -1591,10 +1595,16 @@ registerForEvent("onUpdate", function(dt)
     if prof then progressMs = progressMs + (Perf.nowSec() - t0) * 1000.0 end
 
     -- Run occlusion on the main game thread (onUpdate) to avoid DX12/onDraw PhysX scene lock stalls.
-    -- Full horizon runs on occStep; 3rd-person driving/flight refreshes the near-vehicle zone every frame.
+    -- Full horizon runs on adaptive occNextStep (fast while turning/whipping camera, relaxed when cruising straight);
+    -- 3rd-person driving/flight refreshes the near-vehicle zone up to ~66 Hz (never skipping 60 FPS frames, capping 120-240 FPS).
     occTimer = occTimer + dt
-    local occStep = cfg.occlusionDynamic and 0.035 or 0.045
-    if occTimer >= occStep then
+    occNearTimer = occNearTimer + dt
+    local occTargets = cfg.occlusionTargets or "all"
+    local occDynamic = (occTargets ~= "static")
+    local fastOccStep = occDynamic and 0.035 or 0.045
+    local cruiseOccStep = occDynamic and 0.065 or 0.075
+    local activeOccStep = occNextStep > 0.0 and occNextStep or fastOccStep
+    if occTimer >= activeOccStep then
         occTimer = 0.0
         occDue = true
     end
@@ -1612,27 +1622,34 @@ registerForEvent("onUpdate", function(dt)
             local curManS = (state.activeManeuver and state.activeManeuver.s) or -999.0
             if occDue then
                 occDue = false
+                occNearTimer = 0.0
                 if prof then t0 = Perf.nowSec() end
                 local view = World.captureView(occViewBuf)
-                local canSkipStatic = (cfg.occlusionDynamic ~= true)
+                local canSkipStatic = (not occDynamic)
                     and (not pulse.active)
                     and currentRoute == occLastRoute
                     and occLastPulse == false
                     and occLastMode == cfg.occlusionMode
-                    and occLastDyn == false
+                    and occLastTargets == "static"
                     and math.abs(curManS - occLastManS) < 0.25
                     and occCameraUnchanged(view)
                     and occStaticIdleSec < 0.35
                 if canSkipStatic then
-                    occStaticIdleSec = occStaticIdleSec + occStep
+                    occStaticIdleSec = occStaticIdleSec + activeOccStep
+                    occNextStep = cruiseOccStep
                 else
+                    local camFastPan = (occLastRoute ~= currentRoute) or (occLastTargets ~= occTargets) or (not view) or (not view.forward)
+                        or ((view.forward.x * occLastFwdX + view.forward.y * occLastFwdY + view.forward.z * occLastFwdZ) < 0.9985)
                     occRan = true
                     occlusionMap = World.computeRouteOcclusion(view, currentRoute, state, pulse, cfg)
-                    recordOccSnapshot(view, currentRoute, pulse.active, curManS, cfg.occlusionMode, cfg.occlusionDynamic)
+                    recordOccSnapshot(view, currentRoute, pulse.active, curManS, cfg.occlusionMode, occTargets)
+                    occNextStep = camFastPan and fastOccStep or cruiseOccStep
                 end
                 if prof then occMs = (Perf.nowSec() - t0) * 1000.0 end
-            elseif state.isDriving and cfg.occlusionDynamic == true
+            elseif state.isDriving and occDynamic
+                and occNearTimer >= 0.0150
                 and (pulse.active or Config.hasVisibleSteady(profCur, true)) then
+                occNearTimer = 0.0
                 if prof then t0 = Perf.nowSec() end
                 local view = World.captureView(occViewBuf)
                 local parkedStill = (state.speed or 0.0) < 0.15
@@ -1640,8 +1657,16 @@ registerForEvent("onUpdate", function(dt)
                     and currentRoute == occLastRoute
                     and occLastPulse == false
                     and occLastMode == cfg.occlusionMode
+                    and occLastTargets == occTargets
                     and occCameraUnchanged(view)
                 if not parkedStill then
+                    -- If the user whips the camera suddenly between relaxed cruise ticks, pull the next full pass forward.
+                    if view and view.forward
+                        and (view.forward.x * occLastFwdX + view.forward.y * occLastFwdY + view.forward.z * occLastFwdZ) < 0.996 then
+                        occNextStep = fastOccStep
+                        occDue = true
+                        occTimer = 0.0
+                    end
                     occlusionMap = World.refreshNearOcclusion(view, currentRoute, state, cfg, pulse)
                 end
                 if prof then occMs = (Perf.nowSec() - t0) * 1000.0 end

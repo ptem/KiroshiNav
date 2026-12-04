@@ -23,6 +23,8 @@ local savedDestRadius = { driving = nil, walking = nil }
 
 local OCC_MODES = { "ghost", "hide", "off" }
 local OCC_LABELS = { "Ghost (dim behind obstacles)", "Hide behind obstacles", "Off" }
+local OCC_TARGET_MODES = { "all", "vehicles", "static" }
+local OCC_TARGET_LABELS = { "All (Buildings, Vehicles & Props)", "Buildings & Vehicles", "Buildings & Terrain Only" }
 local RACE_MODES = { "track", "hide" }
 local RACE_LABELS = { "Follow Track", "Hide" }
 local INTERMITTENT_MODES = { "both", "driving", "walking" }
@@ -1260,7 +1262,7 @@ local function drawOcclusionTab(cfg, DEF)
     local v, c
 
     if sectionHeader("Occlusion Tuning:", "beh_occ", cfg, DEF, {
-        "ghostAlpha", "occlusionDynamic", "occlusionMargin", "occlusionFade"
+        "ghostAlpha", "occlusionTargets", "occlusionMargin", "occlusionFade"
     }, "Reset occlusion tuning settings.") then changed = true end
 
     if cfg.occlusionMode == "off" then
@@ -1274,9 +1276,13 @@ local function drawOcclusionTab(cfg, DEF)
         tip("Opacity multiplier for occluded segments in Ghost mode.", DEF.ghostAlpha)
     end
 
-    v, c = ImGui.Checkbox("Include Vehicles & Dynamic Props", cfg.occlusionDynamic)
-    if c then cfg.occlusionDynamic = v; changed = true end
-    tip("Also occlude ground beams and chevrons behind traffic, movable props, and your own vehicle in 3rd-person across the visible beam. Floating turn icons are not occluded.", DEF.occlusionDynamic)
+    local occTgt = cfg.occlusionTargets or "all"
+    local occTgtIdx = occTgt == "vehicles" and 1 or (occTgt == "static" and 2 or 0)
+    local defTgtLabel = DEF.occlusionTargets == "vehicles" and OCC_TARGET_LABELS[2]
+        or (DEF.occlusionTargets == "static" and OCC_TARGET_LABELS[3] or OCC_TARGET_LABELS[1])
+    local newTgt, tc = ImGui.Combo("Occlude Behind##occ_targets", occTgtIdx, OCC_TARGET_LABELS, 3)
+    if tc then cfg.occlusionTargets = OCC_TARGET_MODES[newTgt + 1]; changed = true end
+    tip("Which world obstacles occlude ground beams and chevrons (floating turn icons are never occluded).\n- All: Buildings, terrain, traffic, your 3rd-person car, traffic poles, barriers, and movable props.\n- Buildings & Vehicles: Buildings, terrain, traffic, and your 3rd-person car (skips pole/prop cutouts).\n- Buildings & Terrain Only: Fastest static-only mode; skips dynamic raycasts and per-frame car-hull refresh.", defTgtLabel)
 
     v, c = ImGui.SliderFloat("Occlusion Margin (m)", cfg.occlusionMargin == nil and 0.0 or cfg.occlusionMargin, 0.0, 1.50, "%.2f")
     if c then cfg.occlusionMargin = v; changed = true end

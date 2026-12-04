@@ -32,7 +32,7 @@ Config.DEFAULTS = {
     curveSparseChords = true,
     pruneSpurs = true,
     occlusionMode = "ghost", -- "ghost" | "hide" | "off"
-    occlusionDynamic = true,
+    occlusionTargets = "all", -- "all" | "vehicles" | "static"
     ghostAlpha = 0.15,
     occlusionMargin = 0.0,
     occlusionFade = 1.00,
@@ -433,6 +433,12 @@ function Config.load(path)
         Config.mergeTyped(cfg, decoded)
         if cfg.raceMode ~= "track" and cfg.raceMode ~= "hide" then
             cfg.raceMode = Config.DEFAULTS.raceMode
+        end
+        if decoded.occlusionTargets == nil and decoded.occlusionDynamic == false then
+            cfg.occlusionTargets = "static"
+        end
+        if cfg.occlusionTargets ~= "all" and cfg.occlusionTargets ~= "vehicles" and cfg.occlusionTargets ~= "static" then
+            cfg.occlusionTargets = Config.DEFAULTS.occlusionTargets
         end
     else
         spdlog.warning("[KiroshiNav] Failed to parse config.json; using defaults.")
