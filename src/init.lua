@@ -44,6 +44,11 @@ local occlusionMap = {}
 local fadeRoute = nil
 local fadeElapsed = 0.0
 local fadeDuration = 0.28
+local fadeOccArcPool = {}
+local fadeOccArcCount = 0
+local fadeOccDrawPool = {}
+local fadeOccIntervals = {}
+local fadeOccMap = { intervals = fadeOccIntervals }
 local lastError = nil
 local beamDrawOpts = {}
 local calloutDrawOpts = {}
@@ -1355,9 +1360,11 @@ registerForEvent("onUpdate", function(dt)
         currentRoute = synced
         if not synced then
             fadeRoute = nil
+            fadeOccArcCount = 0
         elseif rebuilt then
             routeRebuilt = true
             routeRebuilds = routeRebuilds + 1
+            local prevOccIntervals = occlusionMap and occlusionMap.intervals or nil
             occlusionMap = {}
             resetOccSnapshot()
             occDue = true
@@ -1371,6 +1378,21 @@ registerForEvent("onUpdate", function(dt)
                 local dur = cfg.recalcCrossFadeDuration or 0.28
                 if dur < 0.10 then dur = 0.10 elseif dur > 0.60 then dur = 0.60 end
                 fadeDuration = dur
+                fadeOccArcCount = 0
+                if prevOccIntervals and #prevOccIntervals > 0 then
+                    local pArc = prevRoute.playerArc or 0.0
+                    for k = 1, #prevOccIntervals do
+                        local iv = prevOccIntervals[k]
+                        local slot = fadeOccArcPool[k]
+                        if not slot then
+                            slot = { 0.0, 0.0 }
+                            fadeOccArcPool[k] = slot
+                        end
+                        slot[1] = iv[1] + pArc
+                        slot[2] = iv[2] + pArc
+                        fadeOccArcCount = k
+                    end
+                end
             end
         end
         if synced then
@@ -1866,9 +1888,28 @@ registerForEvent("onDraw", function()
                 end
             end
             local fPulseMask = pulse.active and Render.makeLayerPulseMasks(pulse.waves, profile, 0.5, fadeRoute, state.isDriving) or nil
+            local fOccMap = nil
+            if cfg.occlusionMode ~= "off" and fadeOccArcCount > 0 then
+                local fArc = fadeRoute.playerArc or 0.0
+                for k = 1, fadeOccArcCount do
+                    local arcIv = fadeOccArcPool[k]
+                    local dst = fadeOccDrawPool[k]
+                    if not dst then
+                        dst = { 0.0, 0.0 }
+                        fadeOccDrawPool[k] = dst
+                    end
+                    dst[1] = arcIv[1] - fArc
+                    dst[2] = arcIv[2] - fArc
+                    fadeOccIntervals[k] = dst
+                end
+                for k = fadeOccArcCount + 1, #fadeOccIntervals do
+                    fadeOccIntervals[k] = nil
+                end
+                fOccMap = fadeOccMap
+            end
             local ms, ops = drawRouteBeam(
                 list, view, fadeRoute, Route.colorForState(fadeRoute.state, cfg),
-                nil, profile, fSteadyMask, fPulseMask, visAlpha * fadeOutCap, lumBoost, prof,
+                fOccMap, profile, fSteadyMask, fPulseMask, visAlpha * fadeOutCap, lumBoost, prof,
                 -1, wipeFront, wipeBand
             )
             beamMs = beamMs + ms

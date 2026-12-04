@@ -918,9 +918,19 @@ local function buildDensePolysFromRuns(rc, occIntervals, occCount, occFade, ghos
 
                     if steps == 1 then
                         local a2F = a2 * prevFade
-                        if maxDev < 0.18
+                        local isCollin = false
+                        if segLen > 2.0 and maxDev < 0.05
                             and math_abs(a2F - polyA[pCursor]) < 0.04
                             and math_abs(pb2 - polyPb[pCursor]) < 0.04 then
+                            local ax, ay = x2 - polyX[pCursor], y2 - polyY[pCursor]
+                            local bx, by = runX[i3] - x2, runY[i3] - y2
+                            local la2, lb2 = ax * ax + ay * ay, bx * bx + by * by
+                            if la2 > 1e-4 and lb2 > 1e-4 then
+                                local dot = ax * bx + ay * by
+                                isCollin = (dot > 0.0) and (dot * dot >= 0.997 * la2 * lb2)
+                            end
+                        end
+                        if isCollin then
                             if dMid > 100.0 then
                                 minDist2 = 36.0
                             elseif dMid > 55.0 then

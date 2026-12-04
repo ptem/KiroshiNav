@@ -514,31 +514,34 @@ local function anchorToPlayer(pts, playerPos, isDriving, queries, allowShortcut,
         end
     end
 
-    -- Trim near-player entry stubs: backward fold-backs and sideways lane-entry hooks
-    -- where forward2D already aligns with out[2]->out[3] rather than out[1]->out[2].
+    -- Trim near-player entry stubs: backward fold-backs, sharp sideways lane-entry hooks,
+    -- and driving diagonal car-to-lane connectors when forward2D already aligns with out[2]->out[3].
     if #out >= 3 then
         local ax, ay = out[2].x - out[1].x, out[2].y - out[1].y
         local la = math.sqrt(ax * ax + ay * ay)
-        local maxStubLen = isDriving and 8.5 or 4.0
-        if la > 1e-3 and la <= maxStubLen then
-            local bx, by = out[3].x - out[2].x, out[3].y - out[2].y
-            local lb = math.sqrt(bx * bx + by * by)
-            if lb > 1e-3 then
-                local s1x, s1y = ax / la, ay / la
-                local s2x, s2y = bx / lb, by / lb
-                local bendDot = s1x * s2x + s1y * s2y
-                local isBackward = (bendDot < -0.25)
-                local isSidewaysHook = false
-                if (not isBackward) and forward2D and bendDot < 0.45 then
-                    local fx, fy = forward2D.x or 0.0, forward2D.y or 0.0
-                    local fLen = math.sqrt(fx * fx + fy * fy)
-                    if fLen > 1e-4 then
-                        fx, fy = fx / fLen, fy / fLen
-                        if (fx * s2x + fy * s2y) > 0.60 and (fx * s1x + fy * s1y) < 0.35 then
-                            isSidewaysHook = true
-                        end
-                    end
+        local bx, by = out[3].x - out[2].x, out[3].y - out[2].y
+        local lb = math.sqrt(bx * bx + by * by)
+        if la > 1e-3 and lb > 1e-3 then
+            local s1x, s1y = ax / la, ay / la
+            local s2x, s2y = bx / lb, by / lb
+            local bendDot = s1x * s2x + s1y * s2y
+            local fx, fy = 0.0, 0.0
+            local hasFwd = false
+            if forward2D then
+                local rawFx, rawFy = forward2D.x or 0.0, forward2D.y or 0.0
+                local fLen = math.sqrt(rawFx * rawFx + rawFy * rawFy)
+                if fLen > 1e-4 then
+                    fx, fy = rawFx / fLen, rawFy / fLen
+                    hasFwd = true
                 end
+            end
+
+            local maxStubLen = isDriving and 8.5 or 4.0
+            local trimmed = false
+            if la <= maxStubLen then
+                local isBackward = (bendDot < -0.25)
+                local isSidewaysHook = (not isBackward) and hasFwd and bendDot < 0.45
+                    and (fx * s2x + fy * s2y) > 0.60 and (fx * s1x + fy * s1y) < 0.35
                 if isBackward or isSidewaysHook then
                     local proj, sep = projectPointToSeg(out[1], out[2], out[3])
                     local maxSep = isDriving and 7.5 or 3.5
@@ -555,6 +558,39 @@ local function anchorToPlayer(pts, playerPos, isDriving, queries, allowShortcut,
                                 table.remove(out, 2)
                             else
                                 table.remove(out, 1)
+                            end
+                            trimmed = true
+                        end
+                    end
+                end
+            end
+
+            -- Straighten driving diagonal car-to-lane connectors (7..63 deg, <= 35m) onto the backward
+            -- extension of out[2]->out[3] when the vehicle is already facing straight down out[2]->out[3].
+            if (not trimmed) and isDriving and hasFwd and la > 2.0 and la <= 35.0 and lb >= 6.0
+                and bendDot >= 0.45 and bendDot <= 0.992 then
+                local fwdDot2 = fx * s2x + fy * s2y
+                local fwdDot1 = fx * s1x + fy * s1y
+                if fwdDot2 >= 0.94 and fwdDot2 > (fwdDot1 + 0.004) then
+                    local dx12, dy12 = out[1].x - out[2].x, out[1].y - out[2].y
+                    local projT = dx12 * s2x + dy12 * s2y
+                    if projT < -1.0 then
+                        local extX = out[2].x + s2x * projT
+                        local extY = out[2].y + s2y * projT
+                        local sepX, sepY = out[1].x - extX, out[1].y - extY
+                        local sep = math.sqrt(sepX * sepX + sepY * sepY)
+                        if sep >= 0.75 and sep <= 7.5 then
+                            local extZ = out[2].z + ((out[3].z - out[2].z) / lb) * projT
+                            if math.abs(extZ - out[1].z) <= 1.2 then
+                                local p1 = { x = out[1].x, y = out[1].y, z = out[1].z + 1.0 }
+                                local pE = { x = extX, y = extY, z = extZ + 1.0 }
+                                local p2 = { x = out[2].x, y = out[2].y, z = out[2].z + 1.0 }
+                                if World.hasClearLOS(p1, pE, queries) and World.hasClearLOS(pE, p2, queries) then
+                                    local snappedZ, didHit = World.snapGroundPoint(extX, extY, extZ, out[1].z, 1.05, 1.35, queries, 2.5)
+                                    if didHit and math.abs(snappedZ - out[1].z) <= 0.85 then
+                                        out[1] = { x = extX, y = extY, z = snappedZ }
+                                    end
+                                end
                             end
                         end
                     end
@@ -642,8 +678,8 @@ local function dpSimplify(pts, eps)
 end
 
 -- Subdivides long sparse driving chords (>= 18m) with a chord-weighted cubic Hermite curve
--- only when both neighboring segments bend in the same direction (2..38 deg), keeping straight
--- approaches to single bends and sharp corners (> 38 deg) straight.
+-- only when both neighboring chords (>= 16m) bend in the same direction (5..38 deg) with
+-- consistent circular curvature, keeping straight approaches, lane-merge stubs, and sharp corners straight.
 local function subdivideSparseCurves(pts)
     local n = #pts
     if n < 3 then return pts end
@@ -670,30 +706,37 @@ local function subdivideSparseCurves(pts)
         if ux and L >= 18.0 and i > 1 and (i + 1) < n then
             local px, py, lPrev = segDir2D(pts[i - 1], pA)
             local nx, ny, lNext = segDir2D(pB, pts[i + 2])
-            if px and nx then
+            if px and nx and lPrev >= 16.0 and lNext >= 16.0 then
                 local angA = signedBendDeg(px, py, ux, uy)
                 local angB = signedBendDeg(ux, uy, nx, ny)
                 local absA, absB = math.abs(angA), math.abs(angB)
-                if absA >= 2.0 and absA <= 38.0 and absB >= 2.0 and absB <= 38.0 and (angA * angB > 0.0) then
-                    -- Inverse chord-length weighting approximates circular arcs under uneven node spacing.
+                local minAng = absA < absB and absA or absB
+                local maxAng = absA > absB and absA or absB
+                local kA = (2.0 * absA) / (lPrev + L)
+                local kB = (2.0 * absB) / (L + lNext)
+                local minK = kA < kB and kA or kB
+                local maxK = kA > kB and kA or kB
+                if minAng >= 5.0 and maxAng <= 38.0 and (angA * angB > 0.0)
+                    and (maxAng / minAng) <= 2.2 and (maxK / minK) <= 2.0 then
+                    -- Clamp neighbor tangent weight <= 0.50 so shorter adjacent chords never over-twist a straightaway.
                     local tAx, tAy = ux, uy
-                    local wPrev = L / (lPrev + L)
-                    local wCurrA = lPrev / (lPrev + L)
+                    local wPrev = math.min(0.50, L / (lPrev + L))
+                    local wCurrA = 1.0 - wPrev
                     local txA = px * wPrev + ux * wCurrA
                     local tyA = py * wPrev + uy * wCurrA
                     local tlA = math.sqrt(txA * txA + tyA * tyA)
                     if tlA > 1e-4 then tAx, tAy = txA / tlA, tyA / tlA end
 
                     local tBx, tBy = ux, uy
-                    local wNext = L / (lNext + L)
-                    local wCurrB = lNext / (lNext + L)
+                    local wNext = math.min(0.50, L / (lNext + L))
+                    local wCurrB = 1.0 - wNext
                     local txB = nx * wNext + ux * wCurrB
                     local tyB = ny * wNext + uy * wCurrB
                     local tlB = math.sqrt(txB * txB + tyB * tyB)
                     if tlB > 1e-4 then tBx, tBy = txB / tlB, tyB / tlB end
 
                     local steps = math.max(3, math.min(16, math.floor(L / 6.0 + 0.5)))
-                    local maxLat = math.min(L * 0.12, 6.0)
+                    local maxLat = math.min(L * 0.08, 3.0)
                     local normX, normY = -uy, ux
                     for s = 1, steps - 1 do
                         local t = s / steps

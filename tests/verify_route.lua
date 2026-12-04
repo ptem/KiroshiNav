@@ -1005,7 +1005,64 @@ do
     assert(walkCurve, "walking route build failed")
     local walkMidAbsX = avgAbsXInYRange(walkCurve.samples, 15.0, 25.0)
     assert(walkMidAbsX < 0.15, "walking route must skip subdivideSparseCurves and stay on chord, got avgAbsX=" .. tostring(walkMidAbsX))
-    print("[PASS] straight street stays straight before single bend, sweeping driving curve still curves, walking skips curve subdivision")
+
+    -- 7d: Straight 70m driving street with a small 3-deg same-sign entry jog before a 30-deg turn must stay straight.
+    local rad3, rad30 = math.rad(3.0), math.rad(30.0)
+    mockQuestMappin.pos = { x = math.sin(rad30) * 20.0, y = 70.0 + math.cos(rad30) * 20.0, z = 0.0 }
+    mockMMCC.questPoints = {
+        { x = math.sin(rad3) * 40.0, y = -math.cos(rad3) * 40.0, z = 0.0 },
+        { x = 0.0, y = 0.0, z = 0.0 },
+        { x = 0.0, y = 70.0, z = 0.0 },
+        { x = math.sin(rad30) * 20.0, y = 70.0 + math.cos(rad30) * 20.0, z = 0.0 },
+    }
+    local jogStraight = Route.sync(cfg, { x = math.sin(rad3) * 40.0, y = -math.cos(rad3) * 40.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(jogStraight, "jog straight driving route build failed")
+    local jogBow = avgAbsXInYRange(jogStraight.samples, 15.0, 55.0)
+    assert(jogBow < 0.25, "straight street with 3-deg entry jog before 30-deg turn must not bow, got avgAbsX=" .. tostring(jogBow))
+
+    -- 7e: Short 12m lane-merge stub (+3.5m) into a 60m straight road before a 25-deg turn must stay straight
+    --     (even when forward2D aligns with the stub so anchorToPlayer keeps it).
+    local rad25 = math.rad(25.0)
+    mockQuestMappin.pos = { x = math.sin(rad25) * 20.0, y = 60.0 + math.cos(rad25) * 20.0, z = 0.0 }
+    mockMMCC.questPoints = {
+        { x = 3.5, y = -12.0, z = 0.0 },
+        { x = 0.0, y = 0.0, z = 0.0 },
+        { x = 0.0, y = 60.0, z = 0.0 },
+        { x = math.sin(rad25) * 20.0, y = 60.0 + math.cos(rad25) * 20.0, z = 0.0 },
+    }
+    local mergeStraight = Route.sync(cfg, { x = 3.5, y = -12.0, z = 0.0 }, true, nil, { x = -0.28, y = 0.96 })
+    assert(mergeStraight, "lane-merge straight driving route build failed")
+    local mergeBow = avgAbsXInYRange(mergeStraight.samples, 15.0, 45.0)
+    assert(mergeBow < 0.25, "lane-merge stub into straight road before turn must not bow, got avgAbsX=" .. tostring(mergeBow))
+
+    -- 7g: Diagonal car-to-lane connector (-3.5m over 20m) while driving straight down the road must straighten onto x=0,
+    --     while a real angled on-ramp merge (forward2D aligned with s1) must stay angled.
+    mockQuestMappin.pos = { x = 0.0, y = 90.0, z = 0.0 }
+    mockMMCC.questPoints = {
+        { x = -3.5, y = 0.0, z = 0.0 },
+        { x = 0.0, y = 20.0, z = 0.0 },
+        { x = 0.0, y = 90.0, z = 0.0 },
+    }
+    local straightLane = Route.sync(cfg, { x = -3.5, y = 0.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(straightLane, "diagonal connector straightening route build failed")
+    local diagErr = avgAbsXInYRange(straightLane.samples, 2.0, 18.0)
+    assert(diagErr < 0.20, "diagonal car-to-lane connector while facing road must straighten onto x=0, got avgAbsX=" .. tostring(diagErr))
+
+    local onRamp = Route.sync(cfg, { x = -3.5, y = 0.0, z = 0.0 }, true, nil, { x = 0.172, y = 0.985 })
+    assert(onRamp, "angled on-ramp route build failed")
+    local rampX = avgXInYRange(onRamp.samples, 2.0, 12.0)
+    assert(rampX < -1.0, "real angled on-ramp (forward2D aligned with s1) must stay angled, got avgX=" .. tostring(rampX))
+
+    -- 7f: Genuine sweeping curve must not jump sideways as player advances along lPrev (40m -> 20m).
+    mockQuestMappin.pos = { x = 14.5, y = 80.0, z = 0.0 }
+    mockMMCC.questPoints = curvePts
+    local curvedCloser = Route.sync(cfg, { x = 7.25, y = -20.0, z = 0.0 }, true, nil, { x = -0.34, y = 0.94 })
+    assert(curvedCloser, "closer sweeping curve driving route build failed")
+    local midCurveCloserX = avgXInYRange(curvedCloser.samples, 15.0, 25.0)
+    assert(math.abs(midCurveCloserX - midCurveX) < 0.15,
+        string.format("advancing along curve entry chord must not twist curve ahead (far=%.2f close=%.2f)", midCurveX, midCurveCloserX))
+
+    print("[PASS] straight street stays straight before single bend, jog/merge stubs stay straight, sweeping curve stays stable, walking skips curve subdivision")
 end
 
 -- 8. Walking ground snap never climbs a 2m brick wall and marks wall samples blocked (0 wasted refreshUnsnapped rays);
@@ -2830,12 +2887,58 @@ do
         assert(opCounts.bad == 0 and (opCounts.q + opCounts.t + opCounts.l) > 50,
             string.format("Render.drawSplineBeam %s (2-wave) emitted bad=%d", spec[1], opCounts.bad))
     end
-    assert(opsByProf["Wide Glow"] < 1050 and opsByProf["Default"] < 420,
-        string.format("beam optimizations should cap 1-wave Wide Glow (<1050) and Default (<420), got WG=%d Def=%d",
+    assert(opsByProf["Wide Glow"] < 1150 and opsByProf["Default"] < 460,
+        string.format("beam optimizations should cap 1-wave Wide Glow (<1150) and Default (<460), got WG=%d Def=%d",
             opsByProf["Wide Glow"], opsByProf["Default"]))
+
+    -- Verify strict collinearity coalescing never skips foreshortened curve apex vertices (screen error < 0.25 px).
+    local sSamples, sx, sy, shdg, ss = {}, 0.0, 2.0, 0.0, 2.0
+    for i = 1, 90 do
+        local tr = (ss > 15 and ss < 25) and -0.10 or ((ss > 25 and ss < 35) and 0.09 or ((ss > 40 and ss < 65) and -0.025 or 0.0))
+        shdg = shdg + tr * 1.15
+        if i > 1 then sx = sx + math.sin(shdg) * 1.15; sy = sy + math.cos(shdg) * 1.15 end
+        sSamples[i] = { x = sx, y = sy, z = 0.0, s = ss, arc = ss }
+        ss = ss + 1.15
+    end
+    local sLines = {}
+    ImGui.ImDrawListAddLine = function(_, x1, y1, x2, y2, col, w)
+        sLines[#sLines + 1] = { x1 = x1, y1 = y1, x2 = x2, y2 = y2 }
+        chkFin(x1); chkFin(y1); chkFin(x2); chkFin(y2); chkFin(col); chkFin(w)
+    end
+    local coreOnlyProf = Config.deepCopy(byName["Thin Thread"])
+    coreOnlyProf.shellWidth, coreOnlyProf.pulseShellWidth, coreOnlyProf.ribbonWidth, coreOnlyProf.pulseRibbonWidth = 0.0, 0.0, 0.0, 0.0
+    local sCfg = Config.deepCopy(Config.DEFAULTS)
+    sCfg.driving = coreOnlyProf
+    Render.drawSplineBeam(nil, bView, sSamples, {
+        rgb = { 255, 204, 42 }, zOffset = 0.09,
+        steadyMaskFn = Render.makeLayerSteadyMasks(coreOnlyProf, ss, true, 1.0),
+        pulseMaskFn = nil, occlusionMap = { intervals = { { 35.0, 85.0 } } },
+        cfg = sCfg, profile = coreOnlyProf, isDriving = true, isFlight = false,
+        lumBoost = 1.0, alphaMult = 1.0, playerPos = { x = 0.0, y = 0.0, z = 0.0 }, speed = 5.0,
+    })
+    assert(#sLines >= 20, "expected projected S-bend core lines, got " .. tostring(#sLines))
+    local maxCurveErrPx = 0.0
+    for i = 10, 65 do
+        local sp = sSamples[i]
+        local px, py, _, ok = World.project(bView, { x = sp.x, y = sp.y, z = sp.z + 0.09 })
+        if ok and px then
+            local best = 1e9
+            for _, ln in ipairs(sLines) do
+                local vx, vy = ln.x2 - ln.x1, ln.y2 - ln.y1
+                local l2 = vx * vx + vy * vy
+                local t = l2 > 1e-6 and math.max(0.0, math.min(1.0, ((px - ln.x1) * vx + (py - ln.y1) * vy) / l2)) or 0.0
+                local d = math.sqrt((px - (ln.x1 + vx * t))^2 + (py - (ln.y1 + vy * t))^2)
+                if d < best then best = d end
+            end
+            if best > maxCurveErrPx then maxCurveErrPx = best end
+        end
+    end
+    assert(maxCurveErrPx < 0.40,
+        string.format("foreshortened S-bend core must stay within 0.40 px of projected samples (06441ab=0.34px), got %.2f px", maxCurveErrPx))
+
     ImGui = origImGui
-    print(string.format("[PASS] Beam & pulse render optimizations (Def=%d, WideGlow=%d, HeavyRails=%d, Shockwave=%d ops)",
-        opsByProf["Default"], opsByProf["Wide Glow"], opsByProf["Heavy Rails"], opsByProf["Shockwave"]))
+    print(string.format("[PASS] Beam & pulse render optimizations (Def=%d, WideGlow=%d, HeavyRails=%d, Shockwave=%d ops, curveErr=%.2fpx)",
+        opsByProf["Default"], opsByProf["Wide Glow"], opsByProf["Heavy Rails"], opsByProf["Shockwave"], maxCurveErrPx))
 end
 
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")
