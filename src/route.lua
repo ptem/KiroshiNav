@@ -73,11 +73,13 @@ local NCPD_VARIANTS = {
 local GIG_VARIANTS = {
     "Gig", "Bounty", "ClientInDistress", "Retrieving", "Sabotage",
     "Thievery", "SOS", "HuntForPsycho", "Fixer", "Courier", "Contract",
+    "Racing", "WorldEncounter",
 }
 local SERVICE_VARIANTS = {
     "ServicePoint", "Ripperdoc", "Gunsmith", "Melee", "Clothes", "Netrunner",
     "MedPoint", "Food", "Junk", "DropPoint", "Apartment", "Tarot",
-    "Bar", "Joytoy", "ForPurchase", "Vehicle",
+    "Bar", "Joytoy", "ForPurchase", "Vehicle", "Motorcycle", "Delamain",
+    "Stash", "Wardrobe", "DogtownGate", "CityTour",
 }
 local QUEST_VARIANTS = {
     "DefaultQuest", "ExclamationMark", "Quest", "Story", "ImportantInteraction",
@@ -91,11 +93,13 @@ local function readMappinVariantInfo(mappin)
     if not variant then return "", "" end
     local rv = tostring(variant)
     local wsOut = ""
-    local group = MappinUtils.GetMappinsGroup(variant)
-    if IsDefined(group) then
-        local ws = NameToString(group:WidgetState())
-        if ws and ws ~= "" and ws ~= "None" then
-            wsOut = ws
+    if MappinUtils and MappinUtils.GetMappinsGroup then
+        local okG, group = pcall(MappinUtils.GetMappinsGroup, variant)
+        if okG and IsDefined(group) then
+            local ws = NameToString(group:WidgetState())
+            if ws and ws ~= "" and ws ~= "None" then
+                wsOut = ws
+            end
         end
     end
     return rv, wsOut
@@ -1137,9 +1141,31 @@ local function trimBlockedDestTail(samples, isDriving, reachedDest)
 end
 
 -- Returns (samples, totalRouteDist, reachedDest); reachedDest reflects raw clipping, not Chaikin shortening.
-local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, queries, playerPos, isFlight)
+-- Resolves sample Z while swimming: surface swimming snaps to dry shore/docks above water level
+-- while holding open-water nodes at swim height; diving follows 3D path Z clamped above seabed.
+local function resolveSwimSampleZ(qx, qy, qz, swimBaseZ, prevSnappedZ, queries, swimMode)
+    local waterZ = swimBaseZ
+    if swimMode == "diving" or qz < (swimBaseZ - 1.5) then
+        waterZ = qz
+    end
+    local probeRef = math.max(waterZ, qz)
+    local hz, didHit = World.snapGroundPoint(qx, qy, probeRef, prevSnappedZ, 1.40, 1.40, queries, 2.5)
+    if didHit then
+        if swimMode ~= "diving" and hz >= (swimBaseZ - 0.80) then
+            return hz, true
+        end
+        if hz > (waterZ - 0.25) and hz <= (waterZ + 0.35) then
+            return hz + 0.25, false
+        end
+    end
+    return waterZ, false
+end
+
+local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, queries, playerPos, snapMode, swimMode)
     if #pts < 2 then return {}, 0.0, true end
 
+    local isFlight = (snapMode == "flight")
+    local isSwim = (snapMode == "swim")
     local nClip, totalRouteDist, wasClipped = clipPolylineSoA(pts, maxDist + ctrlStep * 2.0, spAx, spAy, spAz)
     if nClip < 2 then return {}, totalRouteDist, true end
 
@@ -1152,6 +1178,7 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
     local maxDrop = isDriving and 1.35 or 1.05
     local maxDrift = isDriving and 5.5 or 1.8
     local initialSnapMax = isDriving and 165.0 or 80.0
+    local swimBaseZ = (playerPos and playerPos.z or (nDense >= 1 and dz[1] or 0.0)) - 0.20
     local samples = {}
     local cumS = 0.0
     local prevSnappedZ = nil
@@ -1159,7 +1186,7 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
     local unstreamedRun = 0
     local hadSnapped = false
     local snapStopped = false
-    if (not isFlight) and playerPos and nDense >= 1 then
+    if (not isFlight) and (not isSwim) and playerPos and nDense >= 1 then
         local pdx, pdy = dx[1] - playerPos.x, dy[1] - playerPos.y
         if (pdx * pdx + pdy * pdy) <= 4.5 * 4.5 and math.abs(dz[1] - playerPos.z) <= 2.5 then
             prevSnappedZ = playerPos.z
@@ -1179,6 +1206,23 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
                 z = qz,
                 rawZ = qz,
                 rawSnappedZ = qz,
+                unsnapped = false,
+                arc = cumS,
+                s = cumS,
+            }
+        elseif isSwim then
+            local sz, onShore = resolveSwimSampleZ(qx, qy, qz, swimBaseZ, prevSnappedZ, queries, swimMode)
+            if onShore then
+                prevSnappedZ = sz
+            else
+                prevSnappedZ = nil
+            end
+            samples[i] = {
+                x = qx,
+                y = qy,
+                z = sz,
+                rawZ = qz,
+                rawSnappedZ = sz,
                 unsnapped = false,
                 arc = cumS,
                 s = cumS,
@@ -1239,7 +1283,9 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
     end
 
     local reachedDest = (not wasClipped) and (not hitMaxDist)
-    if not isFlight then
+    if isSwim then
+        smoothSampleZRange(samples, 1, #samples, false)
+    elseif not isFlight then
         local n = #samples
         bridgeSeamGaps(samples, 2, n - 1)
         smoothSampleZRange(samples, 1, n, isDriving)
@@ -1837,7 +1883,7 @@ function Route.updatePlayerProgress(route, playerPos)
             local dz = playerPos.z - pz
             local hSq = dx * dx + dy * dy
             -- 3x vertical penalty separates adjacent decks on road/foot; use 1:1:1 Euclidean in 3D flight.
-            local zWeight = route.isFlight and 1.0 or 9.0
+            local zWeight = (route.snapMode == "flight" or route.snapMode == "swim" or route.isFlight) and 1.0 or 9.0
             local scoreSq = hSq + (dz * dz) * zWeight
             if scoreSq < bestScoreSq then
                 bestScoreSq = scoreSq
@@ -1958,8 +2004,9 @@ local function flightReachTarget(cfg, profile)
     return math.min(2400.0, math.max(520.0, maxFar * fScale * 1.50, (profile.pulseReach or 166.0) * fScale * 1.35))
 end
 
-local function buildFresh(raw, cfg, playerPos, isDriving, forward2D)
-    local isFlight = (raw.isFlight == true)
+local function buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, swimMode)
+    local isFlight = (snapMode == "flight")
+    local isSwim = (snapMode == "swim")
     local queries = isFlight and nil or Game.GetSpatialQueriesSystem()
 
     local profile = isDriving and cfg.driving or cfg.walking
@@ -2009,7 +2056,7 @@ local function buildFresh(raw, cfg, playerPos, isDriving, forward2D)
         ctrlStep = isDriving and 3.5 or 1.5
         sampleStep = isDriving and 1.15 or 0.45
     end
-    local samples, totalDist, reachedDest = buildSpline(simplified, ctrlStep, sampleStep, buildWindow, isDriving, queries, playerPos, isFlight)
+    local samples, totalDist, reachedDest = buildSpline(simplified, ctrlStep, sampleStep, buildWindow, isDriving, queries, playerPos, snapMode, swimMode)
     if #samples < 2 then
         return nil
     end
@@ -2028,6 +2075,8 @@ local function buildFresh(raw, cfg, playerPos, isDriving, forward2D)
         rawWidgetState = raw.rawWidgetState or "",
         color = raw.color,
         isDriving = isDriving,
+        snapMode = snapMode,
+        swimMode = isSwim and swimMode or nil,
         isFlight = isFlight,
         flightRevision = raw.flightRevision,
         isOffRoad = false,
@@ -2064,7 +2113,7 @@ end
 -- Driving requires a nearby snapped anchor (within 3 samples) so it can step across 1..2 sample road seams
 -- without ever jumping over an unstreamed gap onto an overhead deck or casting under a tunnel floor.
 function Route.refreshUnsnapped(route, isDriving)
-    if not route or route.isFlight or not route.samples or #route.samples < 2 then return 0 end
+    if not route or route.isFlight or route.snapMode == "flight" or route.snapMode == "swim" or not route.samples or #route.samples < 2 then return 0 end
     local samples = route.samples
     local n = #samples
     local maxSnapS = isDriving and 145.0 or 55.0
@@ -2248,20 +2297,24 @@ local function hasOpenOffRoadCorridor(playerPos, target)
 end
 
 -- Returns true when an off-road terrain-snapped bearing should replace the road polyline.
-local function shouldUseOffRoad(raw, cfg, playerPos, isDriving, cached)
+local function shouldUseOffRoad(raw, cfg, playerPos, isDriving, cached, isSwimming)
     if raw.isFlight or cfg.offRoadFallback == false or not playerPos or not raw.mappinPos then
         return false
     end
     local directDist = dist2D(playerPos, raw.mappinPos)
-    if directDist < 8.0 then
+    if directDist < (isSwimming and 6.0 or 8.0) then
         return false
     end
-    if (not isDriving) and World.isPlayerIndoors() then
+    if (not isDriving) and (not isSwimming) and World.isPlayerIndoors() then
         return false
     end
 
     local wasOffRoad = (cached and cached.isOffRoad == true)
     if not raw.hasGpsPath then
+        if isSwimming then
+            -- Water has no navmesh GPS; allow direct 3D swim bearing even under bridges or in flooded interiors.
+            return true
+        end
         -- When road GPS drops out at the curb on approach while driving, stop cleanly instead of
         -- cutting across sidewalks/lots; still engage for genuine off-road driving (>= 65m, or already off-road).
         if isDriving and (not wasOffRoad) and directDist < 65.0 then
@@ -2294,8 +2347,9 @@ local function shouldUseOffRoad(raw, cfg, playerPos, isDriving, cached)
     return hasOpenOffRoadCorridor(playerPos, raw.mappinPos)
 end
 
-local function buildOffRoad(raw, cfg, playerPos, isDriving)
+local function buildOffRoad(raw, cfg, playerPos, isDriving, snapMode, swimMode)
     if not playerPos or not raw.mappinPos then return nil end
+    local isSwim = (snapMode == "swim")
     local target = raw.mappinPos
     local totalDist = dist3D(playerPos, target)
     if totalDist < 2.0 then return nil end
@@ -2317,8 +2371,9 @@ local function buildOffRoad(raw, cfg, playerPos, isDriving)
     local maxRise = isDriving and 2.20 or 1.45
     local maxDrop = isDriving and 2.80 or 1.95
     local maxDrift = 12.0
+    local swimBaseZ = playerPos.z - 0.20
     local samples = {}
-    local prevSnappedZ = playerPos.z
+    local prevSnappedZ = isSwim and nil or playerPos.z
     local cumS = 0.0
 
     for i = 0, steps do
@@ -2326,15 +2381,26 @@ local function buildOffRoad(raw, cfg, playerPos, isDriving)
         local qx = playerPos.x + dx * dist
         local qy = playerPos.y + dy * dist
         local qz = playerPos.z + dz * dist
-        local snappedZ, didHit = World.snapGroundPoint(qx, qy, qz, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
-        if didHit then
-            prevSnappedZ = snappedZ
+        local ptZ, snappedForSmooth, isUnsnapped
+        if isSwim then
+            local sz, onShore = resolveSwimSampleZ(qx, qy, qz, swimBaseZ, prevSnappedZ, queries, swimMode)
+            prevSnappedZ = onShore and sz or nil
+            ptZ = sz
+            snappedForSmooth = sz
+            isUnsnapped = false
         else
-            if i > 1 and samples[#samples] and samples[#samples].unsnapped then
-                prevSnappedZ = nil
+            local snappedZ, didHit = World.snapGroundPoint(qx, qy, qz, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
+            if didHit then
+                prevSnappedZ = snappedZ
+            else
+                if i > 1 and samples[#samples] and samples[#samples].unsnapped then
+                    prevSnappedZ = nil
+                end
             end
+            ptZ = didHit and snappedZ or qz
+            snappedForSmooth = didHit and snappedZ or nil
+            isUnsnapped = not didHit
         end
-        local ptZ = didHit and snappedZ or qz
         if #samples > 0 then
             local p = samples[#samples]
             cumS = cumS + dist3D(p, { x = qx, y = qy, z = ptZ })
@@ -2344,8 +2410,8 @@ local function buildOffRoad(raw, cfg, playerPos, isDriving)
             y = qy,
             z = ptZ,
             rawZ = qz,
-            rawSnappedZ = didHit and snappedZ or nil,
-            unsnapped = not didHit,
+            rawSnappedZ = snappedForSmooth,
+            unsnapped = isUnsnapped,
             arc = cumS,
             s = cumS,
         }
@@ -2386,6 +2452,8 @@ local function buildOffRoad(raw, cfg, playerPos, isDriving)
         rawWidgetState = raw.rawWidgetState or "",
         color = raw.color,
         isDriving = isDriving,
+        snapMode = snapMode,
+        swimMode = isSwim and swimMode or nil,
         isOffRoad = true,
         samples = samples,
         maneuvers = maneuvers,
@@ -2436,8 +2504,10 @@ end
 
 -- Syncs cached world-locked route; rebuilds only on destination change, GPS recalc, mode/off-road
 -- switch, or window exhaustion. Tracks moving objectives without firing "new_route" pulses.
+-- swimMode: nil | "surface" | "diving"
 -- Returns: route, changeEvent ("new_route" | "recalc" | nil), rebuilt (bool), err
-function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
+function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode)
+    local normSwim = (not isDriving) and (swimMode == "surface" or swimMode == "diving") and swimMode or nil
     -- Skip marshaling FlightGuidance.GetRoute() when flying on an unchanged revision with enough window ahead.
     local skipFlightRev = nil
     if cached and cached.isFlight and cached.flightRevision ~= nil and (not cached.isMovingTarget)
@@ -2454,7 +2524,9 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
         return nil, nil, false, err
     end
 
-    local useOffRoad = shouldUseOffRoad(raw, cfg, playerPos, isDriving, cached)
+    local isSwimming = (not raw.isFlight) and (normSwim ~= nil)
+    local snapMode = raw.isFlight and "flight" or (isSwimming and "swim" or "ground")
+    local useOffRoad = shouldUseOffRoad(raw, cfg, playerPos, isDriving, cached, isSwimming)
     if (not useOffRoad) and (not raw.hasGpsPath) then
         return nil, nil, false, err
     end
@@ -2505,7 +2577,7 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
                 raw, err = Route.readRaw(cfg, nil)
                 if not raw or not raw.hasGpsPath then return nil, nil, false, err end
             end
-            local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving, forward2D)
+            local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving, snapMode, normSwim) or buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, normSwim)
             return fresh, "new_route", true, nil
         end
 
@@ -2530,7 +2602,7 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
                 cached.isMovingTarget = true
                 cached.movingHoldSec = 3.5
             else
-                local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving, forward2D)
+                local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving, snapMode, normSwim) or buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, normSwim)
                 return fresh, "new_route", true, nil
             end
         end
@@ -2539,6 +2611,9 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
         local flightRevChanged = (raw.isFlight == true) and (not flightChanged)
             and (raw.flightRevision ~= nil) and (cached.flightRevision ~= raw.flightRevision)
         local modeChanged = (cached.isDriving ~= isDriving)
+        local swimChanged = (cached.swimMode ~= normSwim)
+        local swimDepthChanged = isSwimming and playerPos and cached.builtPlayerPos
+            and (math.abs(playerPos.z - cached.builtPlayerPos.z) > 1.2)
         local routeOptsChanged = (not useOffRoad) and (not raw.isFlight) and (
             (isDriving and cached.curveSparseChords ~= (cfg.curveSparseChords ~= false))
             or (cached.pruneSpurs ~= (cfg.pruneSpurs ~= false))
@@ -2559,7 +2634,7 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
         local rawShiftDetected = false
         local recalcDetected = false
         local minProbeTotal = isDriving and 10.0 or 5.0
-        local useRawProbe = (not useOffRoad) and (not cached.isMovingTarget) and not offRoadChanged and not flightChanged and not modeChanged and not strayedOff
+        local useRawProbe = (not useOffRoad) and (not cached.isMovingTarget) and not offRoadChanged and not flightChanged and not modeChanged and not swimChanged and not strayedOff
             and ((not raw.isFlight) or raw.flightRevision == nil)
         if useRawProbe and cached.totalDist > minProbeTotal and cached.rawPoints and #cached.rawPoints >= 2 then
             local nearDist = isDriving
@@ -2610,7 +2685,7 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
             cached.rawShiftTicks = 0
         end
 
-        if not offRoadChanged and not flightChanged and not flightRevChanged and not modeChanged and not routeOptsChanged and not strayedOff and not needMoreWindow and not rawShiftDetected and not recalcDetected and not movingTargetRefresh then
+        if not offRoadChanged and not flightChanged and not flightRevChanged and not modeChanged and not swimChanged and not swimDepthChanged and not routeOptsChanged and not strayedOff and not needMoreWindow and not rawShiftDetected and not recalcDetected and not movingTargetRefresh then
             return cached, nil, false, nil
         end
 
@@ -2619,17 +2694,18 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D)
             if not raw or not raw.hasGpsPath then return nil, nil, false, err end
             rawDest = useOffRoad and raw.mappinPos or raw.points[#raw.points]
         end
-        local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving, forward2D)
+        local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving, snapMode, normSwim) or buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, normSwim)
         carryMovingState(fresh, cached, rawDest, raw.mappinPos)
-        if not useOffRoad and not offRoadChanged and not flightChanged then
+        if not useOffRoad and not offRoadChanged and not flightChanged and not swimChanged then
             preserveLockedManeuvers(fresh, cached, isDriving)
         end
-        -- Suppress recalc pulses while silently updating a moving objective or flight route transition.
-        local ev = (not cached.isMovingTarget) and (not raw.isFlight) and (not flightChanged) and (recalcDetected or strayedOff or offRoadChanged) and "recalc" or nil
+        -- Suppress recalc pulses while silently updating a moving objective, swim transition/depth, or flight transition.
+        local ev = (not cached.isMovingTarget) and (not raw.isFlight) and (not flightChanged) and (not swimChanged) and (not swimDepthChanged)
+            and (recalcDetected or strayedOff or offRoadChanged) and "recalc" or nil
         return fresh, ev, true, nil
     end
 
-    local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving) or buildFresh(raw, cfg, playerPos, isDriving, forward2D)
+    local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving, snapMode, normSwim) or buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, normSwim)
     return fresh, "new_route", true, nil
 end
 

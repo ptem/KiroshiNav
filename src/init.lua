@@ -49,22 +49,16 @@ local cachedOverlayFlags = nil
 local metroRideTag = nil
 local raceHudActive = false
 
-local HARD_HIDE_REASONS = {
-    init = true,
-    no_player = true,
-    disabled = true,
-    menu = true,
-    photo_mode = true,
-    braindance = true,
-}
-
 local state = {
     visible = false,
+    hardHide = true,
     visAlpha = 0.0,
     reason = "init",
     hasRadarLens = true,
     isDriving = false,
     prevIsDriving = false,
+    isSwimming = false,
+    isDiving = false,
     mountInitialized = false,
     inVehicleTransition = false,
     vehiclePoweredOn = false,
@@ -294,12 +288,22 @@ local function initEnums()
         if vehicleEState and vehicleEState.On then
             enumCache.vehicleStateOn = EnumInt(vehicleEState.On)
         end
+        if gamePSMSwimming then
+            if gamePSMSwimming.Surface then
+                enumCache.swimSurface = EnumInt(gamePSMSwimming.Surface)
+            end
+            if gamePSMSwimming.Diving then
+                enumCache.swimDiving = EnumInt(gamePSMSwimming.Diving)
+            end
+        end
         enumCache.ready = true
     end)
     if not ok then
         enumCache.visionDefault = 0
         enumCache.upperAim = 6
     end
+    if enumCache.swimSurface == nil then enumCache.swimSurface = 1 end
+    if enumCache.swimDiving == nil then enumCache.swimDiving = 2 end
 end
 
 -- Static pcall helpers (avoids per-frame closure allocations in updateContext).
@@ -335,8 +339,50 @@ local function callIsDriver(player)
 end
 
 local function callIsAutodrive()
-    local bb = Game.GetBlackboardSystem():Get(defs.UI_AutodriveData)
-    return IsDefined(bb) and bb:GetBool(defs.UI_AutodriveData.AutoDriveEnabled)
+    local ad = defs and defs.UI_AutodriveData
+    if not ad then return false end
+    local bb = Game.GetBlackboardSystem():Get(ad)
+    if not IsDefined(bb) then return false end
+    if ad.AutoDriveEnabled and bb:GetBool(ad.AutoDriveEnabled) then return true end
+    if ad.FreeRoamEnabled and bb:GetBool(ad.FreeRoamEnabled) then return true end
+    if ad.AutoDriveDelamain and bb:GetBool(ad.AutoDriveDelamain) then return true end
+    return false
+end
+
+local function callIsCinematicCamera()
+    local ad = defs and defs.UI_AutodriveData
+    if not (ad and ad.CinematicCameraActive) then return false end
+    local bb = Game.GetBlackboardSystem():Get(ad)
+    return IsDefined(bb) and bb:GetBool(ad.CinematicCameraActive) == true
+end
+
+local function callIsRadialWheelOpen()
+    local qs = defs and defs.UI_QuickSlotsData
+    if not (qs and qs.UIRadialContextRequest) then return false end
+    local bb = Game.GetBlackboardSystem():Get(qs)
+    return IsDefined(bb) and bb:GetBool(qs.UIRadialContextRequest) == true
+end
+
+local function callIsPhoneOverlayOpen()
+    local cd = defs and defs.UI_ComDevice
+    if not cd then return false end
+    local bb = Game.GetBlackboardSystem():Get(cd)
+    if not IsDefined(bb) then return false end
+    if cd.ContactsActive and bb:GetBool(cd.ContactsActive) then return true end
+    if cd.SmsMessengerActive and bb:GetBool(cd.SmsMessengerActive) then return true end
+    return false
+end
+
+local function callIsRemoteVehicleControlled(psm, keys)
+    if not (IsDefined(psm) and keys and keys.EntityIDVehicleRemoteControlled and psm.GetEntityID) then
+        return false
+    end
+    local eid = psm:GetEntityID(keys.EntityIDVehicleRemoteControlled)
+    if not eid then return false end
+    if EntityID and EntityID.IsDefined then
+        return EntityID.IsDefined(eid) == true
+    end
+    return (type(eid) == "table" and (eid.hash or 0) ~= 0) or (type(eid) == "number" and eid ~= 0)
 end
 
 local function callIsRaceInProgress()
@@ -403,68 +449,41 @@ local function isVehiclePoweredOn(vehicle)
     return true
 end
 
-local function updateContext()
-    initEnums()
-    local player = Game.GetPlayer()
-    if not IsDefined(player) then
-        raceHudActive = false
-        state.visible = false
-        state.reason = "no_player"
-        return false
-    end
+local function setHidden(reason, isHard)
+    state.visible = false
+    state.reason = reason
+    state.hardHide = (isHard == true)
+    return false
+end
 
-    local pPos = player:GetWorldPosition()
-    playerPosBuf.x, playerPosBuf.y, playerPosBuf.z = pPos.x, pPos.y, pPos.z
-    state.playerPos = playerPosBuf
+local function readPsmBool(psm, key)
+    return key ~= nil and psm.GetBool ~= nil and psm:GetBool(key) == true
+end
 
-    if not cfg.enabled then
-        state.visible = false
-        state.reason = "disabled"
-        return false
-    end
-
-    if defs then
+local function checkSystemHardHide(player)
+    if defs and defs.UI_System then
         local ui = Game.GetBlackboardSystem():Get(defs.UI_System)
         if IsDefined(ui) and ui:GetBool(defs.UI_System.IsInMenu) then
             radarLensTimer = 0.25
-            state.visible = false
-            state.reason = "menu"
-            return false
+            return "menu"
         end
     end
 
     local photo = Game.GetPhotoModeSystem()
     if IsDefined(photo) and photo:IsPhotoModeActive() then
-        state.visible = false
-        state.reason = "photo_mode"
-        return false
+        return "photo_mode"
     end
 
     local hud = player:GetHudManager()
     if IsDefined(hud) and hud:IsBraindanceActive() then
-        state.visible = false
-        state.reason = "braindance"
-        return false
+        return "braindance"
     end
+    return nil
+end
 
-    if cfg.hideWithoutRadarLens then
-        if radarLensTimer >= 0.25 then
-            radarLensTimer = 0.0
-            state.hasRadarLens = World.hasRadarLens(player)
-        end
-        if not state.hasRadarLens then
-            state.visible = false
-            state.reason = "no_radar_lens"
-            return false
-        end
-    else
-        state.hasRadarLens = true
-    end
-
-    -- Resolve mounted state before ADS/mode checks so first-frame mount/dismount does not use stale isDriving,
-    -- and latch mountPulsePending before early returns so the climb-in animation does not drop the trigger.
-    local vehicle = player:GetMountedVehicle()
-    local mounted = IsDefined(vehicle)
+-- Resolves mount/dismount, climb-in transition, and swimming state before hide gates so early
+-- returns cannot drop mount pulse triggers or leave vehicle/swim transition flags stale.
+local function updateLocomotionState(vehicle, mounted, psm)
     if not state.mountInitialized then
         state.mountInitialized = true
         state.prevIsDriving = mounted
@@ -492,34 +511,147 @@ local function updateContext()
     state.isDriving = mounted
     state.inVehicleTransition = false
 
+    local wasSwimming = state.isSwimming
+    local wasDiving = state.isDiving
+    state.isSwimming = false
+    state.isDiving = false
+
+    if IsDefined(psm) and defs and defs.PlayerStateMachine then
+        local keys = defs.PlayerStateMachine
+        if mounted and enumCache.vehicleTransition ~= nil and keys.Vehicle then
+            if psm:GetInt(keys.Vehicle) == enumCache.vehicleTransition then
+                state.inVehicleTransition = true
+            end
+        elseif (not mounted) and keys.Swimming then
+            local swimVal = psm:GetInt(keys.Swimming)
+            if swimVal == enumCache.swimSurface then
+                state.isSwimming = true
+            elseif swimVal == enumCache.swimDiving then
+                state.isSwimming = true
+                state.isDiving = true
+            end
+        end
+    end
+
+    if (state.isSwimming ~= wasSwimming) or (state.isDiving ~= wasDiving) then
+        routeTimer = 0.15
+    end
+end
+
+local function checkPsmHardHide(psm, mounted)
+    if mounted and defs and defs.UI_AutodriveData then
+        local okCin, cinActive = pcall(callIsCinematicCamera)
+        if okCin and cinActive then
+            return "cinematic_cam"
+        end
+    end
+    if not (IsDefined(psm) and defs and defs.PlayerStateMachine) then
+        return nil
+    end
+    local keys = defs.PlayerStateMachine
+    if readPsmBool(psm, keys.DisplayDeathMenu) then
+        return "death"
+    end
+    if readPsmBool(psm, keys.IsControllingDevice) or readPsmBool(psm, keys.IsControllingCamera) then
+        return "device_control"
+    end
+    if not mounted then
+        local okRem, isRemote = pcall(callIsRemoteVehicleControlled, psm, keys)
+        if okRem and isRemote then
+            return "remote_vehicle"
+        end
+    end
+    if readPsmBool(psm, keys.IsUIZoomDevice) then
+        return "ui_zoom"
+    end
+    if readPsmBool(psm, keys.IsInMinigame) then
+        return "minigame"
+    end
+    return nil
+end
+
+local function checkOverlayHide()
+    if defs and defs.UI_QuickSlotsData then
+        local okRad, radOpen = pcall(callIsRadialWheelOpen)
+        if okRad and radOpen then
+            return "radial_wheel"
+        end
+    end
+    if defs and defs.UI_ComDevice then
+        local okPh, phOpen = pcall(callIsPhoneOverlayOpen)
+        if okPh and phOpen then
+            return "phone"
+        end
+    end
+    return nil
+end
+
+local function updateContext()
+    initEnums()
+    local player = Game.GetPlayer()
+    if not IsDefined(player) then
+        raceHudActive = false
+        state.isSwimming = false
+        state.isDiving = false
+        return setHidden("no_player", true)
+    end
+
+    local pPos = player:GetWorldPosition()
+    playerPosBuf.x, playerPosBuf.y, playerPosBuf.z = pPos.x, pPos.y, pPos.z
+    state.playerPos = playerPosBuf
+
+    if not cfg.enabled then
+        return setHidden("disabled", true)
+    end
+
+    local sysHard = checkSystemHardHide(player)
+    if sysHard then
+        return setHidden(sysHard, true)
+    end
+
+    local vehicle = player:GetMountedVehicle()
+    local mounted = IsDefined(vehicle)
     local psm = player:GetPlayerStateMachineBlackboard()
+    updateLocomotionState(vehicle, mounted, psm)
+
+    local psmHard = checkPsmHardHide(psm, mounted)
+    if psmHard then
+        return setHidden(psmHard, true)
+    end
+
+    if cfg.hideWithoutRadarLens then
+        if radarLensTimer >= 0.25 then
+            radarLensTimer = 0.0
+            state.hasRadarLens = World.hasRadarLens(player)
+        end
+        if not state.hasRadarLens then
+            return setHidden("no_radar_lens", false)
+        end
+    else
+        state.hasRadarLens = true
+    end
+
+    local overlayHide = checkOverlayHide()
+    if overlayHide then
+        return setHidden(overlayHide, false)
+    end
+
     local scannerActive = false
-    if IsDefined(psm) and defs then
+    if IsDefined(psm) and defs and defs.PlayerStateMachine then
         local keys = defs.PlayerStateMachine
         local visionVal = psm:GetInt(keys.Vision)
         scannerActive = visionVal ~= enumCache.visionDefault
 
-        if mounted and enumCache.vehicleTransition ~= nil and keys.Vehicle then
-            local vehState = psm:GetInt(keys.Vehicle)
-            if vehState == enumCache.vehicleTransition then
-                state.inVehicleTransition = true
-            end
-        end
-
         if cfg.hideInDialogue then
             local sceneTier = psm:GetInt(keys.SceneTier)
             if sceneTier and sceneTier >= 3 then
-                state.visible = false
-                state.reason = "dialogue"
-                return false
+                return setHidden("dialogue", false)
             end
         end
 
         if cfg.hideInAds and not state.isDriving then
             if psm:GetInt(keys.UpperBody) == enumCache.upperAim then
-                state.visible = false
-                state.reason = "ads"
-                return false
+                return setHidden("ads", false)
             end
         end
     end
@@ -531,17 +663,13 @@ local function updateContext()
     state.scannerActive = scannerActive
 
     if cfg.hideInCombat and player:IsInCombat() then
-        state.visible = false
-        state.reason = "combat"
-        return false
+        return setHidden("combat", false)
     end
 
     if cfg.hideOnMetro then
         local okMetro, onMetro = pcall(callHasMetroTag, player)
         if okMetro and onMetro then
-            state.visible = false
-            state.reason = "metro"
-            return false
+            return setHidden("metro", false)
         end
     end
 
@@ -549,18 +677,14 @@ local function updateContext()
         if cfg.hideAsPassenger then
             local okDrv, isDriver = pcall(callIsDriver, player)
             if okDrv and not isDriver then
-                state.visible = false
-                state.reason = "passenger"
-                return false
+                return setHidden("passenger", false)
             end
         end
 
         if cfg.hideInAutodrive and defs and defs.UI_AutodriveData then
             local okAd, isAd = pcall(callIsAutodrive)
             if okAd and isAd then
-                state.visible = false
-                state.reason = "autodrive"
-                return false
+                return setHidden("autodrive", false)
             end
         end
 
@@ -573,9 +697,7 @@ local function updateContext()
                 end
             end
             if inRace then
-                state.visible = false
-                state.reason = "race"
-                return false
+                return setHidden("race", false)
             end
         end
 
@@ -586,9 +708,7 @@ local function updateContext()
             state.forward2D.x, state.forward2D.y = vf.x, vf.y
         end
         if not cfg.driving.enabled then
-            state.visible = false
-            state.reason = "driving_disabled"
-            return false
+            return setHidden("driving_disabled", false)
         end
 
         local powered = (state.speed > 0.8) or isVehiclePoweredOn(vehicle)
@@ -604,34 +724,27 @@ local function updateContext()
         state.vehiclePoweredOn = powered
 
         if state.inVehicleTransition then
-            state.visible = false
-            state.reason = "mounting"
-            return false
+            return setHidden("mounting", false)
         end
         if cfg.hideWhenVehicleOff and (not powered) then
-            state.visible = false
-            state.reason = "vehicle_off"
-            return false
+            return setHidden("vehicle_off", false)
         end
     else
         state.speed = 0.0
         if cfg.hideIndoors and World.isPlayerIndoors(player) then
-            state.visible = false
-            state.reason = "indoors"
-            return false
+            return setHidden("indoors", false)
         end
         local okCam, cf = pcall(callCamForward)
         if okCam and cf then
             state.forward2D.x, state.forward2D.y = cf.x, cf.y
         end
         if not cfg.walking.enabled then
-            state.visible = false
-            state.reason = "walking_disabled"
-            return false
+            return setHidden("walking_disabled", false)
         end
     end
 
     state.visible = true
+    state.hardHide = false
     state.reason = "ok"
     return true
 end
@@ -836,7 +949,7 @@ registerForEvent("onUpdate", function(dt)
                 end
             end
         end
-        if (not cfg.smoothFade) or HARD_HIDE_REASONS[state.reason] then
+        if (not cfg.smoothFade) or state.hardHide then
             state.visAlpha = 0.0
             state.uTurnAlpha = 0.0
         else
@@ -990,7 +1103,8 @@ registerForEvent("onUpdate", function(dt)
         routeTick = true
         if prof then t0 = Perf.nowSec() end
         local prevRoute = currentRoute
-        local synced, changeEvent, rebuilt, err = Route.sync(cfg, state.playerPos, state.isDriving, currentRoute, state.forward2D)
+        local swimMode = state.isDiving and "diving" or (state.isSwimming and "surface" or nil)
+        local synced, changeEvent, rebuilt, err = Route.sync(cfg, state.playerPos, state.isDriving, currentRoute, state.forward2D, swimMode)
         lastError = err
         currentRoute = synced
         if not synced then

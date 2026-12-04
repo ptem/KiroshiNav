@@ -613,7 +613,7 @@ local function drawSetupTab(ctx, cfg, DEF)
     tip("Hide walking navigation inside interiors. Does not affect driving in tunnels or garages.", DEF.hideIndoors)
 
     v, c = ImGui.Checkbox("Autodrive", cfg.hideInAutodrive); if c then cfg.hideInAutodrive = v; changed = true end
-    tip("Hide navigation while autodrive is active.", DEF.hideInAutodrive)
+    tip("Hide navigation during Autodrive, Free Roam, or Delamain Taxi rides.", DEF.hideInAutodrive)
     ImGui.SameLine()
     v, c = ImGui.Checkbox("Passenger", cfg.hideAsPassenger); if c then cfg.hideAsPassenger = v; changed = true end
     tip("Hide navigation when riding as a passenger.", DEF.hideAsPassenger)

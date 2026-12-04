@@ -51,7 +51,13 @@ end
 gamePSMVision = { Default = 0 }
 gamePSMVehicle = { Transition = 4 }
 gamePSMUpperBodyStates = { Aim = 6 }
+gamePSMSwimming = { Default = 0, Surface = 1, Diving = 2, Climbing = 3 }
 vehicleEState = { On = 2 }
+EntityID = {
+    IsDefined = function(eid)
+        return type(eid) == "table" and (eid.hash or 0) ~= 0
+    end,
+}
 
 -- Flat ground at Z = 0.0 with unobstructed LOS.
 local mockSpatialQueries = {
@@ -108,7 +114,20 @@ local mockBlackboardState = {
     vehicle = 0,
     sceneTier = 1,
     upperBody = 0,
+    swimming = 0,
     autodrive = false,
+    freeRoam = false,
+    delamain = false,
+    cinematicCam = false,
+    radialWheel = false,
+    contactsActive = false,
+    smsActive = false,
+    deathMenu = false,
+    controllingDevice = false,
+    controllingCamera = false,
+    uiZoomDevice = false,
+    inMinigame = false,
+    remoteVehicleHash = 0,
 }
 
 local mockDefs = {
@@ -118,14 +137,39 @@ local mockDefs = {
         Vehicle = "Vehicle",
         SceneTier = "SceneTier",
         UpperBody = "UpperBody",
+        Swimming = "Swimming",
+        DisplayDeathMenu = "DisplayDeathMenu",
+        IsControllingDevice = "IsControllingDevice",
+        IsControllingCamera = "IsControllingCamera",
+        IsUIZoomDevice = "IsUIZoomDevice",
+        IsInMinigame = "IsInMinigame",
+        EntityIDVehicleRemoteControlled = "EntityIDVehicleRemoteControlled",
     },
-    UI_AutodriveData = { AutoDriveEnabled = "AutoDriveEnabled" },
+    UI_AutodriveData = {
+        AutoDriveEnabled = "AutoDriveEnabled",
+        FreeRoamEnabled = "FreeRoamEnabled",
+        AutoDriveDelamain = "AutoDriveDelamain",
+        CinematicCameraActive = "CinematicCameraActive",
+    },
+    UI_QuickSlotsData = {
+        UIRadialContextRequest = "UIRadialContextRequest",
+    },
+    UI_ComDevice = {
+        ContactsActive = "ContactsActive",
+        SmsMessengerActive = "SmsMessengerActive",
+    },
 }
 
 local mockUIBB = {
     GetBool = function(_, key)
         if key == "IsInMenu" then return mockBlackboardState.inMenu end
         if key == "AutoDriveEnabled" then return mockBlackboardState.autodrive end
+        if key == "FreeRoamEnabled" then return mockBlackboardState.freeRoam end
+        if key == "AutoDriveDelamain" then return mockBlackboardState.delamain end
+        if key == "CinematicCameraActive" then return mockBlackboardState.cinematicCam end
+        if key == "UIRadialContextRequest" then return mockBlackboardState.radialWheel end
+        if key == "ContactsActive" then return mockBlackboardState.contactsActive end
+        if key == "SmsMessengerActive" then return mockBlackboardState.smsActive end
         return false
     end,
 }
@@ -136,7 +180,22 @@ local mockPSMBB = {
         if key == "Vehicle" then return mockBlackboardState.vehicle end
         if key == "SceneTier" then return mockBlackboardState.sceneTier end
         if key == "UpperBody" then return mockBlackboardState.upperBody end
+        if key == "Swimming" then return mockBlackboardState.swimming end
         return 0
+    end,
+    GetBool = function(_, key)
+        if key == "DisplayDeathMenu" then return mockBlackboardState.deathMenu end
+        if key == "IsControllingDevice" then return mockBlackboardState.controllingDevice end
+        if key == "IsControllingCamera" then return mockBlackboardState.controllingCamera end
+        if key == "IsUIZoomDevice" then return mockBlackboardState.uiZoomDevice end
+        if key == "IsInMinigame" then return mockBlackboardState.inMinigame end
+        return false
+    end,
+    GetEntityID = function(_, key)
+        if key == "EntityIDVehicleRemoteControlled" then
+            return { hash = mockBlackboardState.remoteVehicleHash }
+        end
+        return { hash = 0 }
     end,
 }
 
@@ -419,10 +478,11 @@ do
     -- Spy on Route.sync calls driven by init.lua's onUpdate.
     local origSync = Route.sync
     local syncCalls = {}
-    Route.sync = function(c, pos, isDrv, prev, fwd)
-        local r, ev, reb, err = origSync(c, pos, isDrv, prev, fwd)
+    Route.sync = function(c, pos, isDrv, prev, fwd, swimMode)
+        local r, ev, reb, err = origSync(c, pos, isDrv, prev, fwd, swimMode)
         syncCalls[#syncCalls + 1] = {
             isDriving = isDrv,
+            swimMode = swimMode,
             rebuilt = reb,
             event = ev,
             hasFwd = (fwd ~= nil),
@@ -598,6 +658,86 @@ do
     events.onDraw()
     assert(lastUIState.visible == true and lastUIState.reason == "ok",
         "hudCarRaceController:OnUninitialize must clear raceHudActive")
+
+    -- Hard-hides: device/camera takeover, remote-control driving (foot only), UI zoom, minigame, death, cinematic camera.
+    local hardCases = {
+        { field = "controllingDevice", reason = "device_control", mounted = false },
+        { field = "controllingCamera", reason = "device_control", mounted = false },
+        { field = "uiZoomDevice", reason = "ui_zoom", mounted = false },
+        { field = "inMinigame", reason = "minigame", mounted = false },
+        { field = "deathMenu", reason = "death", mounted = false },
+        { field = "cinematicCam", reason = "cinematic_cam", mounted = true },
+    }
+    for _, hc in ipairs(hardCases) do
+        mockPlayer.mounted = hc.mounted
+        if hc.field == "cinematicCam" then lastUICfg.hideInAutodrive = false end
+        mockBlackboardState[hc.field] = true
+        events.onUpdate(0.016)
+        events.onDraw()
+        assert(lastUIState.visible == false and lastUIState.reason == hc.reason and lastUIState.hardHide == true and lastUIState.visAlpha == 0.0,
+            "hard-hide failed for " .. hc.field .. " (reason=" .. tostring(lastUIState.reason) .. ", hard=" .. tostring(lastUIState.hardHide) .. ")")
+        mockBlackboardState[hc.field] = false
+        if hc.field == "cinematicCam" then lastUICfg.hideInAutodrive = true end
+    end
+
+    -- Remote-control driving quickhack hides on foot, but does not hide when mounted in a quest vehicle.
+    mockPlayer.mounted = false
+    mockBlackboardState.remoteVehicleHash = 42
+    events.onUpdate(0.016)
+    events.onDraw()
+    assert(lastUIState.visible == false and lastUIState.reason == "remote_vehicle" and lastUIState.hardHide == true,
+        "remote-control driving on foot must hard-hide")
+    mockPlayer.mounted = true
+    events.onUpdate(0.016)
+    events.onDraw()
+    assert(lastUIState.visible == true and lastUIState.reason == "ok",
+        "mounted vehicle with EntityIDVehicleRemoteControlled set (quest) must stay visible")
+    mockBlackboardState.remoteVehicleHash = 0
+
+    -- Smooth overlay hides: radial wheel and phone contacts/SMS.
+    local overlayCases = {
+        { field = "radialWheel", reason = "radial_wheel" },
+        { field = "contactsActive", reason = "phone" },
+        { field = "smsActive", reason = "phone" },
+    }
+    for _, oc in ipairs(overlayCases) do
+        mockBlackboardState[oc.field] = true
+        events.onUpdate(0.016)
+        events.onDraw()
+        assert(lastUIState.visible == false and lastUIState.reason == oc.reason and lastUIState.hardHide == false,
+            "overlay hide failed for " .. oc.field .. " (reason=" .. tostring(lastUIState.reason) .. ")")
+        mockBlackboardState[oc.field] = false
+    end
+
+    -- Patch 2.3 Autodrive Free Roam and Delamain Taxi under hideInAutodrive.
+    mockPlayer.mounted = true
+    mockBlackboardState.freeRoam = true
+    events.onUpdate(0.016)
+    events.onDraw()
+    assert(lastUIState.visible == false and lastUIState.reason == "autodrive",
+        "FreeRoamEnabled must hide under Autodrive toggle")
+    mockBlackboardState.freeRoam = false
+    mockBlackboardState.delamain = true
+    events.onUpdate(0.016)
+    events.onDraw()
+    assert(lastUIState.visible == false and lastUIState.reason == "autodrive",
+        "AutoDriveDelamain must hide under Autodrive toggle")
+    mockBlackboardState.delamain = false
+
+    -- Swimming state propagation from PSM into Route.sync.
+    mockPlayer.mounted = false
+    mockBlackboardState.swimming = gamePSMSwimming.Surface
+    events.onUpdate(0.016)
+    events.onDraw()
+    assert(lastUIState.visible == true and lastUIState.isSwimming == true and lastUIState.isDiving == false,
+        "surface swimming must stay visible with isSwimming=true")
+    assert(syncCalls[#syncCalls].swimMode == "surface", "Route.sync must receive swimMode='surface'")
+    mockBlackboardState.swimming = gamePSMSwimming.Diving
+    events.onUpdate(0.016)
+    assert(syncCalls[#syncCalls].swimMode == "diving", "Route.sync must receive swimMode='diving'")
+    mockBlackboardState.swimming = gamePSMSwimming.Default
+    events.onUpdate(0.016)
+    assert(syncCalls[#syncCalls].swimMode == nil, "exiting water must clear swimMode to nil")
 
     events.onOverlayClose()
     uiMod.draw = origUIDraw
@@ -1639,6 +1779,126 @@ do
     mockSpatialQueries.SyncRaycastByCollisionGroup = origRay15f
 
     print(string.format("[PASS] Cross-fade gating, -8m sunken tunnel chaining, ramp/curb/kiosk guards, and rebuild GC=%.1f KB", memDeltaKb))
+end
+
+-- 16. Swimming Z-snapping (surface, shore transition, diving, depth tracking) and Patch 2.0-2.3 mappin variants.
+do
+    local cfg = Config.deepCopy(Config.DEFAULTS)
+    local origRay16 = mockSpatialQueries.SyncRaycastByCollisionGroup
+
+    -- 16a: Surface swimming across deep water (seabed=-10m for y<35) toward a dry beach (z=+1.0m for y>=35).
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" then
+            local surfZ = (from.y >= 35.0) and 1.0 or -10.0
+            if from.z >= surfZ and to.z <= surfZ then
+                return true, { position = { x = from.x, y = from.y, z = surfZ }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+    mockMMCC.questPoints = {}
+    mockQuestMappin.pos = { x = 0.0, y = 55.0, z = 1.0 }
+    local swimSurf, evSurf, rebSurf = Route.sync(cfg, { x = 0.0, y = 0.0, z = 0.0 }, false, nil, { x = 0.0, y = 1.0 }, "surface")
+    assert(rebSurf and swimSurf and swimSurf.snapMode == "swim" and swimSurf.swimMode == "surface",
+        "surface swimming off-road route must build in swim snapMode")
+    local openWaterSamples, shoreSamples = 0, 0
+    for _, s in ipairs(swimSurf.samples) do
+        if s.y >= 5.0 and s.y <= 30.0 then
+            assert(math.abs(s.z - (-0.20)) < 0.35, string.format("open-water surface node at y=%.1f must stay near swim Z=-0.20, got %.2f", s.y, s.z))
+            openWaterSamples = openWaterSamples + 1
+        elseif s.y >= 40.0 and s.y <= 52.0 then
+            assert(s.z > 0.70 and s.z < 1.30, string.format("shore node at y=%.1f must climb onto beach z=1.0, got %.2f", s.y, s.z))
+            shoreSamples = shoreSamples + 1
+        end
+    end
+    assert(openWaterSamples >= 20 and shoreSamples >= 10, "surface swim route must cover both water and shore")
+
+    -- 16b: Diving underwater (player z=-9.5m just above seabed=-10.0m, rising toward underwater doorway z=-3.0m)
+    --      must NOT snap down onto the seabed, and must stay >= seabed + 0.25m.
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" and from.z >= -10.0 and to.z <= -10.0 then
+            return true, { position = { x = from.x, y = from.y, z = -10.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+        end
+        return false, nil
+    end
+    mockQuestMappin.pos = { x = 0.0, y = 30.0, z = -3.0 }
+    local diveRoute, _, diveReb = Route.sync(cfg, { x = 0.0, y = 0.0, z = -9.5 }, false, nil, { x = 0.0, y = 1.0 }, "diving")
+    assert(diveReb and diveRoute and diveRoute.snapMode == "swim" and diveRoute.swimMode == "diving",
+        "diving route must build in swim/diving mode")
+    for _, s in ipairs(diveRoute.samples) do
+        assert(s.z >= -9.80, string.format("diving sample at y=%.1f must stay above seabed -10.0, got %.2f", s.y, s.z))
+    end
+    local midDive = diveRoute.samples[math.floor(#diveRoute.samples * 0.5)]
+    assert(midDive.z > -7.2 and midDive.z < -5.2, string.format("mid-dive sample must smoothly rise toward target, got %.2f", midDive.z))
+
+    -- 16c: Diving inside a flooded interior / under a bridge (Static roof blocking +6.5m/+12m corridor
+    --      and low ceiling 1.1m above V) must still build and must NOT lift samples onto the ceiling.
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" then
+            -- Low roof/ceiling slab at z=-3.9..-3.7m and bridge deck at z=+2.0..+8.0m.
+            if from.z >= -3.7 and to.z <= -3.7 then
+                return true, { position = { x = from.x, y = from.y, z = -3.7 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+            if from.z >= -3.9 and from.z <= -3.7 then
+                return true, { position = { x = from.x, y = from.y, z = from.z }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+            if from.z > 0.0 then
+                return true, { position = { x = from.x, y = from.y, z = from.z }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+    mockMMCC.questPoints = {}
+    mockQuestMappin.pos = { x = 0.0, y = 28.0, z = -5.0 }
+    local floodRoute, _, floodReb = Route.sync(cfg, { x = 0.0, y = 0.0, z = -5.0 }, false, nil, { x = 0.0, y = 1.0 }, "diving")
+    assert(floodReb and floodRoute and floodRoute.snapMode == "swim",
+        "diving inside a flooded interior / under a bridge must still build off-road swim route")
+    for _, s in ipairs(floodRoute.samples) do
+        assert(s.z < -4.5, string.format("diving sample at y=%.1f must not lift onto overhead roof -3.7, got %.2f", s.y, s.z))
+    end
+
+    -- 16d: Vertical depth shift > 1.2m while diving triggers a silent rebuild (no recalc chime/pulse).
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" and from.z >= -10.0 and to.z <= -10.0 then
+            return true, { position = { x = from.x, y = from.y, z = -10.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+        end
+        return false, nil
+    end
+    mockQuestMappin.pos = { x = 0.0, y = 30.0, z = -3.0 }
+    local diveShift, evDepth, rebDepth = Route.sync(cfg, { x = 0.0, y = 2.0, z = -7.8 }, false, diveRoute, { x = 0.0, y = 1.0 }, "diving")
+    assert(rebDepth == true and evDepth == nil and diveShift ~= diveRoute,
+        "diving depth shift >1.2m must rebuild silently without recalc event")
+
+    -- 16e: Exiting water (swimMode=nil) silently switches back to ground snapMode.
+    mockSpatialQueries.SyncRaycastByCollisionGroup = origRay16
+    mockQuestMappin.pos = { x = 0.0, y = 40.0, z = 0.0 }
+    mockMMCC.questPoints = makeLine(0.0, { 0, 20, 40 })
+    local landRoute, evLand, rebLand = Route.sync(cfg, { x = 0.0, y = 0.0, z = 0.0 }, false, diveShift, { x = 0.0, y = 1.0 }, nil)
+    assert(rebLand == true and evLand == nil and landRoute.snapMode == "ground" and landRoute.swimMode == nil,
+        "exiting water must silently rebuild into ground snapMode")
+
+    -- 16e: Patch 2.0-2.3 / Phantom Liberty mappin variant categorization.
+    local origVariant = mockQuestMappin.GetVariant
+    local variantExpect = {
+        { variant = "Zzz18_RacingVariant", expected = "gig" },
+        { variant = "Zzz12_WorldEncounterVariant", expected = "gig" },
+        { variant = "Zzz19_DelamainTaxiVariant", expected = "service" },
+        { variant = "Zzz20_DelamainTaxiDestinationVariant", expected = "service" },
+        { variant = "Zzz03_MotorcycleVariant", expected = "service" },
+        { variant = "Zzz07_PlayerStashVariant", expected = "service" },
+        { variant = "Zzz08_WardrobeVariant", expected = "service" },
+        { variant = "Zzz13_DogtownGateVariant", expected = "service" },
+        { variant = "Zzz22_CityTourLandmark", expected = "service" },
+    }
+    for _, vc in ipairs(variantExpect) do
+        mockQuestMappin.GetVariant = function() return vc.variant end
+        local rawV = Route.readRaw(cfg)
+        assert(rawV and rawV.state == vc.expected,
+            string.format("variant %s expected category '%s', got '%s'", vc.variant, vc.expected, tostring(rawV and rawV.state)))
+    end
+    mockQuestMappin.GetVariant = origVariant
+
+    print("[PASS] Swimming snapMode (surface, shore climb, diving, silent depth shift, water exit) and 2.x mappin variants")
 end
 
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")
