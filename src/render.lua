@@ -593,8 +593,11 @@ local function projectMorphingRibbonRuns(
     runCount = 0
     runPts = 0
     runCurStart = 0
-    local targetStep = isDriving and 0.16 or 0.08
+    local baseStep = isDriving and 0.16 or 0.08
     local radSpan = pRibR - sRibR
+    local absRadSpan = math_abs(radSpan)
+    local camX, camY = view.origin.x, view.origin.y
+    local pxPerM = view.h / (2.0 * view.tanHalfFov)
 
     for i = 1, n - 1 do
         local a0, a1 = alphas[i], alphas[i + 1]
@@ -610,11 +613,21 @@ local function projectMorphingRibbonRuns(
                 local segArc = math_abs((sp1.arc or s1) - (sp0.arc or s0))
                 local nearHit = hasWorldPulse and hasRibNear
                     and segOverlapsNearBand(sp0, sp1, sp0.z + zOffset, sp1.z + zOffset, refX, refY, ribNearLo, ribNearHi)
-                local pulseHit = math_abs(pb1 - pb0) > 0.035 or segOverlapsPulseFront(s0, s1, sp0.arc, sp1.arc)
-                local needsSub = (not tEdge) and segArc > targetStep * 1.25 and (pulseHit or nearHit)
+                local dcx = sp0.x - camX
+                local dcy = sp0.y - camY
+                local dCam = math_sqrt(dcx * dcx + dcy * dcy)
+                if dCam < 4.0 then dCam = 4.0 end
+                local distScale = dCam * (1.0 / 18.0)
+                if distScale < 1.0 then distScale = 1.0 elseif distScale > 6.0 then distScale = 6.0 end
+                local effStep = baseStep * distScale
+                local dPb = math_abs(pb1 - pb0)
+                local overFront = segOverlapsPulseFront(s0, s1, sp0.arc, sp1.arc)
+                local morphPx = absRadSpan * (overFront and 1.0 or dPb) * (pxPerM / dCam)
+                local pulseHit = (morphPx >= 0.75) and (overFront or dPb > 0.035)
+                local needsSub = (not tEdge) and segArc > effStep * 1.25 and (pulseHit or nearHit)
 
                 if needsSub then
-                    local subN = pulseHit and math_floor(segArc / targetStep + 0.5) or 8
+                    local subN = pulseHit and math_floor(segArc / effStep + 0.5) or 8
                     if subN < 2 then subN = 2 elseif subN > 16 then subN = 16 end
                     local invSub = 1.0 / subN
                     local smR0, smR1 = sRibSmRaw[i] or 0.0, sRibSmRaw[i + 1] or 0.0
@@ -890,17 +903,34 @@ local function buildDensePolysFromRuns(rc, occIntervals, occCount, occFade, ghos
                             local dhMid = (dh1 and dh2) and ((dh1 + dh2) * 0.5) or nil
                             local mM = evalVertexFade(sMid, dhMid)
                             if math_abs(prevFade - m2) > 0.02 or math_abs(prevFade - mM) > 0.02 or math_abs(m2 - mM) > 0.02 then
-                                steps = 8
+                                local fadeSteps = math_floor(segLen * 0.34 + 0.5)
+                                if fadeSteps < 2 then fadeSteps = 2 elseif fadeSteps > 8 then fadeSteps = 8 end
+                                if fadeSteps > steps then steps = fadeSteps end
                             end
                         end
                         prevFade = m2
                     end
 
                     local d1, d2 = runD[i1], runD[i2]
-                    local minDist2 = ((d1 + d2) > 120.0 and maxDev < 0.5) and 4.0 or 1.44
+                    local dMid = (d1 + d2) * 0.5
+                    local minDist2 = (dMid > 60.0 and maxDev < 0.5) and 4.0 or 1.44
                     local isLastSeg = (k == rEnd - 1)
 
                     if steps == 1 then
+                        local a2F = a2 * prevFade
+                        if maxDev < 0.18
+                            and math_abs(a2F - polyA[pCursor]) < 0.04
+                            and math_abs(pb2 - polyPb[pCursor]) < 0.04 then
+                            if dMid > 100.0 then
+                                minDist2 = 36.0
+                            elseif dMid > 55.0 then
+                                minDist2 = 20.25
+                            elseif dMid > 20.0 then
+                                minDist2 = 9.0
+                            else
+                                minDist2 = 2.25
+                            end
+                        end
                         local ddx = x2 - polyX[pCursor]
                         local ddy = y2 - polyY[pCursor]
                         if (ddx * ddx + ddy * ddy) >= minDist2 or isLastSeg then
@@ -908,7 +938,7 @@ local function buildDensePolysFromRuns(rc, occIntervals, occCount, occFade, ghos
                             polyX[pCursor]  = x2
                             polyY[pCursor]  = y2
                             polyD[pCursor]  = d2
-                            polyA[pCursor]  = a2 * prevFade
+                            polyA[pCursor]  = a2F
                             polyPb[pCursor] = pb2
                         end
                     else
@@ -1036,47 +1066,67 @@ end
 -- Emits a mitered quad/triangle strip from stHw[1..n] (half-widths) and stA[1..n] (alphas).
 local function emitMiteredStrip(list, pStart, n, r, g, b)
     if n < 2 then return end
-    local off = pStart - 1
-    for i = 1, n do
-        local idx = off + i
+
+    -- Trim to the active visible vertex span so fading/LOD strips skip inactive tails.
+    local firstSeg, lastSeg = 0, 0
+    for i = 1, n - 1 do
+        if (stA[i] + stA[i + 1]) > 0.008 and (stHw[i] > 0.05 or stHw[i + 1] > 0.05) then
+            if firstSeg == 0 then firstSeg = i end
+            lastSeg = i
+        end
+    end
+    if firstSeg == 0 then return end
+
+    local vStart = firstSeg
+    local spanN = (lastSeg + 1) - vStart + 1
+    local subPStart = pStart + vStart - 1
+    local off = subPStart - 1
+    local srcOff = vStart - 1
+    local maxHw = 0.0
+    for j = 1, spanN do
+        local idx = off + j
         local px, py = polyX[idx], polyY[idx]
-        local hw = stHw[i]
+        local hw = stHw[srcOff + j]
+        if hw > maxHw then maxHw = hw end
         local ox = polyNx[idx] * hw
         local oy = polyNy[idx] * hw
-        stLx[i] = px + ox
-        stLy[i] = py + oy
-        stRx[i] = px - ox
-        stRy[i] = py - oy
+        stLx[j] = px + ox
+        stLy[j] = py + oy
+        stRx[j] = px - ox
+        stRy[j] = py - oy
     end
 
-    collapseSwallowtails(pStart, n, stLx, stLy)
-    collapseSwallowtails(pStart, n, stRx, stRy)
+    if maxHw >= 1.8 then
+        collapseSwallowtails(subPStart, spanN, stLx, stLy)
+        collapseSwallowtails(subPStart, spanN, stRx, stRy)
+    end
 
     local track = Perf.enabled
     local emitted = 0
-    for i = 1, n - 1 do
-        local a = (stA[i] + stA[i + 1]) * 0.5
-        if a > 0.004 and (stHw[i] > 0.05 or stHw[i + 1] > 0.05) then
+    for j = 1, spanN - 1 do
+        local si = srcOff + j
+        local a = (stA[si] + stA[si + 1]) * 0.5
+        if a > 0.004 and (stHw[si] > 0.05 or stHw[si + 1] > 0.05) then
             local col = abgrRGB(r, g, b, a)
             if col ~= 0 then
-                local dlx, dly = stLx[i + 1] - stLx[i], stLy[i + 1] - stLy[i]
-                local drx, dry = stRx[i + 1] - stRx[i], stRy[i + 1] - stRy[i]
+                local dlx, dly = stLx[j + 1] - stLx[j], stLy[j + 1] - stLy[j]
+                local drx, dry = stRx[j + 1] - stRx[j], stRy[j + 1] - stRy[j]
                 local sameL = (dlx * dlx + dly * dly) < 0.04
                 local sameR = (drx * drx + dry * dry) < 0.04
                 if sameL and sameR then
                     -- Collapsed zero-area segment
                 elseif sameR then
                     ImGui.ImDrawListAddTriangleFilled(list,
-                        stLx[i], stLy[i], stRx[i], stRy[i], stLx[i + 1], stLy[i + 1], col)
+                        stLx[j], stLy[j], stRx[j], stRy[j], stLx[j + 1], stLy[j + 1], col)
                     if track then emitted = emitted + 1 end
                 elseif sameL then
                     ImGui.ImDrawListAddTriangleFilled(list,
-                        stLx[i], stLy[i], stRx[i], stRy[i], stRx[i + 1], stRy[i + 1], col)
+                        stLx[j], stLy[j], stRx[j], stRy[j], stRx[j + 1], stRy[j + 1], col)
                     if track then emitted = emitted + 1 end
                 else
                     ImGui.ImDrawListAddQuadFilled(list,
-                        stLx[i], stLy[i], stRx[i], stRy[i],
-                        stRx[i + 1], stRy[i + 1], stLx[i + 1], stLy[i + 1], col)
+                        stLx[j], stLy[j], stRx[j], stRy[j],
+                        stRx[j + 1], stRy[j + 1], stLx[j + 1], stLy[j + 1], col)
                     if track then emitted = emitted + 1 end
                 end
             end
@@ -1124,6 +1174,8 @@ end
 local function drawShellPolys(list, polyCount, r, g, b, sShellW, pShellW, sShellL, pShellL, refPx, shellMinPx, shellMaxPx)
     local sr, sg, sb = brightenRGB(r, g, b, 0.04)
     local maxCapBase = shellMaxPx * 1.8
+    local wA2 = SHELL_AWEIGHT[2]
+    local wA4 = SHELL_AWEIGHT[4]
 
     for p = 1, polyCount do
         local pStart = polyStarts[p]
@@ -1131,8 +1183,9 @@ local function drawShellPolys(list, polyCount, r, g, b, sShellW, pShellW, sShell
         local n = pEnd - pStart + 1
         local off = pStart - 1
         local anyVis = false
+        local maxBaseW = 0.0
 
-        -- Precompute base width and base alpha once per vertex for all 5 concentric shell strips.
+        -- Precompute base width and base alpha once per vertex for concentric shell strips.
         for i = 1, n do
             local idx = off + i
             local pb = polyPb[idx]
@@ -1148,27 +1201,56 @@ local function drawShellPolys(list, polyCount, r, g, b, sShellW, pShellW, sShell
                 local depth = d > 1.2 and d or 1.2
                 local ppx = (refPx / depth) * (0.24 + 0.76 * ca) * 0.85
                 if ppx < shellMinPx then ppx = shellMinPx elseif ppx > shellMaxPx then ppx = shellMaxPx end
-                shBaseHw[i] = ppx * wParam
-                shBaseA[i] = a * smoothstep(0.0, 0.25, wParam) * lParam
-                if shBaseA[i] > 0.001 then anyVis = true end
+                local bw = ppx * wParam
+                if bw > maxCapBase then bw = maxCapBase end
+                shBaseHw[i] = bw
+                if bw > maxBaseW then maxBaseW = bw end
+                local ba = a * smoothstep(0.0, 0.25, wParam) * lParam
+                shBaseA[i] = ba
+                if ba > 0.001 then anyVis = true end
             end
         end
 
+        -- Smoothly fold intermediate strips 2 & 4 into {1, 3, 5} over 10..15 px (conserves radial energy within ~2%).
         if anyVis then
             for L = 1, SHELL_COUNT do
-                local wFrac = SHELL_WFRAC[L]
-                local aWeight = SHELL_AWEIGHT[L]
-                local capW = maxCapBase * wFrac
-                for i = 1, n do
-                    local w = shBaseHw[i] * wFrac
-                    if w > capW then w = capW end
-                    local hw = w * 0.5
-                    stHw[i] = hw >= 0.05 and hw or 0.0
-                    local a = shBaseA[i] * aWeight
-                    if a < 0.0 then a = 0.0 elseif a > 0.22 then a = 0.22 end
-                    stA[i] = a
+                if not ((L == 2 or L == 4) and maxBaseW <= 10.0) then
+                    local wFrac = SHELL_WFRAC[L]
+                    local aWeight = SHELL_AWEIGHT[L]
+                    for i = 1, n do
+                        local bw = shBaseHw[i]
+                        local hw = bw * wFrac * 0.5
+                        stHw[i] = hw >= 0.05 and hw or 0.0
+                        local ba = shBaseA[i]
+                        local a = ba * aWeight
+                        if a < 0.0 then a = 0.0 elseif a > 0.22 then a = 0.22 end
+                        if bw < 15.0 and a > 0.0 then
+                            local t5 = smoothstep(10.0, 15.0, bw)
+                            if L == 2 or L == 4 then
+                                a = a * t5
+                            else
+                                local k = 1.0 - t5
+                                if L == 1 then
+                                    local a2 = ba * wA2
+                                    if a2 > 0.22 then a2 = 0.22 end
+                                    a = 1.0 - (1.0 - a) * (1.0 - k * a2 * 0.30)
+                                elseif L == 3 then
+                                    local a2 = ba * wA2
+                                    if a2 > 0.22 then a2 = 0.22 end
+                                    local a4 = ba * wA4
+                                    if a4 > 0.22 then a4 = 0.22 end
+                                    a = 1.0 - (1.0 - a) * (1.0 - k * a2 * 0.70) * (1.0 - k * a4 * 0.50)
+                                else
+                                    local a4 = ba * wA4
+                                    if a4 > 0.22 then a4 = 0.22 end
+                                    a = 1.0 - (1.0 - a) * (1.0 - k * a4 * 0.50)
+                                end
+                            end
+                        end
+                        stA[i] = a
+                    end
+                    emitMiteredStrip(list, pStart, n, sr, sg, sb)
                 end
-                emitMiteredStrip(list, pStart, n, sr, sg, sb)
             end
         end
     end
@@ -1261,6 +1343,8 @@ local function drawRibbonPolys(list, polyCount, r, g, b, sRibW, pRibW, sRibL, pR
         local n = pEnd - pStart + 1
         local off = pStart - 1
         local maxCoreW = 0.0
+        local maxGlowA = 0.0
+        local maxGlowHw = 0.0
         local anyVis = false
 
         for i = 1, n do
@@ -1285,15 +1369,21 @@ local function drawRibbonPolys(list, polyCount, r, g, b, sRibW, pRibW, sRibL, pR
                 shBaseHw[i] = cw
                 if cw > maxCoreW then maxCoreW = cw end
                 local gw = cw > 0.1 and (cw * 1.2) or 0.0 -- half-width of (cw * 2.4)
-                stHw[i] = gw >= 0.05 and gw or 0.0
-                stA[i] = clamp(a * 0.11 * lParam, 0.0, 0.20)
+                local glowHw = gw >= 0.05 and gw or 0.0
+                local glowA = clamp(a * 0.11 * lParam, 0.0, 0.20)
+                stHw[i] = glowHw
+                stA[i] = glowA
+                if glowHw > maxGlowHw then maxGlowHw = glowHw end
+                if glowA > maxGlowA then maxGlowA = glowA end
                 shBaseA[i] = clamp(a * 0.62 * lParam, 0.0, 0.96)
                 anyVis = true
             end
         end
 
         if anyVis then
-            emitMiteredStrip(list, pStart, n, r, g, b)
+            if maxGlowA > 0.006 and maxGlowHw >= 0.75 then
+                emitMiteredStrip(list, pStart, n, r, g, b)
+            end
             for i = 1, n do
                 stHw[i] = shBaseHw[i]
                 stA[i] = shBaseA[i]

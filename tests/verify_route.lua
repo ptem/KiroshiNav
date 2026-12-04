@@ -2671,12 +2671,171 @@ do
             smoothEdgeRays, sharpEdgeRays))
     wallAtY = nil
 
+    -- 20h: Hidden-at-rest pulse trailing-edge clipping advances minCheckS behind faded tail and skips refreshNearOcclusion,
+    --      while still pulling minCheckS back for close maneuvers.
+    local pulseOnlyCfg = Config.deepCopy(occCfg)
+    pulseOnlyCfg.driving.coreLuminosity = 0.0
+    pulseOnlyCfg.driving.shellLuminosity = 0.0
+    pulseOnlyCfg.driving.ribbonLuminosity = 0.0
+    pulseOnlyCfg.driving.steadyLuminosity = 0.0
+    local earlyPulse = {
+        active = true, reach = 166.0,
+        waves = { {
+            elapsed = 0.30, duration = 2.0, maxDecay = 0.80,
+            speed = 135.0, reach = 166.0, startS = 8.0,
+            route = drvRoute, originArc = 0.0, startArc = 8.0, reachArc = 166.0,
+        } },
+    }
+    resetQfCounts()
+    World.computeRouteOcclusion(tppView, drvRoute, cityState, earlyPulse, pulseOnlyCfg)
+    local earlyFullRays = qfCounts.total
+    assert(earlyFullRays > 0 and qfCounts.minY <= 10.0,
+        "early hidden-at-rest pulse must probe near startArc, got minY=" .. tostring(qfCounts.minY))
+    resetQfCounts()
+    World.refreshNearOcclusion(tppView, drvRoute, cityState, pulseOnlyCfg, earlyPulse)
+    assert(qfCounts.total > 0, "early hidden-at-rest pulse must refresh near occlusion, got 0 rays")
+
+    local latePulse = {
+        active = true, reach = 166.0,
+        waves = { {
+            elapsed = 1.30, duration = 2.0, maxDecay = 0.80,
+            speed = 135.0, reach = 166.0, startS = 8.0,
+            route = drvRoute, originArc = 0.0, startArc = 8.0, reachArc = 166.0,
+        } },
+    }
+    resetQfCounts()
+    World.computeRouteOcclusion(tppView, drvRoute, cityState, latePulse, pulseOnlyCfg)
+    local lateFullRays = qfCounts.total
+    assert(lateFullRays > 0 and qfCounts.minY >= 58.0,
+        string.format("late hidden-at-rest pulse must clip faded near tail (minY>=58), got minY=%.1f rays=%d",
+            qfCounts.minY, lateFullRays))
+    resetQfCounts()
+    World.refreshNearOcclusion(tppView, drvRoute, cityState, pulseOnlyCfg, latePulse)
+    assert(qfCounts.total == 0,
+        "late hidden-at-rest pulse with tail past NEAR_OCC_S must fire 0 near rays, got " .. tostring(qfCounts.total))
+
+    local lateManState = {
+        isDriving = true, horizon = 176.0, speed = 5.0, smoothSpeed = 5.0,
+        playerPos = { x = 0.0, y = 0.0, z = 0.0 }, forward2D = { x = 0.0, y = 1.0 },
+        activeManeuver = { kind = "turn", s = 14.0 },
+    }
+    resetQfCounts()
+    World.computeRouteOcclusion(tppView, drvRoute, lateManState, latePulse, pulseOnlyCfg)
+    assert(qfCounts.minY <= 14.0,
+        "late pulse with close active maneuver must still occlude callout zone, got minY=" .. tostring(qfCounts.minY))
+
     -- Restore mocks.
     QueryFilter = origQF
     mockSpatialQueries.SyncRaycastByQueryFilter = origSyncQF
     mockSpatialQueries.SyncRaycastByCollisionGroup = origRay20
-    print(string.format("[PASS] Free occlusion wins (3PP hwy=%d full/%d near, 1PP hwy=%d full/0 near, FramedTurns=%d, edge=%d vs %d)",
-        tppHwyFullRays, tppHwyNearRays, fppHwyFullRays, turnsRays, smoothEdgeRays, sharpEdgeRays))
+    print(string.format("[PASS] Free occlusion wins (3PP hwy=%d full/%d near, 1PP hwy=%d full/0 near, FramedTurns=%d, edge=%d vs %d, tailClip=%d)",
+        tppHwyFullRays, tppHwyNearRays, fppHwyFullRays, turnsRays, smoothEdgeRays, sharpEdgeRays, lateFullRays))
+end
+
+-- Test Suite 21: Beam & pulse render optimizations (coalescing, 5->3 Shell LOD, span trimming, morphing ribbons)
+do
+    local Render = require("render")
+    local Profiles = require("profiles")
+    local origImGui = ImGui
+    local opCounts = { q = 0, t = 0, l = 0, bad = 0 }
+    local function chkFin(v)
+        if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then
+            opCounts.bad = opCounts.bad + 1
+        end
+    end
+    ImGui = {
+        ImDrawListAddQuadFilled = function(_, x1, y1, x2, y2, x3, y3, x4, y4, col)
+            opCounts.q = opCounts.q + 1
+            chkFin(x1); chkFin(y1); chkFin(x2); chkFin(y2); chkFin(x3); chkFin(y3); chkFin(x4); chkFin(y4); chkFin(col)
+        end,
+        ImDrawListAddTriangleFilled = function(_, x1, y1, x2, y2, x3, y3, col)
+            opCounts.t = opCounts.t + 1
+            chkFin(x1); chkFin(y1); chkFin(x2); chkFin(y2); chkFin(x3); chkFin(y3); chkFin(col)
+        end,
+        ImDrawListAddLine = function(_, x1, y1, x2, y2, col, w)
+            opCounts.l = opCounts.l + 1
+            chkFin(x1); chkFin(y1); chkFin(x2); chkFin(y2); chkFin(col); chkFin(w)
+        end,
+    }
+
+    local bSamples = {}
+    local bx, by, bz, hdg, bs = 0.0, -5.0, 0.0, 0.0, -5.0
+    for i = 1, 220 do
+        local tr = (bs > 25 and bs < 45) and 0.012 or ((bs > 60 and bs < 85) and -0.045 or 0.0)
+        hdg = hdg + tr * 1.15
+        if i > 1 then
+            bx = bx + math.sin(hdg) * 1.15
+            by = by + math.cos(hdg) * 1.15
+            bz = math.sin(bs * 0.025) * 0.5
+        end
+        bSamples[i] = { x = bx, y = by, z = bz, s = bs, arc = bs + 5.0 }
+        bs = bs + 1.15
+    end
+    local bRoute = { samples = bSamples, totalDist = bs, playerArc = 5.0 }
+    local bView = {
+        origin = { x = 0.0, y = -4.5, z = 2.3 },
+        forward = { x = 0.0, y = math.cos(-0.09), z = math.sin(-0.09) },
+        right = { x = 1.0, y = 0.0, z = 0.0 },
+        up = { x = 0.0, y = -math.sin(-0.09), z = math.cos(-0.09) },
+        tanHalfFov = math.tan(math.rad(40)), aspect = 2560 / 1440, w = 2560, h = 1440, ox = 0, oy = 0,
+    }
+    local bOcc = { intervals = { { 18.0, 24.0 }, { 41.0, 42.5 }, { 78.0, 94.0 } } }
+    local byName = {}
+    for _, p in ipairs(Profiles.list("driving")) do byName[p.name] = p.data end
+
+    local opsByProf = {}
+    for _, spec in ipairs({ { "Default", 0.58 }, { "Wide Glow", 0.88 }, { "Heavy Rails", 0.62 }, { "Shockwave", 0.52 } }) do
+        local prof = byName[spec[1]]
+        local bCfg = Config.deepCopy(Config.DEFAULTS)
+        bCfg.driving = prof
+        local singleWave = {
+            {
+                elapsed = spec[2], duration = 4.0, maxDecay = 0.80,
+                speed = prof.pulseSpeed, reach = prof.pulseReach,
+                startS = 8.0, route = bRoute, originArc = 5.0,
+                startArc = 13.0, reachArc = 5.0 + prof.pulseReach,
+            },
+        }
+        opCounts.q, opCounts.t, opCounts.l, opCounts.bad = 0, 0, 0, 0
+        Render.drawSplineBeam(nil, bView, bSamples, {
+            rgb = { 96, 220, 245 }, zOffset = prof.groundOffset or 0.09,
+            steadyMaskFn = Config.hasVisibleSteady(prof, true) and Render.makeLayerSteadyMasks(prof, bRoute.totalDist, true, 1.0) or nil,
+            pulseMaskFn = Render.makeLayerPulseMasks(singleWave, prof, 0.5, bRoute, true),
+            occlusionMap = bOcc, cfg = bCfg, profile = prof, isDriving = true, isFlight = false,
+            lumBoost = 1.0, alphaMult = 1.0, playerPos = { x = 0.0, y = 0.0, z = 0.0 }, speed = 18.0,
+        })
+        local tot = opCounts.q + opCounts.t + opCounts.l
+        assert(opCounts.bad == 0 and tot > 50,
+            string.format("Render.drawSplineBeam %s (1-wave) emitted bad=%d tot=%d", spec[1], opCounts.bad, tot))
+        opsByProf[spec[1]] = tot
+
+        -- Also verify multi-wave pulse renders with finite output and zero errors.
+        local twoWaves = {
+            singleWave[1],
+            {
+                elapsed = spec[2] + 0.35, duration = 4.0, maxDecay = 0.80,
+                speed = prof.pulseSpeed, reach = prof.pulseReach,
+                startS = 8.0, route = bRoute, originArc = 5.0,
+                startArc = 13.0, reachArc = 5.0 + prof.pulseReach,
+            },
+        }
+        opCounts.q, opCounts.t, opCounts.l, opCounts.bad = 0, 0, 0, 0
+        Render.drawSplineBeam(nil, bView, bSamples, {
+            rgb = { 96, 220, 245 }, zOffset = prof.groundOffset or 0.09,
+            steadyMaskFn = Config.hasVisibleSteady(prof, true) and Render.makeLayerSteadyMasks(prof, bRoute.totalDist, true, 1.0) or nil,
+            pulseMaskFn = Render.makeLayerPulseMasks(twoWaves, prof, 0.5, bRoute, true),
+            occlusionMap = bOcc, cfg = bCfg, profile = prof, isDriving = true, isFlight = false,
+            lumBoost = 1.0, alphaMult = 1.0, playerPos = { x = 0.0, y = 0.0, z = 0.0 }, speed = 18.0,
+        })
+        assert(opCounts.bad == 0 and (opCounts.q + opCounts.t + opCounts.l) > 50,
+            string.format("Render.drawSplineBeam %s (2-wave) emitted bad=%d", spec[1], opCounts.bad))
+    end
+    assert(opsByProf["Wide Glow"] < 1050 and opsByProf["Default"] < 420,
+        string.format("beam optimizations should cap 1-wave Wide Glow (<1050) and Default (<420), got WG=%d Def=%d",
+            opsByProf["Wide Glow"], opsByProf["Default"]))
+    ImGui = origImGui
+    print(string.format("[PASS] Beam & pulse render optimizations (Def=%d, WideGlow=%d, HeavyRails=%d, Shockwave=%d ops)",
+        opsByProf["Default"], opsByProf["Wide Glow"], opsByProf["Heavy Rails"], opsByProf["Shockwave"]))
 end
 
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")

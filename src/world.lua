@@ -686,8 +686,8 @@ local function resolveOccSpan(camOrigin, samples, iA, occA, iB, occB, lift, quer
 end
 
 -- Earliest arc distance (s) where any visible beam, live pulse wave, ground callout, or destination ring
--- can appear; skips invisible nearOffset lead-in without clipping world-locked pulse tails or close callouts.
-local function computeOccMinS(prof, isDriving, isFlight, state, route, pulse, occFade, margin)
+-- can appear; skips invisible nearOffset lead-in and faded pulse tails without clipping live waves or close callouts.
+local function computeOccMinS(prof, isDriving, isFlight, state, route, pulse, occFade, margin, steadyFull, steadyTurns)
     local baseMin = isDriving and -6.0 or -2.0
     local spd = 0.0
     if isDriving then
@@ -696,7 +696,7 @@ local function computeOccMinS(prof, isDriving, isFlight, state, route, pulse, oc
     end
     local effNear = Config.effectiveNearOffset(prof, isDriving, spd, isFlight)
     local pad = math_max(2.0, (occFade or 0.65) + (margin or 0.0))
-    local minS = math_max(baseMin, effNear - pad)
+    local minS = steadyFull and math_max(baseMin, effNear - pad) or 1e9
 
     if pulse and pulse.active then
         local waves = pulse.waves
@@ -711,6 +711,14 @@ local function computeOccMinS(prof, isDriving, isFlight, state, route, pulse, oc
                 else
                     wStartS = w.startS or 0.5
                 end
+                if w.maxDecay ~= nil then
+                    local v = math_max(2.0, w.speed or 30.0)
+                    local el = math_max(0.0, w.elapsed or 0.0)
+                    local tailS = (wStartS + el * v) - (w.maxDecay + 0.08) * v
+                    if tailS > wStartS then
+                        wStartS = tailS
+                    end
+                end
                 if wStartS < chassisLo then wStartS = chassisLo end
                 local wMin = wStartS - pad
                 if wMin < minS then minS = wMin end
@@ -723,6 +731,10 @@ local function computeOccMinS(prof, isDriving, isFlight, state, route, pulse, oc
     local m = state.activeManeuver
     if m and m.s ~= nil then
         local mPad = isDriving and 26.0 or 8.0
+        if steadyTurns then
+            local li = (prof.turnLeadIn or (isDriving and 18.0 or 3.8)) + 4.0
+            if li > mPad then mPad = li end
+        end
         if (m.s - mPad) < minS then
             minS = m.s - mPad
         end
@@ -786,7 +798,7 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     local steadyVis = Config.hasVisibleSteady(prof, isDriving)
     local steadyFull = steadyVis and (prof.steadyScope ~= "turns")
     local steadyTurns = steadyVis and (prof.steadyScope == "turns")
-    local minCheckS = computeOccMinS(prof, isDriving, isFlight, state, route, pulse, occFade, margin)
+    local minCheckS = computeOccMinS(prof, isDriving, isFlight, state, route, pulse, occFade, margin, steadyFull, steadyTurns)
     local maxCheckS = maxFar + 5.0
 
     local m = state.activeManeuver
@@ -1082,21 +1094,11 @@ function World.refreshNearOcclusion(view, route, state, cfg, pulse)
     local lift = isFlight and flightZ or (zOff + 0.05)
     local occFade = cfg.occlusionFade == nil and 0.65 or cfg.occlusionFade
     local margin = math_max(0.0, cfg.occlusionMargin or 0.0)
-    local minCheckS = computeOccMinS(prof, true, isFlight, state, route, pulse, occFade, margin)
-    local maxCheckS = NEAR_OCC_S
-
-    -- In turn-only steady mode without an active pulse, skip near rays unless the turn window reaches into NEAR_OCC_S.
     local steadyVis = Config.hasVisibleSteady(prof, true)
-    if (not (pulse and pulse.active)) and steadyVis and prof.steadyScope == "turns" then
-        local m = state.activeManeuver
-        if not m then
-            return occMapBuf
-        end
-        local padBefore = math_max(26.0, (prof.turnLeadIn or 18.0) + 4.0)
-        if (m.s - padBefore) > minCheckS then
-            minCheckS = m.s - padBefore
-        end
-    end
+    local steadyFull = steadyVis and (prof.steadyScope ~= "turns")
+    local steadyTurns = steadyVis and (prof.steadyScope == "turns")
+    local minCheckS = computeOccMinS(prof, true, isFlight, state, route, pulse, occFade, margin, steadyFull, steadyTurns)
+    local maxCheckS = NEAR_OCC_S
 
     local useQF = ensureOccFilters(queries)
     local checkFlightMid = isFlight and (dynOpts.selfRadius == 0.0)

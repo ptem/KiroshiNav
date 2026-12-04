@@ -256,6 +256,7 @@ local function triggerPulse(reason, isManual, visualOnly)
     pulse.waves[#pulse.waves + 1] = {
         elapsed = 0.0,
         duration = life,
+        maxDecay = decayT,
         speed = spd,
         reach = reach,
         startS = startS,
