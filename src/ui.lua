@@ -1276,7 +1276,7 @@ local function drawOcclusionTab(cfg, DEF)
 
     v, c = ImGui.Checkbox("Include Vehicles & Dynamic Props", cfg.occlusionDynamic)
     if c then cfg.occlusionDynamic = v; changed = true end
-    tip("Also occlude ground beams and chevrons behind traffic, movable props, and your own vehicle in 3rd-person (up to 90m driving, 32m walking). Floating turn icons are not occluded.", DEF.occlusionDynamic)
+    tip("Also occlude ground beams and chevrons behind traffic, movable props, and your own vehicle in 3rd-person across the visible beam. Floating turn icons are not occluded.", DEF.occlusionDynamic)
 
     v, c = ImGui.SliderFloat("Occlusion Margin (m)", cfg.occlusionMargin == nil and 0.0 or cfg.occlusionMargin, 0.0, 1.50, "%.2f")
     if c then cfg.occlusionMargin = v; changed = true end

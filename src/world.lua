@@ -19,6 +19,9 @@ local rayFromVec = nil
 local rayToVec = nil
 local rayDynFromVec = nil
 local occFromVec = nil
+local occFilterStatic = nil
+local occFilterVehDyn = nil
+local occFilterAll = nil
 
 local function setVec4(v, x, y, z)
     v.x = x
@@ -28,8 +31,47 @@ local function setVec4(v, x, y, z)
 end
 
 -- Static pcall wrappers (avoids per-call FNEW closure allocations and LuaJIT trace aborts).
-local function callSyncRaycast(queries, from, to, group)
-    return queries:SyncRaycastByCollisionGroup(from, to, group, false, false)
+local function callSyncRaycast(queries, from, to, group, staticOnly, dynamicOnly)
+    return queries:SyncRaycastByCollisionGroup(from, to, group, staticOnly == true, dynamicOnly == true)
+end
+
+local function callSyncRaycastFilter(queries, from, to, filter, staticOnly, dynamicOnly)
+    return queries:SyncRaycastByQueryFilter(from, to, filter, staticOnly == true, dynamicOnly == true)
+end
+
+local function buildOccFiltersInner()
+    local fS = QueryFilter.AddGroup("Static")
+    local fV = QueryFilter.AddGroup("Vehicle")
+    local fD = QueryFilter.AddGroup("Dynamic")
+    if not fS or not fV or not fD then return nil end
+    local fVD = QueryFilter.ZERO()
+    fVD.mask1 = fV.mask1 + fD.mask1
+    fVD.mask2 = fV.mask2 + fD.mask2
+    local fAll = QueryFilter.ZERO()
+    fAll.mask1 = fS.mask1 + fV.mask1 + fD.mask1
+    fAll.mask2 = fS.mask2 + fV.mask2 + fD.mask2
+    return fS, fVD, fAll
+end
+
+-- Lazily caches combined physicsQueryFilter bitmasks so occlusion collapses 3 PhysX rays into 1-2.
+local function ensureOccFilters(queries)
+    if not queries or not queries.SyncRaycastByQueryFilter then
+        return false
+    end
+    if occFilterAll ~= nil then
+        return true
+    end
+    if not QueryFilter or not QueryFilter.AddGroup or not QueryFilter.ZERO then
+        return false
+    end
+    local ok, fS, fVD, fAll = pcall(buildOccFiltersInner)
+    if ok and fS and fVD and fAll then
+        occFilterStatic = fS
+        occFilterVehDyn = fVD
+        occFilterAll = fAll
+        return true
+    end
+    return false
 end
 
 local function readTraceNormalZ(trace)
@@ -185,7 +227,7 @@ local function castDownwardGround(x, y, fromZ, toZ, minNormalZ, queries)
         setVec4(rayToVec, x, y, toZ)
     end
     if Perf.enabled then Perf.curRayGround = Perf.curRayGround + 1 end
-    local ok, hit, trace = pcall(callSyncRaycast, queries, rayFromVec, rayToVec, "Static")
+    local ok, hit, trace = pcall(callSyncRaycast, queries, rayFromVec, rayToVec, "Static", true, false)
     if not (ok and hit and trace and trace.position) then
         return nil, false, false
     end
@@ -285,7 +327,7 @@ local function computeSelfClearT(camOrigin, dirX, dirY, dirZ, center, radius)
     return tExit > 0.0 and tExit or 0.0
 end
 
-local function isOccludedXYZ(camOrigin, tx, ty, tz, queries, dynOpts, fromStaticCached)
+local function isOccludedXYZ(camOrigin, tx, ty, tz, queries, dynOpts, fromStaticCached, useQF)
     local cx, cy, cz = camOrigin.x, camOrigin.y, camOrigin.z
     local dx = tx - cx
     local dy = ty - cy
@@ -313,16 +355,29 @@ local function isOccludedXYZ(camOrigin, tx, ty, tz, queries, dynOpts, fromStatic
         end
         fromStatic = rayFromVec
     end
-    if Perf.enabled then Perf.curRayOccS = Perf.curRayOccS + 1 end
-    local okS, hitS = pcall(callSyncRaycast, queries, fromStatic, rayToVec, "Static")
-    if okS and hitS == true then
-        return true
-    end
 
     if dynOpts and dynOpts.enabled and dist <= dynOpts.maxDist then
         local invD = 1.0 / dist
         local ux, uy, uz = dx * invD, dy * invD, dz * invD
         local tStart = computeSelfClearT(camOrigin, ux, uy, uz, dynOpts.selfCenter, dynOpts.selfRadius)
+        if useQF and tStart <= 0.01 then
+            -- No self-exclusion offset needed (e.g. 3rd-person driving): test Static|Vehicle|Dynamic in 1 ray.
+            if Perf.enabled then Perf.curRayOccS = Perf.curRayOccS + 1 end
+            local okA, hitA = pcall(callSyncRaycastFilter, queries, fromStatic, rayToVec, occFilterAll, false, false)
+            return okA and hitA == true
+        end
+
+        if Perf.enabled then Perf.curRayOccS = Perf.curRayOccS + 1 end
+        local okS, hitS
+        if useQF then
+            okS, hitS = pcall(callSyncRaycastFilter, queries, fromStatic, rayToVec, occFilterStatic, true, false)
+        else
+            okS, hitS = pcall(callSyncRaycast, queries, fromStatic, rayToVec, "Static", true, false)
+        end
+        if okS and hitS == true then
+            return true
+        end
+
         if tStart < (endDist - 0.15) then
             local fromDyn
             if tStart > 0.01 then
@@ -336,20 +391,37 @@ local function isOccludedXYZ(camOrigin, tx, ty, tz, queries, dynOpts, fromStatic
             else
                 fromDyn = fromStatic
             end
-            if Perf.enabled then Perf.curRayOccV = Perf.curRayOccV + 1 end
-            local okV, hitV = pcall(callSyncRaycast, queries, fromDyn, rayToVec, "Vehicle")
-            if okV and hitV == true then
-                return true
-            end
-            if Perf.enabled then Perf.curRayOccD = Perf.curRayOccD + 1 end
-            local okD, hitD = pcall(callSyncRaycast, queries, fromDyn, rayToVec, "Dynamic")
-            if okD and hitD == true then
-                return true
+            if useQF then
+                -- Self-exclusion active (1st-person / walking): test Vehicle|Dynamic together in 1 ray.
+                if Perf.enabled then Perf.curRayOccV = Perf.curRayOccV + 1 end
+                local okVD, hitVD = pcall(callSyncRaycastFilter, queries, fromDyn, rayToVec, occFilterVehDyn, false, false)
+                if okVD and hitVD == true then
+                    return true
+                end
+            else
+                if Perf.enabled then Perf.curRayOccV = Perf.curRayOccV + 1 end
+                local okV, hitV = pcall(callSyncRaycast, queries, fromDyn, rayToVec, "Vehicle", false, false)
+                if okV and hitV == true then
+                    return true
+                end
+                if Perf.enabled then Perf.curRayOccD = Perf.curRayOccD + 1 end
+                local okD, hitD = pcall(callSyncRaycast, queries, fromDyn, rayToVec, "Dynamic", false, false)
+                if okD and hitD == true then
+                    return true
+                end
             end
         end
+        return false
     end
 
-    return false
+    if Perf.enabled then Perf.curRayOccS = Perf.curRayOccS + 1 end
+    local okS, hitS
+    if useQF then
+        okS, hitS = pcall(callSyncRaycastFilter, queries, fromStatic, rayToVec, occFilterStatic, true, false)
+    else
+        okS, hitS = pcall(callSyncRaycast, queries, fromStatic, rayToVec, "Static", true, false)
+    end
+    return okS and hitS == true
 end
 
 function World.hasClearLOS(a, b, queries)
@@ -369,7 +441,7 @@ function World.hasClearLOS(a, b, queries)
         setVec4(rayToVec, b.x, b.y, b.z)
     end
     if Perf.enabled then Perf.curRayLos = Perf.curRayLos + 1 end
-    local ok, hit = pcall(callSyncRaycast, queries, rayFromVec, rayToVec, "Static")
+    local ok, hit = pcall(callSyncRaycast, queries, rayFromVec, rayToVec, "Static", true, false)
     return not (ok and hit == true)
 end
 
@@ -401,7 +473,7 @@ local function clearOccBuffers()
     occMapBuf.intervals = nil
 end
 
-local function prepareOccDynOpts(camOrigin, state, cfg)
+local function prepareOccDynOpts(camOrigin, state, cfg, maxCheckS)
     if cfg.occlusionDynamic ~= true then return nil end
     local isDriving = state.isDriving
     local selfRad = isDriving and 3.25 or 0.85
@@ -427,7 +499,10 @@ local function prepareOccDynOpts(camOrigin, state, cfg)
     else
         occDynOpts.selfCenter = nil
     end
-    occDynOpts.maxDist = isDriving and 90.0 or 32.0
+    -- Cover the full visible occlusion span (+15m for 3rd-person camera offset) so a mid-distance
+    -- car's road shadow never cuts off at 90m and lets the beam reappear behind its roof.
+    local baseMax = isDriving and 90.0 or 32.0
+    occDynOpts.maxDist = (maxCheckS and maxCheckS > 0.0) and math_max(baseMax, maxCheckS + 15.0) or baseMax
     occDynOpts.selfRadius = selfRad
     return occDynOpts
 end
@@ -468,19 +543,19 @@ local function mergeOccIntervals(ivCount)
     return mergedCount
 end
 
-local function probeMidpointCarHull(camOrigin, samples, idxA, lift, queries, dynOpts, bisectSteps, fromStatic)
+local function probeMidpointCarHull(camOrigin, samples, idxA, lift, queries, dynOpts, bisectSteps, fromStatic, useQF)
     local a, b = samples[idxA], samples[idxA + 1]
     if not a or not b then return end
     local ax, ay, az = a.x, a.y, a.z + lift
     local dx, dy, dz = b.x - a.x, b.y - a.y, b.z - a.z
     local hitT = nil
-    if isOccludedXYZ(camOrigin, ax + dx * 0.5, ay + dy * 0.5, az + dz * 0.5, queries, dynOpts, fromStatic) then
+    if isOccludedXYZ(camOrigin, ax + dx * 0.5, ay + dy * 0.5, az + dz * 0.5, queries, dynOpts, fromStatic, useQF) then
         hitT = 0.5
     elseif a.s >= -2.0 and b.s <= 14.0 then
         -- Narrow motorcycle silhouettes can sit inside a 1.75m half-span; probe quarters near the vehicle.
-        if isOccludedXYZ(camOrigin, ax + dx * 0.25, ay + dy * 0.25, az + dz * 0.25, queries, dynOpts, fromStatic) then
+        if isOccludedXYZ(camOrigin, ax + dx * 0.25, ay + dy * 0.25, az + dz * 0.25, queries, dynOpts, fromStatic, useQF) then
             hitT = 0.25
-        elseif isOccludedXYZ(camOrigin, ax + dx * 0.75, ay + dy * 0.75, az + dz * 0.75, queries, dynOpts, fromStatic) then
+        elseif isOccludedXYZ(camOrigin, ax + dx * 0.75, ay + dy * 0.75, az + dz * 0.75, queries, dynOpts, fromStatic, useQF) then
             hitT = 0.75
         end
     end
@@ -489,13 +564,13 @@ local function probeMidpointCarHull(camOrigin, samples, idxA, lift, queries, dyn
     local loOut, hiOut = hitT, 1.0
     for _ = 1, bisectSteps do
         local mIn = (loIn + hiIn) * 0.5
-        if isOccludedXYZ(camOrigin, ax + dx * mIn, ay + dy * mIn, az + dz * mIn, queries, dynOpts, fromStatic) then
+        if isOccludedXYZ(camOrigin, ax + dx * mIn, ay + dy * mIn, az + dz * mIn, queries, dynOpts, fromStatic, useQF) then
             hiIn = mIn
         else
             loIn = mIn
         end
         local mOut = (loOut + hiOut) * 0.5
-        if isOccludedXYZ(camOrigin, ax + dx * mOut, ay + dy * mOut, az + dz * mOut, queries, dynOpts, fromStatic) then
+        if isOccludedXYZ(camOrigin, ax + dx * mOut, ay + dy * mOut, az + dz * mOut, queries, dynOpts, fromStatic, useQF) then
             loOut = mOut
         else
             hiOut = mOut
@@ -527,7 +602,7 @@ local function isSampleNearFrustum(view, x, y, z, limitXScale, limitYScale)
     return true
 end
 
-local function refineOccEdge(viewOrigin, samples, idxA, occA, lift, queries, dynOpts, steps, fromStatic)
+local function refineOccEdge(viewOrigin, samples, idxA, occA, lift, queries, dynOpts, steps, fromStatic, useQF)
     local a, b = samples[idxA], samples[idxA + 1]
     if not a or not b then return end
     local ax, ay, az = a.x, a.y, a.z + lift
@@ -535,7 +610,7 @@ local function refineOccEdge(viewOrigin, samples, idxA, occA, lift, queries, dyn
     local lo, hi = 0.0, 1.0
     for _ = 1, steps do
         local mid = (lo + hi) * 0.5
-        local occMid = isOccludedXYZ(viewOrigin, ax + dx * mid, ay + dy * mid, az + dz * mid, queries, dynOpts, fromStatic)
+        local occMid = isOccludedXYZ(viewOrigin, ax + dx * mid, ay + dy * mid, az + dz * mid, queries, dynOpts, fromStatic, useQF)
         if occMid == occA then
             lo = mid
         else
@@ -545,7 +620,7 @@ local function refineOccEdge(viewOrigin, samples, idxA, occA, lift, queries, dyn
     occEdgesBuf[idxA] = (lo + hi) * 0.5
 end
 
-local function resolveOccSpan(camOrigin, samples, iA, occA, iB, occB, lift, queries, dynOpts, bisectSteps, fromStatic)
+local function resolveOccSpan(camOrigin, samples, iA, occA, iB, occB, lift, queries, dynOpts, bisectSteps, fromStatic, useQF)
     if occA == occB then
         for k = iA + 1, iB - 1 do
             occMapBuf[k] = occA
@@ -553,15 +628,77 @@ local function resolveOccSpan(camOrigin, samples, iA, occA, iB, occB, lift, quer
         return
     end
     if (iB - iA) == 1 then
-        refineOccEdge(camOrigin, samples, iA, occA, lift, queries, dynOpts, bisectSteps, fromStatic)
+        refineOccEdge(camOrigin, samples, iA, occA, lift, queries, dynOpts, bisectSteps, fromStatic, useQF)
         return
     end
     local mid = math_floor((iA + iB) * 0.5)
     local ms = samples[mid]
-    local occM = isOccludedXYZ(camOrigin, ms.x, ms.y, ms.z + lift, queries, dynOpts, fromStatic)
+    local occM = isOccludedXYZ(camOrigin, ms.x, ms.y, ms.z + lift, queries, dynOpts, fromStatic, useQF)
     occMapBuf[mid] = occM
-    resolveOccSpan(camOrigin, samples, iA, occA, mid, occM, lift, queries, dynOpts, bisectSteps, fromStatic)
-    resolveOccSpan(camOrigin, samples, mid, occM, iB, occB, lift, queries, dynOpts, bisectSteps, fromStatic)
+    resolveOccSpan(camOrigin, samples, iA, occA, mid, occM, lift, queries, dynOpts, bisectSteps, fromStatic, useQF)
+    resolveOccSpan(camOrigin, samples, mid, occM, iB, occB, lift, queries, dynOpts, bisectSteps, fromStatic, useQF)
+end
+
+-- Earliest arc distance (s) where any visible beam, live pulse wave, ground callout, or destination ring
+-- can appear; skips invisible nearOffset lead-in without clipping world-locked pulse tails or close callouts.
+local function computeOccMinS(prof, isDriving, isFlight, state, route, pulse, occFade, margin)
+    local baseMin = isDriving and -6.0 or -2.0
+    local spd = 0.0
+    if isDriving then
+        spd = (state.smoothSpeed ~= nil) and state.smoothSpeed or (state.speed or 0.0)
+        if spd < 0.0 then spd = 0.0 end
+    end
+    local effNear = Config.effectiveNearOffset(prof, isDriving, spd, isFlight)
+    local pad = math_max(2.0, (occFade or 0.65) + (margin or 0.0))
+    local minS = math_max(baseMin, effNear - pad)
+
+    if pulse and pulse.active then
+        local waves = pulse.waves
+        if waves and #waves > 0 then
+            local pArc = (route and route.playerArc) or 0.0
+            local chassisLo = (isDriving and effNear > 0.45) and math_min(math_min(effNear, 3.5) * 0.55, 2.0) or 0.10
+            for wi = 1, #waves do
+                local w = waves[wi]
+                local wStartS
+                if w.route == route and w.startArc ~= nil then
+                    wStartS = w.startArc - pArc
+                else
+                    wStartS = w.startS or 0.5
+                end
+                if wStartS < chassisLo then wStartS = chassisLo end
+                local wMin = wStartS - pad
+                if wMin < minS then minS = wMin end
+            end
+        else
+            minS = baseMin
+        end
+    end
+
+    local m = state.activeManeuver
+    if m and m.s ~= nil then
+        local mPad = isDriving and 26.0 or 8.0
+        if (m.s - mPad) < minS then
+            minS = m.s - mPad
+        end
+    end
+    if route and route.maneuvers and #route.maneuvers > 0 then
+        local destM = route.maneuvers[#route.maneuvers]
+        if destM and destM.s ~= nil and (destM.kind == "dest" or destM.kind == "portal") then
+            if (destM.s - 4.0) < minS then
+                minS = destM.s - 4.0
+            end
+        end
+    end
+
+    if minS < baseMin then minS = baseMin end
+    return minS
+end
+
+local function computeBisectSteps(occFade)
+    if occFade < 0.10 then return 4 end
+    if occFade < 0.25 then return 3 end
+    if occFade < 0.65 then return 2 end
+    return 1
 end
 
 -- Per-sample route occlusion with frustum culling, hidden-beam narrowing,
@@ -598,14 +735,40 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
         local flSpd = math_max(state.speed or 0.0, state.smoothSpeed or 0.0)
         maxFar = maxFar * Config.flightFarScale(cfg, flSpd)
     end
+    local occFade = cfg.occlusionFade == nil and 0.65 or cfg.occlusionFade
+    local margin = math_max(0.0, cfg.occlusionMargin or 0.0)
     local steadyVis = Config.hasVisibleSteady(prof, isDriving)
-    local minCheckS = isDriving and -6.0 or -2.0
-    local maxCheckS = math_max(state.horizon or 0.0, maxFar) + 30.0
+    local steadyFull = steadyVis and (prof.steadyScope ~= "turns")
+    local steadyTurns = steadyVis and (prof.steadyScope == "turns")
+    local minCheckS = computeOccMinS(prof, isDriving, isFlight, state, route, pulse, occFade, margin)
+    local maxCheckS = maxFar + 5.0
+
+    local m = state.activeManeuver
+    local turnPadBefore = isDriving and 26.0 or 8.0
+    local turnPadAfter = isDriving and 16.0 or 6.0
+    if steadyTurns then
+        local li = (prof.turnLeadIn or (isDriving and 18.0 or 3.8)) + 4.0
+        local lo = (prof.turnLeadOut or (isDriving and 12.0 or 2.6)) + 4.0
+        if li > turnPadBefore then turnPadBefore = li end
+        if lo > turnPadAfter then turnPadAfter = lo end
+    end
+    local maneuverEndS = m and ((state.chainedManeuver and state.chainedManeuver.s) or m.s) or nil
+    if maneuverEndS and (maneuverEndS + turnPadAfter) > maxCheckS then
+        maxCheckS = maneuverEndS + turnPadAfter
+    end
+    if route.maneuvers and #route.maneuvers > 0 then
+        local destM = route.maneuvers[#route.maneuvers]
+        if destM and destM.s ~= nil and (destM.kind == "dest" or destM.kind == "portal")
+            and destM.s <= ((state.horizon or 0.0) + 4.0) and (destM.s + 4.0) > maxCheckS then
+            maxCheckS = destM.s + 4.0
+        end
+    end
+
     if pulse and pulse.active then
-        if steadyVis then
+        if steadyFull then
             maxCheckS = math_max(maxCheckS, (pulse.reach or 0.0) + 5.0)
         else
-            -- Hidden-at-rest beam: bound occlusion to live pulse waves (+ tick lookahead) and active callouts.
+            -- Hidden-at-rest or turn-only steady beam: bound occlusion to live pulse waves (+ tick lookahead) and active callouts/turn windows.
             local pulseMaxS = 0.0
             local waves = pulse.waves
             if waves and #waves > 0 then
@@ -632,38 +795,32 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
             else
                 pulseMaxS = (pulse.reach or 0.0) + 5.0
             end
-            local m = state.activeManeuver
-            if m then
-                local padAfter = isDriving and 16.0 or 6.0
-                local endS = (state.chainedManeuver and state.chainedManeuver.s) or m.s
-                if endS + padAfter > pulseMaxS then
-                    pulseMaxS = endS + padAfter
-                end
+            if maneuverEndS and (maneuverEndS + turnPadAfter) > pulseMaxS then
+                pulseMaxS = maneuverEndS + turnPadAfter
             end
             maxCheckS = math_min(math_max(maxCheckS, (pulse.reach or 0.0) + 5.0), math_max(pulseMaxS, 0.0))
         end
-    elseif not steadyVis then
-        -- Beam is hidden at rest: only check around the active callout/ring, or skip entirely.
-        local m = state.activeManeuver
+    elseif not steadyFull then
+        -- Beam is hidden at rest or turn-only: only check around the active callout/turn window/ring, or skip entirely.
         if not m then
             return occMapBuf
         end
-        local padBefore = isDriving and 26.0 or 8.0
-        local padAfter = isDriving and 16.0 or 6.0
-        local endS = (state.chainedManeuver and state.chainedManeuver.s) or m.s
-        minCheckS = math_max(minCheckS, m.s - padBefore)
-        maxCheckS = math_min(maxCheckS, endS + padAfter)
+        minCheckS = math_max(minCheckS, m.s - turnPadBefore)
+        maxCheckS = math_min(maxCheckS, maneuverEndS + turnPadAfter)
     end
     if isFlight and maxCheckS > 1400.0 then
         maxCheckS = 1400.0
     end
+    if minCheckS > maxCheckS then
+        return occMapBuf
+    end
 
     local camOrigin = view.origin
-    local dynOpts = prepareOccDynOpts(camOrigin, state, cfg)
+    local dynOpts = prepareOccDynOpts(camOrigin, state, cfg, maxCheckS)
+    local useQF = ensureOccFilters(queries)
     local checkFlightMid = isFlight and dynOpts ~= nil and (dynOpts.selfRadius == 0.0)
 
-    local occFade = cfg.occlusionFade == nil and 0.65 or cfg.occlusionFade
-    local bisectSteps = (occFade < 0.10) and 4 or ((occFade < 0.25) and 3 or 2)
+    local bisectSteps = computeBisectSteps(occFade)
     local tanHalf = view.tanHalfFov or 0.84
     local aspect = view.aspect or 1.7777
     local limitXScale = tanHalf * aspect * 1.65
@@ -706,14 +863,14 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
             if isSampleNearFrustum(view, s.x, s.y, s.z + lift, limitXScale, limitYScale) then
                 if not firstIdx then firstIdx = i end
                 lastIdx = i
-                local occ = isOccludedXYZ(camOrigin, s.x, s.y, s.z + lift, queries, dynOpts, fromStatic)
+                local occ = isOccludedXYZ(camOrigin, s.x, s.y, s.z + lift, queries, dynOpts, fromStatic, useQF)
                 occMapBuf[i] = occ
 
                 if prevIdx ~= nil then
                     if checkFlightMid and (i == prevIdx + 1) and (not prevOcc) and (not occ) and s.s <= 32.0 then
-                        probeMidpointCarHull(camOrigin, samples, prevIdx, lift, queries, dynOpts, bisectSteps, fromStatic)
+                        probeMidpointCarHull(camOrigin, samples, prevIdx, lift, queries, dynOpts, bisectSteps, fromStatic, useQF)
                     else
-                        resolveOccSpan(camOrigin, samples, prevIdx, prevOcc, i, occ, lift, queries, dynOpts, bisectSteps, fromStatic)
+                        resolveOccSpan(camOrigin, samples, prevIdx, prevOcc, i, occ, lift, queries, dynOpts, bisectSteps, fromStatic, useQF)
                     end
                 end
                 prevIdx = i
@@ -730,10 +887,10 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     if prevIdx ~= nil and prevIdx < n and samples[n].s <= maxCheckS then
         local sn = samples[n]
         if isSampleNearFrustum(view, sn.x, sn.y, sn.z + lift, limitXScale, limitYScale) then
-            local lastOcc = isOccludedXYZ(camOrigin, sn.x, sn.y, sn.z + lift, queries, dynOpts, fromStatic)
+            local lastOcc = isOccludedXYZ(camOrigin, sn.x, sn.y, sn.z + lift, queries, dynOpts, fromStatic, useQF)
             occMapBuf[n] = lastOcc
             lastIdx = n
-            resolveOccSpan(camOrigin, samples, prevIdx, prevOcc, n, lastOcc, lift, queries, dynOpts, bisectSteps, fromStatic)
+            resolveOccSpan(camOrigin, samples, prevIdx, prevOcc, n, lastOcc, lift, queries, dynOpts, bisectSteps, fromStatic, useQF)
         end
     end
 
@@ -742,7 +899,6 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     end
 
     -- Occluded arc-length intervals dilated by occlusionMargin.
-    local margin = math_max(0.0, cfg.occlusionMargin or 0.0)
     local mergedCount = 0
     if firstIdx and lastIdx and lastIdx > firstIdx then
         local ivCount = 0
@@ -852,9 +1008,9 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     return occMapBuf
 end
 
--- Fast per-frame near-vehicle occlusion refresh (-6..36m) synced to onDraw's camera view.
--- Eliminates 30Hz car-hull strobe at high driving/flight speeds while preserving world-locked far shadows.
-function World.refreshNearOcclusion(view, route, state, cfg)
+-- Fast per-frame near-vehicle occlusion refresh synced to camera view (3rd-person driving/flight only).
+-- Eliminates 30Hz car-hull strobe at high speeds while preserving world-locked far shadows.
+function World.refreshNearOcclusion(view, route, state, cfg, pulse)
     if cfg.occlusionMode == "off" or cfg.occlusionDynamic ~= true or not state.isDriving
         or not view or not route or not route.samples then
         return occMapBuf
@@ -865,19 +1021,39 @@ function World.refreshNearOcclusion(view, route, state, cfg)
     local queries = Game.GetSpatialQueriesSystem()
     if not IsDefined(queries) then return occMapBuf end
 
+    local camOrigin = view.origin
+    local dynOpts = prepareOccDynOpts(camOrigin, state, cfg, NEAR_OCC_S)
+    -- Skip per-frame car-hull refresh in 1st-person (selfRadius > 0 excludes V's cockpit already).
+    if (not dynOpts) or (dynOpts.selfRadius and dynOpts.selfRadius > 0.0) then
+        return occMapBuf
+    end
+
     local isFlight = (route.isFlight == true)
     local prof = cfg.driving
     local flightZ = Config.flightZOffset(cfg)
     local zOff = isFlight and flightZ or (prof.groundOffset or 0.14)
     local lift = isFlight and flightZ or (zOff + 0.05)
-    local minCheckS = -6.0
+    local occFade = cfg.occlusionFade == nil and 0.65 or cfg.occlusionFade
+    local margin = math_max(0.0, cfg.occlusionMargin or 0.0)
+    local minCheckS = computeOccMinS(prof, true, isFlight, state, route, pulse, occFade, margin)
     local maxCheckS = NEAR_OCC_S
 
-    local camOrigin = view.origin
-    local dynOpts = prepareOccDynOpts(camOrigin, state, cfg)
-    local checkFlightMid = isFlight and dynOpts ~= nil and (dynOpts.selfRadius == 0.0)
-    local occFade = cfg.occlusionFade == nil and 0.65 or cfg.occlusionFade
-    local bisectSteps = (occFade < 0.10) and 4 or ((occFade < 0.25) and 3 or 2)
+    -- In turn-only steady mode without an active pulse, skip near rays unless the turn window reaches into NEAR_OCC_S.
+    local steadyVis = Config.hasVisibleSteady(prof, true)
+    if (not (pulse and pulse.active)) and steadyVis and prof.steadyScope == "turns" then
+        local m = state.activeManeuver
+        if not m then
+            return occMapBuf
+        end
+        local padBefore = math_max(26.0, (prof.turnLeadIn or 18.0) + 4.0)
+        if (m.s - padBefore) > minCheckS then
+            minCheckS = m.s - padBefore
+        end
+    end
+
+    local useQF = ensureOccFilters(queries)
+    local checkFlightMid = isFlight and (dynOpts.selfRadius == 0.0)
+    local bisectSteps = computeBisectSteps(occFade)
     local tanHalf = view.tanHalfFov or 0.84
     local aspect = view.aspect or 1.7777
     local limitXScale = tanHalf * aspect * 1.65
@@ -891,36 +1067,38 @@ function World.refreshNearOcclusion(view, route, state, cfg)
 
     local firstIdx, lastIdx = nil, nil
     local prevIdx, prevOcc = nil, nil
-    local startIdx = math_max(1, (route.lastPlayerIdx or 1) - 12)
-    while startIdx > 1 and samples[startIdx].s > minCheckS do
-        startIdx = startIdx - 1
-    end
+    if minCheckS <= maxCheckS then
+        local startIdx = math_max(1, (route.lastPlayerIdx or 1) - 12)
+        while startIdx > 1 and samples[startIdx].s > minCheckS do
+            startIdx = startIdx - 1
+        end
 
-    for i = startIdx, n do
-        local s = samples[i]
-        if s.s > maxCheckS then break end
-        if s.s >= minCheckS then
-            occEdgesBuf[i] = nil
-            occSubA[i] = nil
-            occSubB[i] = nil
-            if isSampleNearFrustum(view, s.x, s.y, s.z + lift, limitXScale, limitYScale) then
-                if not firstIdx then firstIdx = i end
-                lastIdx = i
-                local occ = isOccludedXYZ(camOrigin, s.x, s.y, s.z + lift, queries, dynOpts, fromStatic)
-                occMapBuf[i] = occ
-                if prevIdx ~= nil then
-                    if checkFlightMid and (i == prevIdx + 1) and (not prevOcc) and (not occ) and s.s <= 32.0 then
-                        probeMidpointCarHull(camOrigin, samples, prevIdx, lift, queries, dynOpts, bisectSteps, fromStatic)
-                    else
-                        resolveOccSpan(camOrigin, samples, prevIdx, prevOcc, i, occ, lift, queries, dynOpts, bisectSteps, fromStatic)
+        for i = startIdx, n do
+            local s = samples[i]
+            if s.s > maxCheckS then break end
+            if s.s >= minCheckS then
+                occEdgesBuf[i] = nil
+                occSubA[i] = nil
+                occSubB[i] = nil
+                if isSampleNearFrustum(view, s.x, s.y, s.z + lift, limitXScale, limitYScale) then
+                    if not firstIdx then firstIdx = i end
+                    lastIdx = i
+                    local occ = isOccludedXYZ(camOrigin, s.x, s.y, s.z + lift, queries, dynOpts, fromStatic, useQF)
+                    occMapBuf[i] = occ
+                    if prevIdx ~= nil then
+                        if checkFlightMid and (i == prevIdx + 1) and (not prevOcc) and (not occ) and s.s <= 32.0 then
+                            probeMidpointCarHull(camOrigin, samples, prevIdx, lift, queries, dynOpts, bisectSteps, fromStatic, useQF)
+                        else
+                            resolveOccSpan(camOrigin, samples, prevIdx, prevOcc, i, occ, lift, queries, dynOpts, bisectSteps, fromStatic, useQF)
+                        end
                     end
+                    prevIdx = i
+                    prevOcc = occ
+                else
+                    occMapBuf[i] = false
+                    prevIdx = nil
+                    prevOcc = nil
                 end
-                prevIdx = i
-                prevOcc = occ
-            else
-                occMapBuf[i] = false
-                prevIdx = nil
-                prevOcc = nil
             end
         end
     end
@@ -929,7 +1107,6 @@ function World.refreshNearOcclusion(view, route, state, cfg)
         lastOccMaxIdx = lastIdx
     end
 
-    local margin = math_max(0.0, cfg.occlusionMargin or 0.0)
     local ivCount = 0
     if firstIdx and lastIdx and lastIdx > firstIdx then
         local openStart = nil
@@ -953,7 +1130,10 @@ function World.refreshNearOcclusion(view, route, state, cfg)
             end
         end
         if openStart ~= nil then
-            ivCount = pushOccInterval(ivCount, openStart - margin, samples[lastIdx].s + margin)
+            local openEnd = (lastIdx < n and samples[lastIdx + 1].s > NEAR_OCC_S)
+                and math_max(samples[lastIdx].s, NEAR_OCC_S)
+                or samples[lastIdx].s
+            ivCount = pushOccInterval(ivCount, openStart - margin, openEnd + margin)
         end
     end
 

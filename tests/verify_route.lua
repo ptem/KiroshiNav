@@ -2218,6 +2218,7 @@ do
     occCfg18.walking.separateLayerLuminosity = false
     occCfg18.walking.steadyLuminosity = 0.0
     occCfg18.walking.coreWidth = 0.8
+    occCfg18.walking.farFade = 120.0
     occCfg18.walking.coreFarFade = 120.0
     occCfg18.walking.shellFarFade = 120.0
     occCfg18.walking.pulseReach = 72.0
@@ -2440,6 +2441,186 @@ do
     mockMMCC.poiPoints = origPoiPts
     mockMMCC.questPoints = origQuestPts
     print("[PASS] Street Race Track Mode (4 splines, silent rolling window, finish line, Badlands guard, Sampson detour, vanilla chevron toggle)")
+end
+
+-- 20. Free occlusion optimizations: QueryFilter combined rays + staticOnly, 1st-person refreshNearOcclusion skip,
+--     effectiveNearOffset minCheckS clip, maxFar + 5 cap, steadyScope='turns' bounding, and smooth-fade bisectSteps=1.
+do
+    local origRay20 = mockSpatialQueries.SyncRaycastByCollisionGroup
+    local origQF = QueryFilter
+    local origSyncQF = mockSpatialQueries.SyncRaycastByQueryFilter
+
+    local drvSamples = {}
+    for i = 0, 200 do
+        local y = -6.0 + i * 1.15
+        drvSamples[#drvSamples + 1] = { x = 0.0, y = y, z = 0.0, s = y, arc = y }
+    end
+    local drvRoute = { samples = drvSamples, playerArc = 0.0, lastPlayerIdx = 6 }
+
+    local tppView = {
+        origin = { x = 0.0, y = -5.5, z = 2.2 },
+        forward = { x = 0.0, y = 0.96, z = -0.28 },
+        right = { x = 1.0, y = 0.0, z = 0.0 },
+        up = { x = 0.0, y = 0.28, z = 0.96 },
+        tanHalfFov = 0.577, aspect = 16 / 9, w = 1920, h = 1080,
+    }
+    local fppView = {
+        origin = { x = 0.0, y = 0.0, z = 1.3 },
+        forward = { x = 0.0, y = 0.98, z = -0.20 },
+        right = { x = 1.0, y = 0.0, z = 0.0 },
+        up = { x = 0.0, y = 0.20, z = 0.98 },
+        tanHalfFov = 0.577, aspect = 16 / 9, w = 1920, h = 1080,
+    }
+
+    local occCfg = Config.deepCopy(cfg)
+    occCfg.occlusionMode = "ghost"
+    occCfg.occlusionDynamic = true
+    occCfg.occlusionFade = 1.00
+    occCfg.driving.coreLuminosity = 0.8
+    occCfg.driving.nearOffset = 8.0
+    occCfg.driving.nearOffsetSpeedMult = 0.45
+    occCfg.driving.coreFarFade = 135.0
+    occCfg.driving.shellFarFade = 105.0
+    occCfg.driving.ribbonFarFade = 85.0
+
+    -- Install mock QueryFilter matching real CET mask2 values (Static=4, Dynamic=8, Vehicle=16).
+    QueryFilter = {
+        ZERO = function() return { mask1 = 0, mask2 = 0 } end,
+        AddGroup = function(g)
+            local m2 = (g == "Static" and 4) or (g == "Dynamic" and 8) or (g == "Vehicle" and 16) or 0
+            return { mask1 = 0, mask2 = m2 }
+        end,
+    }
+    local qfCounts = { all = 0, stat = 0, vd = 0, total = 0, badStaticOnly = 0, maxY = -1e9, minY = 1e9 }
+    local function resetQfCounts()
+        qfCounts.all, qfCounts.stat, qfCounts.vd, qfCounts.total = 0, 0, 0, 0
+        qfCounts.badStaticOnly = 0
+        qfCounts.maxY, qfCounts.minY = -1e9, 1e9
+    end
+    local wallAtY = nil
+    mockSpatialQueries.SyncRaycastByQueryFilter = function(_, from, to, filter, staticOnly, dynamicOnly)
+        qfCounts.total = qfCounts.total + 1
+        local m2 = filter and filter.mask2 or -1
+        if m2 == 28 then
+            qfCounts.all = qfCounts.all + 1
+        elseif m2 == 4 then
+            qfCounts.stat = qfCounts.stat + 1
+            if staticOnly ~= true then qfCounts.badStaticOnly = qfCounts.badStaticOnly + 1 end
+        elseif m2 == 24 then
+            qfCounts.vd = qfCounts.vd + 1
+        end
+        if to.y < qfCounts.minY then qfCounts.minY = to.y end
+        if to.y > qfCounts.maxY then qfCounts.maxY = to.y end
+        if wallAtY and to.y >= wallAtY then
+            return true, nil
+        end
+        return false, nil
+    end
+
+    -- 20a: 3rd-person driving steady beam at highway speed (35 m/s -> effNear = 23.75m, minCheckS = 21.75m, maxCheckS = 140m).
+    --      Dynamic occlusion covers the full visible span with 1-ray filterAll (0 extra rays vs static-only past 90m).
+    local hwyState = {
+        isDriving = true, horizon = 176.0, speed = 35.0, smoothSpeed = 35.0,
+        playerPos = { x = 0.0, y = 0.0, z = 0.0 }, forward2D = { x = 0.0, y = 1.0 },
+    }
+    resetQfCounts()
+    World.computeRouteOcclusion(tppView, drvRoute, hwyState, { active = false, waves = {} }, occCfg)
+    assert(qfCounts.all == qfCounts.total and qfCounts.all > 0 and qfCounts.vd == 0 and qfCounts.stat == 0,
+        string.format("3rd-person driving must cover full visible span with 1-ray filterAll (all=%d stat=%d vd=%d total=%d)",
+            qfCounts.all, qfCounts.stat, qfCounts.vd, qfCounts.total))
+    assert(qfCounts.minY >= 21.0, "highway nearOffset clip must skip samples < 21m, got minY=" .. tostring(qfCounts.minY))
+    assert(qfCounts.maxY <= 141.0, "maxFar + 5 cap must stop at <=140m instead of horizon+30 (206m), got maxY=" .. tostring(qfCounts.maxY))
+    local tppHwyFullRays = qfCounts.total
+
+    -- Static-only mode must use filterStatic with staticOnly=true across the full visible span.
+    local staticCfg = Config.deepCopy(occCfg)
+    staticCfg.occlusionDynamic = false
+    resetQfCounts()
+    World.computeRouteOcclusion(tppView, drvRoute, hwyState, { active = false, waves = {} }, staticCfg)
+    assert(qfCounts.stat == qfCounts.total and qfCounts.stat > 0 and qfCounts.badStaticOnly == 0,
+        "static-only mode must use filterStatic with staticOnly=true")
+
+    -- 20g: refreshNearOcclusion closes open intervals cleanly across the NEAR_OCC_S (36m) seam with occFarArcPool.
+    wallAtY = 28.0
+    local seamOccFull = World.computeRouteOcclusion(tppView, drvRoute, hwyState, { active = false, waves = {} }, occCfg)
+    assert(seamOccFull.intervals and #seamOccFull.intervals == 1, "full pass must produce 1 continuous occluded interval")
+    local seamOccNear = World.refreshNearOcclusion(tppView, drvRoute, hwyState, occCfg, { active = false, waves = {} })
+    assert(seamOccNear.intervals and #seamOccNear.intervals == 1,
+        "refreshNearOcclusion must merge cleanly across NEAR_OCC_S=36m without a bright crack, got " .. tostring(seamOccNear.intervals and #seamOccNear.intervals))
+    wallAtY = nil
+
+    -- 20b: 1st-person driving uses filterStatic (staticOnly=true) + filterVehDyn (2 rays instead of 3),
+    --      and refreshNearOcclusion fires 0 rays in 1st-person!
+    resetQfCounts()
+    World.computeRouteOcclusion(fppView, drvRoute, hwyState, { active = false, waves = {} }, occCfg)
+    assert(qfCounts.stat > 0 and qfCounts.vd > 0 and qfCounts.all == 0 and qfCounts.badStaticOnly == 0,
+        string.format("1st-person driving must use staticOnly filterStatic + 1-ray filterVehDyn (all=%d stat=%d vd=%d badSO=%d)",
+            qfCounts.all, qfCounts.stat, qfCounts.vd, qfCounts.badStaticOnly))
+    local fppHwyFullRays = qfCounts.total
+
+    resetQfCounts()
+    World.refreshNearOcclusion(fppView, drvRoute, hwyState, occCfg, { active = false, waves = {} })
+    assert(qfCounts.total == 0, "1st-person refreshNearOcclusion must fire 0 rays, got " .. tostring(qfCounts.total))
+
+    -- 20c: 3rd-person refreshNearOcclusion at highway speed clips to effNear-2 (21.75..36m) with 1-ray filterAll.
+    resetQfCounts()
+    World.refreshNearOcclusion(tppView, drvRoute, hwyState, occCfg, { active = false, waves = {} })
+    assert(qfCounts.total > 0 and qfCounts.total <= 15 and qfCounts.all == qfCounts.total and qfCounts.minY >= 21.0,
+        string.format("3rd-person highway refreshNearOcclusion should probe <=15 1-ray samples from >=21m, got %d (minY=%.1f)",
+            qfCounts.total, qfCounts.minY))
+    local tppHwyNearRays = qfCounts.total
+
+    -- 20d: Close ground maneuver inside nearOffset pulls minCheckS back so close callouts stay occluded.
+    local closeManState = {
+        isDriving = true, horizon = 176.0, speed = 35.0, smoothSpeed = 35.0,
+        playerPos = { x = 0.0, y = 0.0, z = 0.0 }, forward2D = { x = 0.0, y = 1.0 },
+        activeManeuver = { kind = "turn", s = 12.0 },
+    }
+    resetQfCounts()
+    World.computeRouteOcclusion(tppView, drvRoute, closeManState, { active = false, waves = {} }, occCfg)
+    assert(qfCounts.minY <= 10.0, "close maneuver inside nearOffset must pull minCheckS back, got minY=" .. tostring(qfCounts.minY))
+
+    -- 20e: steadyScope == 'turns' (Framed Turns) skips straightaways (0 rays) and bounds to turn window.
+    local turnsCfg = Config.deepCopy(occCfg)
+    turnsCfg.driving.steadyScope = "turns"
+    turnsCfg.driving.turnLeadIn = 18.0
+    turnsCfg.driving.turnLeadOut = 12.0
+    resetQfCounts()
+    World.computeRouteOcclusion(tppView, drvRoute, hwyState, { active = false, waves = {} }, turnsCfg)
+    assert(qfCounts.total == 0, "steadyScope='turns' with no maneuver must fire 0 rays, got " .. tostring(qfCounts.total))
+    local turnState = {
+        isDriving = true, horizon = 176.0, speed = 20.0, smoothSpeed = 20.0,
+        playerPos = { x = 0.0, y = 0.0, z = 0.0 }, forward2D = { x = 0.0, y = 1.0 },
+        activeManeuver = { kind = "turn", s = 80.0 },
+    }
+    resetQfCounts()
+    World.computeRouteOcclusion(tppView, drvRoute, turnState, { active = false, waves = {} }, turnsCfg)
+    assert(qfCounts.total > 0 and qfCounts.minY >= 52.0 and qfCounts.maxY <= 98.0,
+        string.format("steadyScope='turns' must bound to turn window ~[54..96m], got [%.1f..%.1f] (%d rays)",
+            qfCounts.minY, qfCounts.maxY, qfCounts.total))
+    local turnsRays = qfCounts.total
+
+    -- 20f: Smooth occlusionFade (1.00m) uses bisectSteps=1 vs sharp occlusionFade (0.05m) using bisectSteps=4.
+    wallAtY = 50.0
+    occCfg.occlusionFade = 1.00
+    resetQfCounts()
+    World.computeRouteOcclusion(tppView, drvRoute, hwyState, { active = false, waves = {} }, occCfg)
+    local smoothEdgeRays = qfCounts.total
+    occCfg.occlusionFade = 0.05
+    resetQfCounts()
+    World.computeRouteOcclusion(tppView, drvRoute, hwyState, { active = false, waves = {} }, occCfg)
+    local sharpEdgeRays = qfCounts.total
+    assert(sharpEdgeRays - smoothEdgeRays == 3,
+        string.format("expected 3 fewer edge bisection rays at occlusionFade=1.00 vs 0.05 (smooth=%d sharp=%d)",
+            smoothEdgeRays, sharpEdgeRays))
+    wallAtY = nil
+
+    -- Restore mocks.
+    QueryFilter = origQF
+    mockSpatialQueries.SyncRaycastByQueryFilter = origSyncQF
+    mockSpatialQueries.SyncRaycastByCollisionGroup = origRay20
+    print(string.format("[PASS] Free occlusion wins (3PP hwy=%d full/%d near, 1PP hwy=%d full/0 near, FramedTurns=%d, edge=%d vs %d)",
+        tppHwyFullRays, tppHwyNearRays, fppHwyFullRays, turnsRays, smoothEdgeRays, sharpEdgeRays))
 end
 
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")

@@ -26,6 +26,14 @@ local runtimeSec = 0.0
 local routeTimer = 0.0
 local occTimer = 0.0
 local occDue = true
+local occLastRoute = nil
+local occLastPulse = false
+local occLastManS = -999.0
+local occLastMode = nil
+local occLastDyn = nil
+local occLastCamX, occLastCamY, occLastCamZ = 0.0, 0.0, 0.0
+local occLastFwdX, occLastFwdY, occLastFwdZ = 0.0, 1.0, 0.0
+local occStaticIdleSec = 0.0
 local daylightTimer = 0.5
 local radarLensTimer = 0.25
 local currentRoute = nil
@@ -533,6 +541,36 @@ local function fillRaceCtx(elapsed)
     return raceCtxBuf
 end
 
+local function resetOccSnapshot()
+    occLastRoute = nil
+    occStaticIdleSec = 0.0
+end
+
+local function occCameraUnchanged(view)
+    if not view or not view.origin or not view.forward then return false end
+    local dx = view.origin.x - occLastCamX
+    local dy = view.origin.y - occLastCamY
+    local dz = view.origin.z - occLastCamZ
+    if (dx * dx + dy * dy + dz * dz) > 0.0016 then -- > 0.04m
+        return false
+    end
+    local dot = view.forward.x * occLastFwdX + view.forward.y * occLastFwdY + view.forward.z * occLastFwdZ
+    return dot >= 0.9999 -- < ~0.8 deg
+end
+
+local function recordOccSnapshot(view, route, pulseActive, manS, mode, dyn)
+    occLastRoute = route
+    occLastPulse = pulseActive == true
+    occLastManS = manS
+    occLastMode = mode
+    occLastDyn = dyn == true
+    occStaticIdleSec = 0.0
+    if view and view.origin and view.forward then
+        occLastCamX, occLastCamY, occLastCamZ = view.origin.x, view.origin.y, view.origin.z
+        occLastFwdX, occLastFwdY, occLastFwdZ = view.forward.x, view.forward.y, view.forward.z
+    end
+end
+
 local function clearRouteForSessionTransition()
     if currentRoute ~= nil then
         Audio.stopTrace(0.05, false)
@@ -543,6 +581,7 @@ local function clearRouteForSessionTransition()
     if next(occlusionMap) ~= nil then
         occlusionMap = {}
     end
+    resetOccSnapshot()
     routeTimer = 0.15
 end
 
@@ -987,6 +1026,7 @@ registerForEvent("onInit", function()
     cfg = Config.load(CONFIG_PATH)
     profileStore = Profiles.loadStore(PROFILES_PATH)
     clearRaceState(true)
+    resetOccSnapshot()
     routeTimer = 0.15
     loadingHoldTimer = 0.0
     loadingLockActive = false
@@ -1134,6 +1174,7 @@ registerForEvent("onUpdate", function(dt)
                         routeRebuilt = true
                         routeRebuilds = routeRebuilds + 1
                         occlusionMap = {}
+                        resetOccSnapshot()
                         occDue = true
                         occTimer = 0.0
                     end
@@ -1313,6 +1354,7 @@ registerForEvent("onUpdate", function(dt)
             routeRebuilt = true
             routeRebuilds = routeRebuilds + 1
             occlusionMap = {}
+            resetOccSnapshot()
             occDue = true
             occTimer = 0.0
             if prevRoute and changeEvent ~= "new_route" then
@@ -1557,20 +1599,53 @@ registerForEvent("onUpdate", function(dt)
         occDue = true
     end
     if currentRoute and state.visAlpha > 0.005 then
-        local profCur = state.isDriving and cfg.driving or cfg.walking
-        if occDue then
-            occDue = false
-            occRan = true
-            if prof then t0 = Perf.nowSec() end
-            local view = World.captureView(occViewBuf)
-            occlusionMap = World.computeRouteOcclusion(view, currentRoute, state, pulse, cfg)
-            if prof then occMs = (Perf.nowSec() - t0) * 1000.0 end
-        elseif state.isDriving and cfg.occlusionMode ~= "off" and cfg.occlusionDynamic == true
-            and (pulse.active or Config.hasVisibleSteady(profCur, true)) then
-            if prof then t0 = Perf.nowSec() end
-            local view = World.captureView(occViewBuf)
-            occlusionMap = World.refreshNearOcclusion(view, currentRoute, state, cfg)
-            if prof then occMs = (Perf.nowSec() - t0) * 1000.0 end
+        if cfg.occlusionMode == "off" then
+            if occDue then
+                occDue = false
+                if next(occlusionMap) ~= nil then
+                    occlusionMap = {}
+                end
+                resetOccSnapshot()
+            end
+        else
+            local profCur = state.isDriving and cfg.driving or cfg.walking
+            local curManS = (state.activeManeuver and state.activeManeuver.s) or -999.0
+            if occDue then
+                occDue = false
+                if prof then t0 = Perf.nowSec() end
+                local view = World.captureView(occViewBuf)
+                local canSkipStatic = (cfg.occlusionDynamic ~= true)
+                    and (not pulse.active)
+                    and currentRoute == occLastRoute
+                    and occLastPulse == false
+                    and occLastMode == cfg.occlusionMode
+                    and occLastDyn == false
+                    and math.abs(curManS - occLastManS) < 0.25
+                    and occCameraUnchanged(view)
+                    and occStaticIdleSec < 0.35
+                if canSkipStatic then
+                    occStaticIdleSec = occStaticIdleSec + occStep
+                else
+                    occRan = true
+                    occlusionMap = World.computeRouteOcclusion(view, currentRoute, state, pulse, cfg)
+                    recordOccSnapshot(view, currentRoute, pulse.active, curManS, cfg.occlusionMode, cfg.occlusionDynamic)
+                end
+                if prof then occMs = (Perf.nowSec() - t0) * 1000.0 end
+            elseif state.isDriving and cfg.occlusionDynamic == true
+                and (pulse.active or Config.hasVisibleSteady(profCur, true)) then
+                if prof then t0 = Perf.nowSec() end
+                local view = World.captureView(occViewBuf)
+                local parkedStill = (state.speed or 0.0) < 0.15
+                    and (not pulse.active)
+                    and currentRoute == occLastRoute
+                    and occLastPulse == false
+                    and occLastMode == cfg.occlusionMode
+                    and occCameraUnchanged(view)
+                if not parkedStill then
+                    occlusionMap = World.refreshNearOcclusion(view, currentRoute, state, cfg, pulse)
+                end
+                if prof then occMs = (Perf.nowSec() - t0) * 1000.0 end
+            end
         end
     end
 
