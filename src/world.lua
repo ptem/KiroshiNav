@@ -598,11 +598,51 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
         local flSpd = math_max(state.speed or 0.0, state.smoothSpeed or 0.0)
         maxFar = maxFar * Config.flightFarScale(cfg, flSpd)
     end
+    local steadyVis = Config.hasVisibleSteady(prof, isDriving)
     local minCheckS = isDriving and -6.0 or -2.0
     local maxCheckS = math_max(state.horizon or 0.0, maxFar) + 30.0
     if pulse and pulse.active then
-        maxCheckS = math_max(maxCheckS, (pulse.reach or 0.0) + 5.0)
-    elseif not Config.hasVisibleSteady(prof, isDriving) then
+        if steadyVis then
+            maxCheckS = math_max(maxCheckS, (pulse.reach or 0.0) + 5.0)
+        else
+            -- Hidden-at-rest beam: bound occlusion to live pulse waves (+ tick lookahead) and active callouts.
+            local pulseMaxS = 0.0
+            local waves = pulse.waves
+            if waves and #waves > 0 then
+                local pArc = route.playerArc or 0.0
+                for wi = 1, #waves do
+                    local w = waves[wi]
+                    local v = math_max(2.0, w.speed or 30.0)
+                    local el = math_max(0.0, w.elapsed or 0.0)
+                    local lead = v * 0.16 + 6.0
+                    local wReachS, wFrontS
+                    if w.route == route and w.startArc ~= nil then
+                        local reachArc = w.reachArc or (w.startArc + (w.reach or 0.0))
+                        wReachS = reachArc - pArc
+                        wFrontS = (w.startArc + el * v) - pArc
+                    else
+                        wReachS = w.reach or (pulse.reach or 0.0)
+                        wFrontS = (w.startS or 0.5) + el * v
+                    end
+                    local capS = math_min(wReachS + 5.0, wFrontS + lead)
+                    if capS > pulseMaxS then
+                        pulseMaxS = capS
+                    end
+                end
+            else
+                pulseMaxS = (pulse.reach or 0.0) + 5.0
+            end
+            local m = state.activeManeuver
+            if m then
+                local padAfter = isDriving and 16.0 or 6.0
+                local endS = (state.chainedManeuver and state.chainedManeuver.s) or m.s
+                if endS + padAfter > pulseMaxS then
+                    pulseMaxS = endS + padAfter
+                end
+            end
+            maxCheckS = math_min(math_max(maxCheckS, (pulse.reach or 0.0) + 5.0), math_max(pulseMaxS, 0.0))
+        end
+    elseif not steadyVis then
         -- Beam is hidden at rest: only check around the active callout/ring, or skip entirely.
         local m = state.activeManeuver
         if not m then
@@ -654,6 +694,12 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
             end
         elseif isDriving and s.s > 95.0 then
             step = 4
+        elseif not isDriving then
+            if s.s > 55.0 then
+                step = 8
+            elseif s.s > 24.0 then
+                step = 4
+            end
         end
         if s.s >= minCheckS then
             if s.s > maxCheckS then break end

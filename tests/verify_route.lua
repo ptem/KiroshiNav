@@ -2167,4 +2167,64 @@ do
     print(string.format("[PASS] Multi-flight stairs (maxErr=%.2fm) and 5-sample stair gap bridge", maxStairErr))
 end
 
+-- 18. Walking pulse occlusion bounds hidden-at-rest scans to live wave front + applies far stride (>24m/55m).
+do
+    local origRay18 = mockSpatialQueries.SyncRaycastByCollisionGroup
+    local staticRays18 = 0
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" then staticRays18 = staticRays18 + 1 end
+        return false, nil
+    end
+    local longSamples = {}
+    for i = 1, 312 do
+        local sDist = (i - 1) * 0.45
+        longSamples[i] = { x = 0.0, y = 2.0 + sDist, z = 0.0, s = sDist, arc = sDist }
+    end
+    local longRoute = { samples = longSamples, playerArc = 0.0 }
+    local view18 = World.captureView()
+    view18.pos = { x = 0.0, y = 0.0, z = 1.6 }
+    local occCfg18 = Config.deepCopy(cfg)
+    occCfg18.occlusionMode = "full"
+    occCfg18.walking.separateLayerLuminosity = false
+    occCfg18.walking.steadyLuminosity = 0.0
+    occCfg18.walking.coreWidth = 0.8
+    occCfg18.walking.coreFarFade = 120.0
+    occCfg18.walking.shellFarFade = 120.0
+    occCfg18.walking.pulseReach = 72.0
+    local st18 = { isDriving = false, horizon = 120.0, playerPos = { x = 0.0, y = 0.0, z = 0.0 } }
+
+    -- Mid-travel wave (front at 21.3m, lookahead ~31m): stays tightly bounded.
+    staticRays18 = 0
+    local midWavePulse = {
+        active = true,
+        reach = 72.0,
+        waves = { { elapsed = 0.8, speed = 26.0, reach = 72.0, startS = 0.5, route = longRoute, startArc = 0.5, reachArc = 72.0 } },
+    }
+    World.computeRouteOcclusion(view18, longRoute, st18, midWavePulse, occCfg18)
+    local midRays = staticRays18
+    assert(midRays > 15 and midRays <= 42, "mid-travel walking pulse should probe <= 42 static rays, got " .. tostring(midRays))
+
+    -- Peak-reach wave (capped at 72+5=77m instead of 150m, with stride 4 > 24m and stride 8 > 55m).
+    staticRays18 = 0
+    local peakWavePulse = {
+        active = true,
+        reach = 72.0,
+        waves = { { elapsed = 3.0, speed = 26.0, reach = 72.0, startS = 0.5, route = longRoute, startArc = 0.5, reachArc = 72.0 } },
+    }
+    World.computeRouteOcclusion(view18, longRoute, st18, peakWavePulse, occCfg18)
+    local peakRays = staticRays18
+    assert(peakRays > midRays and peakRays <= 62, "peak-reach walking pulse should probe <= 62 static rays (was ~167), got " .. tostring(peakRays))
+
+    -- Steady walking beam visible across full 140m still benefits from distance-adaptive far stride (4/8).
+    occCfg18.walking.steadyLuminosity = 1.0
+    staticRays18 = 0
+    World.computeRouteOcclusion(view18, longRoute, st18, { active = false, waves = {} }, occCfg18)
+    local steadyRays = staticRays18
+    assert(steadyRays > peakRays and steadyRays <= 82, "steady 140m walking occlusion with far stride should probe <= 82 static rays, got " .. tostring(steadyRays))
+
+    mockSpatialQueries.SyncRaycastByCollisionGroup = origRay18
+    print(string.format("[PASS] Walking pulse occlusion bounds and far stride (%d/%d/%d static rays)",
+        midRays, peakRays, steadyRays))
+end
+
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")
