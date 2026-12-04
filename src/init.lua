@@ -48,6 +48,10 @@ local prevPlayerPosBuf = { x = 0.0, y = 0.0, z = 0.0 }
 local cachedOverlayFlags = nil
 local metroRideTag = nil
 local raceHudActive = false
+local loadingHoldTimer = 0.0
+local loadingLockActive = false
+local loadingLockTimer = 0.10
+local lastUpdateWallSec = 0.0
 
 local state = {
     visible = false,
@@ -296,6 +300,9 @@ local function initEnums()
                 enumCache.swimDiving = EnumInt(gamePSMSwimming.Diving)
             end
         end
+        if gameSaveLockReason and gameSaveLockReason.LoadingScreen then
+            enumCache.lockLoadingScreen = EnumInt(gameSaveLockReason.LoadingScreen)
+        end
         enumCache.ready = true
     end)
     if not ok then
@@ -304,6 +311,7 @@ local function initEnums()
     end
     if enumCache.swimSurface == nil then enumCache.swimSurface = 1 end
     if enumCache.swimDiving == nil then enumCache.swimDiving = 2 end
+    if enumCache.lockLoadingScreen == nil then enumCache.lockLoadingScreen = 7 end
 end
 
 -- Static pcall helpers (avoids per-frame closure allocations in updateContext).
@@ -336,6 +344,46 @@ end
 
 local function callIsDriver(player)
     return VehicleComponent.IsDriver(player)
+end
+
+local function callIsPreGame()
+    local handler = Game.GetSystemRequestsHandler and Game.GetSystemRequestsHandler() or nil
+    return IsDefined(handler) and handler.IsPreGame ~= nil and handler:IsPreGame() == true
+end
+
+-- Match only gameSaveLockReason.LoadingScreen (7, inkLoadingLayer active).
+-- Never match MainMenu (6): UISystem::IsSavingLocked emits MainMenu ("In game menus present")
+-- for every pause/map/inventory menu, which must stay on the "menu" path without wiping currentRoute.
+local function isLoadingSaveLockReason(reason)
+    if reason == nil then return false end
+    if gameSaveLockReason then
+        if gameSaveLockReason.LoadingScreen and reason == gameSaveLockReason.LoadingScreen then return true end
+        if EnumInt then
+            local okR, rv = pcall(EnumInt, reason)
+            if okR and rv ~= nil and rv == enumCache.lockLoadingScreen then
+                return true
+            end
+        end
+    end
+    return tostring(reason):find("LoadingScreen", 1, true) ~= nil
+end
+
+local function callHasLoadingSaveLock()
+    if not (Game and Game.IsSavingLocked) then return false end
+    local locked, locks = Game.IsSavingLocked()
+    if not locked or type(locks) ~= "table" then return false end
+    for i = 1, #locks do
+        local lock = locks[i]
+        if lock and isLoadingSaveLockReason(lock.reason) then
+            return true
+        end
+    end
+    return false
+end
+
+local function callIsPlayerAttached(player)
+    if player.IsAttached == nil then return true end
+    return player:IsAttached() == true
 end
 
 local function callIsAutodrive()
@@ -460,13 +508,71 @@ local function readPsmBool(psm, key)
     return key ~= nil and psm.GetBool ~= nil and psm:GetBool(key) == true
 end
 
-local function checkSystemHardHide(player)
+local function clearRouteForSessionTransition()
+    if currentRoute ~= nil then
+        Audio.stopTrace(0.05, false)
+        currentRoute = nil
+    end
+    fadeRoute = nil
+    if next(occlusionMap) ~= nil then
+        occlusionMap = {}
+    end
+    routeTimer = 0.15
+end
+
+local function latchLoadingHold(duration)
+    if duration > loadingHoldTimer then
+        loadingHoldTimer = duration
+    end
+    loadingLockTimer = 0.10
+    state.visAlpha = 0.0
+    state.uTurnAlpha = 0.0
+end
+
+local function checkSystemHardHide(player, dt)
+    local okPre, preGame = pcall(callIsPreGame)
+    if okPre and preGame then
+        loadingHoldTimer = 0.0
+        loadingLockActive = false
+        loadingLockTimer = 0.10
+        clearRouteForSessionTransition()
+        return "loading"
+    end
+
+    local okAtt, attached = pcall(callIsPlayerAttached, player)
+    if okAtt and attached == false then
+        loadingLockTimer = 0.10
+        clearRouteForSessionTransition()
+        return "loading"
+    end
+
     if defs and defs.UI_System then
         local ui = Game.GetBlackboardSystem():Get(defs.UI_System)
         if IsDefined(ui) and ui:GetBool(defs.UI_System.IsInMenu) then
             radarLensTimer = 0.25
             return "menu"
         end
+    end
+
+    -- GameInstance::IsSavingLocked scans every IGameSystem; throttle during normal gameplay
+    -- (0.10 s) and poll fast (0.05 s) while hidden or after loading-observer transitions.
+    local lockPollInterval = (loadingLockActive or loadingHoldTimer > 0.0) and 0.05 or 0.10
+    if loadingLockTimer >= lockPollInterval then
+        loadingLockTimer = 0.0
+        local okLock, loadLock = pcall(callHasLoadingSaveLock)
+        if okLock then
+            loadingLockActive = (loadLock == true)
+        end
+    end
+
+    -- Drain observer hold only when outside menus and inkLoadingLayer is inactive (prevents stuck-hide).
+    if (not loadingLockActive) and loadingHoldTimer > 0.0 then
+        loadingHoldTimer = math.max(0.0, loadingHoldTimer - dt)
+    end
+
+    if loadingLockActive or loadingHoldTimer > 0.0 then
+        clearRouteForSessionTransition()
+        return "loading"
     end
 
     local photo = Game.GetPhotoModeSystem()
@@ -586,13 +692,16 @@ local function checkOverlayHide()
     return nil
 end
 
-local function updateContext()
+local function updateContext(dt)
     initEnums()
     local player = Game.GetPlayer()
     if not IsDefined(player) then
         raceHudActive = false
+        loadingLockActive = false
+        loadingLockTimer = 0.10
         state.isSwimming = false
         state.isDiving = false
+        clearRouteForSessionTransition()
         return setHidden("no_player", true)
     end
 
@@ -604,7 +713,7 @@ local function updateContext()
         return setHidden("disabled", true)
     end
 
-    local sysHard = checkSystemHardHide(player)
+    local sysHard = checkSystemHardHide(player, dt)
     if sysHard then
         return setHidden(sysHard, true)
     end
@@ -834,6 +943,10 @@ registerForEvent("onInit", function()
     cfg = Config.load(CONFIG_PATH)
     profileStore = Profiles.loadStore(PROFILES_PATH)
     raceHudActive = false
+    loadingHoldTimer = 0.0
+    loadingLockActive = false
+    loadingLockTimer = 0.10
+    lastUpdateWallSec = 0.0
     if Observe then
         pcall(Observe, "hudCarRaceController", "OnForwardVehicleRaceUIEvent", function(_, evt)
             if evt and evt.mode ~= nil then
@@ -842,6 +955,29 @@ registerForEvent("onInit", function()
         end)
         pcall(Observe, "hudCarRaceController", "OnUninitialize", function()
             raceHudActive = false
+        end)
+        pcall(Observe, "LoadingScreenProgressBarController", "SetProgress", function(_, progress)
+            if type(progress) == "number" then
+                if progress < 1.0 then
+                    latchLoadingHold(0.50)
+                else
+                    loadingHoldTimer = 0.0
+                    loadingLockTimer = 0.10
+                end
+            end
+        end)
+        pcall(Observe, "LoadingScreenProgressBarController", "OnUninitialize", function()
+            loadingHoldTimer = 0.0
+            loadingLockTimer = 0.10
+        end)
+        pcall(Observe, "FastTravelSystem", "SetFastTravelStarted", function()
+            latchLoadingHold(2.00)
+        end)
+        pcall(Observe, "FastTravelSystem", "OnLoadingScreenFinished", function(_, finished)
+            if finished == true then
+                loadingHoldTimer = 0.0
+                loadingLockTimer = 0.10
+            end
         end)
     end
     Audio.stopTrace(0.05, true)
@@ -888,6 +1024,8 @@ registerForEvent("onUpdate", function(dt)
 
     runtimeSec = runtimeSec + dt
     radarLensTimer = radarLensTimer + dt
+    loadingLockTimer = loadingLockTimer + dt
+    lastUpdateWallSec = Perf.nowSec()
 
     if #pulse.waves > 0 then
         for i = #pulse.waves, 1, -1 do
@@ -908,7 +1046,7 @@ registerForEvent("onUpdate", function(dt)
     if prof then audioMs = audioMs + (Perf.nowSec() - t0) * 1000.0 end
 
     if prof then t0 = Perf.nowSec() end
-    local ctxOk = updateContext()
+    local ctxOk = updateContext(dt)
     if prof then ctxMs = (Perf.nowSec() - t0) * 1000.0 end
 
     if not ctxOk then
@@ -1482,7 +1620,10 @@ registerForEvent("onDraw", function()
     end
     if prof then Perf.markOverlayStart(uiOpen) end
 
-    if state.visAlpha <= 0.005 or not currentRoute or not currentRoute.samples or #currentRoute.samples < 2 then
+    local nowWall = Perf.nowSec()
+    local updateStalled = (lastUpdateWallSec > 0.0) and (nowWall > lastUpdateWallSec) and ((nowWall - lastUpdateWallSec) > 0.50)
+    if loadingLockActive or loadingHoldTimer > 0.0 or updateStalled
+        or state.visAlpha <= 0.005 or not currentRoute or not currentRoute.samples or #currentRoute.samples < 2 then
         if prof then Perf.endDraw(0.0, 0.0, 0.0, 0, 0, uiOpen) end
         return
     end

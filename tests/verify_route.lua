@@ -52,6 +52,7 @@ gamePSMVision = { Default = 0 }
 gamePSMVehicle = { Transition = 4 }
 gamePSMUpperBodyStates = { Aim = 6 }
 gamePSMSwimming = { Default = 0, Surface = 1, Diving = 2, Climbing = 3 }
+gameSaveLockReason = { Nothing = 0, Combat = 1, MainMenu = 6, LoadingScreen = 7 }
 vehicleEState = { On = 2 }
 EntityID = {
     IsDefined = function(eid)
@@ -210,8 +211,10 @@ local mockVehicle = {
 local mockPlayer = {
     pos = { x = 0.0, y = 5.0, z = 0.0 },
     mounted = false,
+    attached = true,
     GetWorldPosition = function(self) return self.pos end,
     GetMountedVehicle = function(self) return self.mounted and mockVehicle or nil end,
+    IsAttached = function(self) return self.attached end,
     GetPlayerStateMachineBlackboard = function() return mockPSMBB end,
     GetHudManager = function()
         return { IsBraindanceActive = function() return false end }
@@ -228,6 +231,9 @@ StatusEffectSystem = {
 }
 
 local mockRacingInProgress = false
+local mockPreGame = false
+local mockSaveLocks = {}
+local mockSaveLockCalls = 0
 
 vehicleRaceUI = {
     PreRaceSetup = 0,
@@ -247,6 +253,13 @@ Game = {
     end,
     GetPhotoModeSystem = function()
         return { IsPhotoModeActive = function() return false end }
+    end,
+    GetSystemRequestsHandler = function()
+        return { IsPreGame = function() return mockPreGame end }
+    end,
+    IsSavingLocked = function()
+        mockSaveLockCalls = mockSaveLockCalls + 1
+        return #mockSaveLocks > 0, mockSaveLocks
     end,
     GetRacingSystem = function()
         return { IsRaceInProgress = function() return mockRacingInProgress end }
@@ -567,18 +580,25 @@ do
     local origImGui = ImGui
     local origImGuiCond = ImGuiCond
     local origImGuiWindowFlags = ImGuiWindowFlags
-    local lastUIState, lastUICfg = nil, nil
+    local lastUIState, lastUICfg, lastUIRoute = nil, nil, nil
     uiMod.draw = function(ctx)
         lastUIState = ctx.state
         lastUICfg = ctx.cfg
+        lastUIRoute = ctx.currentRoute
     end
     Config.save = function() return true end
+    local overlayDrawCount = 0
     ImGuiCond = { Always = 1 }
     ImGuiWindowFlags = {}
     ImGui = {
         SetNextWindowPos = function() end,
         SetNextWindowSize = function() end,
-        Begin = function() return false end,
+        Begin = function(name)
+            if name == "##KiroshiNavOverlay" then
+                overlayDrawCount = overlayDrawCount + 1
+            end
+            return false
+        end,
         End = function() end,
     }
     events.onOverlayOpen()
@@ -738,6 +758,169 @@ do
     mockBlackboardState.swimming = gamePSMSwimming.Default
     events.onUpdate(0.016)
     assert(syncCalls[#syncCalls].swimMode == nil, "exiting water must clear swimMode to nil")
+
+    -- Loading screen hard-hides: stateless engine save-lock (LoadingScreen only; never MainMenu),
+    -- LoadingScreenProgressBarController:SetProgress (< 1.0 latches & zeroes visAlpha, >= 1.0 clears & primes lock check),
+    -- FastTravelSystem:SetFastTravelStarted / OnLoadingScreenFinished, IsPreGame(), IsAttached(),
+    -- stuck-observer self-heal, and onDraw stall guard.
+    assert(observers["InitialLoadingScreenLogicController:OnInitialize"] == nil,
+        "init.lua must NOT observe InitialLoadingScreenLogicController:OnInitialize (PreSpawnInitialLoadingScreen hazard)")
+    assert(type(observers["LoadingScreenProgressBarController:SetProgress"]) == "function",
+        "init.lua must observe LoadingScreenProgressBarController:SetProgress")
+    assert(type(observers["LoadingScreenProgressBarController:OnUninitialize"]) == "function",
+        "init.lua must observe LoadingScreenProgressBarController:OnUninitialize")
+    assert(type(observers["FastTravelSystem:SetFastTravelStarted"]) == "function",
+        "init.lua must observe FastTravelSystem:SetFastTravelStarted")
+    assert(type(observers["FastTravelSystem:OnLoadingScreenFinished"]) == "function",
+        "init.lua must observe FastTravelSystem:OnLoadingScreenFinished")
+
+    -- Ensure route is built and visible first.
+    events.onUpdate(0.16)
+    events.onDraw()
+    assert(lastUIState.visible == true and lastUIRoute ~= nil, "baseline must be visible with active route")
+
+    -- Game.IsSavingLocked() must be throttled during normal gameplay (not called every 16ms frame).
+    local lockCallsBefore = mockSaveLockCalls
+    events.onUpdate(0.016)
+    events.onUpdate(0.016)
+    assert(mockSaveLockCalls == lockCallsBefore,
+        "Game.IsSavingLocked() must be throttled during normal gameplay")
+
+    -- In-game menus emit gameSaveLockReason.MainMenu (6) ("In game menus present");
+    -- must stay on reason='menu' and MUST NOT wipe currentRoute.
+    local routeBeforeMenu = lastUIRoute
+    mockBlackboardState.inMenu = true
+    mockSaveLocks = { { reason = gameSaveLockReason.MainMenu } }
+    events.onUpdate(0.16)
+    events.onDraw()
+    assert(lastUIState.visible == false and lastUIState.reason == "menu" and lastUIState.hardHide == true,
+        "in-game menu with MainMenu save lock must stay reason='menu', got " .. tostring(lastUIState.reason))
+    assert(lastUIRoute == routeBeforeMenu, "opening a menu must NOT wipe currentRoute")
+    mockBlackboardState.inMenu = false
+    -- Even if MainMenu save lock lingers for a frame after IsInMenu clears, never treat MainMenu as loading.
+    events.onUpdate(0.16)
+    events.onDraw()
+    assert(lastUIState.visible == true and lastUIState.reason == "ok" and lastUIRoute == routeBeforeMenu,
+        "MainMenu save lock alone must NOT trigger loading hard-hide or wipe currentRoute")
+    mockSaveLocks = {}
+
+    -- Progress bar active (< 1.0) immediately zeroes visAlpha and skips onDraw even before onUpdate,
+    -- then hard-hides and clears stale route on onUpdate.
+    local drawsBeforeProg = overlayDrawCount
+    observers["LoadingScreenProgressBarController:SetProgress"](nil, 0.5)
+    events.onDraw()
+    assert(overlayDrawCount == drawsBeforeProg,
+        "SetProgress(< 1.0) must immediately prevent onDraw before next onUpdate")
+    events.onUpdate(0.016)
+    events.onDraw()
+    assert(lastUIState.visible == false and lastUIState.reason == "loading" and lastUIState.hardHide == true and lastUIState.visAlpha == 0.0,
+        "loading progress < 1.0 must hard-hide navigation")
+    assert(lastUIRoute == nil, "loading screen must clear stale currentRoute")
+
+    -- Even after progress hits 1.0 (e.g. "Press Space to continue" briefing screen), SetProgress(1.0)
+    -- primes the save-lock check so LoadingScreen (7) keeps navigation hidden until inkLoadingLayer clears.
+    mockSaveLocks = { { reason = gameSaveLockReason.LoadingScreen } }
+    observers["LoadingScreenProgressBarController:SetProgress"](nil, 1.0)
+    events.onUpdate(0.016)
+    events.onDraw()
+    assert(lastUIState.visible == false and lastUIState.reason == "loading" and lastUIState.hardHide == true,
+        "LoadingScreen save lock must keep briefing screen hidden after progress=1.0")
+
+    -- Clearing LoadingScreen lock restores navigation on the fast 0.05 s poll and rebuilds route immediately.
+    mockSaveLocks = {}
+    events.onUpdate(0.06)
+    events.onDraw()
+    assert(lastUIState.visible == true and lastUIState.reason == "ok" and lastUIRoute ~= nil,
+        "clearing LoadingScreen lock must restore navigation and rebuild fresh route immediately")
+
+    -- Non-loading save locks (e.g. Combat) must NOT trigger the loading screen hard-hide.
+    mockSaveLocks = { { reason = gameSaveLockReason.Combat } }
+    events.onUpdate(0.16)
+    events.onDraw()
+    assert(lastUIState.visible == true and lastUIState.reason == "ok",
+        "Combat save lock must not trigger loading hard-hide")
+    mockSaveLocks = {}
+
+    -- FastTravelSystem:SetFastTravelStarted immediately blocks onDraw (no SetProgress needed!),
+    -- hard-hides after map menu closes, and clears cleanly on OnLoadingScreenFinished(true).
+    local drawsBeforeFT = overlayDrawCount
+    observers["FastTravelSystem:SetFastTravelStarted"](nil)
+    events.onDraw()
+    assert(overlayDrawCount == drawsBeforeFT,
+        "SetFastTravelStarted must immediately prevent onDraw before next onUpdate")
+    events.onUpdate(0.016)
+    events.onDraw()
+    assert(lastUIState.visible == false and lastUIState.reason == "loading" and lastUIRoute == nil,
+        "SetFastTravelStarted must hard-hide and clear stale route without SetProgress")
+    observers["FastTravelSystem:OnLoadingScreenFinished"](nil, true)
+    events.onUpdate(0.016)
+    events.onDraw()
+    assert(lastUIState.visible == true and lastUIState.reason == "ok" and lastUIRoute ~= nil,
+        "FastTravelSystem:OnLoadingScreenFinished(true) must clear fast-travel loading hide")
+
+    -- Self-heal: a stray SetProgress(< 1.0) (e.g. menu subclass) without a 1.0 or LoadingScreen lock
+    -- clears automatically after 0.50 s so navigation can never get permanently stuck hidden.
+    observers["LoadingScreenProgressBarController:SetProgress"](nil, 0.4)
+    events.onUpdate(0.016)
+    assert(lastUIState.visible == false and lastUIState.reason == "loading", "stray progress starts hidden")
+    events.onUpdate(0.30)
+    events.onUpdate(0.30)
+    events.onDraw()
+    assert(lastUIState.visible == true and lastUIState.reason == "ok",
+        "stray SetProgress without LoadingScreen save lock must self-heal after 0.50s")
+
+    -- Self-heal: stray SetFastTravelStarted without OnLoadingScreenFinished or LoadingScreen lock
+    -- clears automatically after 2.00 s.
+    observers["FastTravelSystem:SetFastTravelStarted"](nil)
+    events.onUpdate(0.016)
+    assert(lastUIState.visible == false and lastUIState.reason == "loading", "stray fast travel starts hidden")
+    for _ = 1, 6 do events.onUpdate(0.40) end
+    events.onDraw()
+    assert(lastUIState.visible == true and lastUIState.reason == "ok",
+        "stray SetFastTravelStarted without LoadingScreen lock must self-heal after 2.0s")
+
+    -- onDraw stall guard: brief hitches (<= 0.50 s) must NOT blink the overlay, while sustained
+    -- main-thread load stalls (> 0.50 s without onUpdate) must suppress rendering.
+    local perfMod = require("perf")
+    local origNowSec = perfMod.nowSec
+    local fakeWall = 100.0
+    perfMod.nowSec = function() return fakeWall end
+    events.onUpdate(0.16)
+    local drawsNormal = overlayDrawCount
+    events.onDraw()
+    assert(overlayDrawCount == drawsNormal + 1, "onDraw must render overlay when onUpdate is fresh")
+    fakeWall = 100.40
+    events.onDraw()
+    assert(overlayDrawCount == drawsNormal + 2,
+        "brief 400ms stutter must not blink the overlay")
+    fakeWall = 100.55
+    events.onDraw()
+    assert(overlayDrawCount == drawsNormal + 2,
+        "onDraw must suppress overlay when onUpdate has stalled > 0.50s")
+    events.onUpdate(0.016)
+    events.onDraw()
+    assert(overlayDrawCount == drawsNormal + 3,
+        "onDraw must resume rendering overlay once onUpdate ticks again")
+    perfMod.nowSec = origNowSec
+
+    -- Stateless pre-game and detached-player checks.
+    mockPreGame = true
+    events.onUpdate(0.016)
+    events.onDraw()
+    assert(lastUIState.visible == false and lastUIState.reason == "loading" and lastUIState.hardHide == true,
+        "IsPreGame() must hard-hide navigation")
+    mockPreGame = false
+
+    mockPlayer.attached = false
+    events.onUpdate(0.016)
+    events.onDraw()
+    assert(lastUIState.visible == false and lastUIState.reason == "loading" and lastUIState.hardHide == true,
+        "detached player (IsAttached == false) must hard-hide navigation")
+    mockPlayer.attached = true
+    events.onUpdate(0.016)
+    events.onDraw()
+    assert(lastUIState.visible == true and lastUIState.reason == "ok",
+        "re-attaching player must restore navigation")
 
     events.onOverlayClose()
     uiMod.draw = origUIDraw
