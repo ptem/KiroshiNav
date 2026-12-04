@@ -1190,8 +1190,8 @@ local function drawSoftRimWash(list, cx, washY, maxRx, maxRy, rgb, effAlpha, hal
     local peakA = effAlpha * 0.21
     if peakA <= 0.003 then return end
 
-    local nx = 14
-    local ny = (halfDir == 0) and 6 or 4
+    local nx = 10
+    local ny = (halfDir == 0) and 4 or 3
     local yStart, yEnd
     if halfDir == -1 then
         -- Bottom visor edge: y0 = washY - maxRy (top, vy=1) .. y1 = washY (bottom, vy=0)
@@ -1256,13 +1256,15 @@ end
 
 -- Cached analytical SDF spans for the U-turn visor indicator.
 -- ImGui AddLine/AddQuadFilled add a 0.5px AA fringe per segment that notches curved strokes;
--- AddRectFilled emits raw PrimRect quads without AA inset.
+-- AddRectFilled and AddRectFilledMultiColor emit raw PrimRect quads without AA inset.
 local uTurnCache = {
     loopScale = nil,
-    loopSpans = nil,
+    loopData  = nil,
     rimKey    = nil,
     rimCols   = nil,
 }
+local uTurnHaloPal = {}
+local uTurnCorePal = {}
 
 local function abgrKeepRgb3(r, g, b, alpha01)
     local a = math.floor(clamp(alpha01, 0.0, 1.0) * 255.0 + 0.5)
@@ -1332,10 +1334,95 @@ local function packStrokeComposite(wS, wG, wC, effAlpha, r1, g1, b1, cr1, cg1, c
     return abgrKeepRgb3(pr / pa, pg / pa, pb / pa, pa), true
 end
 
-local function getULoopSpans(uiScale)
+local function buildULoopLayer(evalD, xMin, xMax, yMin, yMax, thresh, edgeHalfW, dyStep, quantInv)
+    local spans = {}
+    local prevRow = {}
+    local outerT = thresh + edgeHalfW
+    local innerT = thresh - edgeHalfW
+    local invSpan = 1.0 / math.max(1e-4, 2.0 * edgeHalfW)
+
+    local function qCoord(v)
+        return math.floor(v * quantInv + 0.5) / quantInv
+    end
+    local function qLevel(v)
+        return math.floor(clamp(v, 0.0, 1.0) * 16.0 + 0.5)
+    end
+    local function emit(x0, x1, y0, y1, kL, kR, nextRow)
+        x0, x1 = qCoord(x0), qCoord(x1)
+        if x1 - x0 <= 0.12 or (kL <= 0 and kR <= 0) then return end
+        local key = x0 .. ":" .. x1 .. ":" .. kL .. ":" .. kR
+        local prev = prevRow[key]
+        if prev and prev[4] == y0 then
+            prev[4] = y1
+            nextRow[key] = prev
+        else
+            local rec = { x0, x1, y0, y1, kL, kR }
+            spans[#spans + 1] = rec
+            nextRow[key] = rec
+        end
+    end
+
+    local y = yMin
+    while y < yMax do
+        local y2 = math.min(yMax, y + dyStep)
+        local ym = (y + y2) * 0.5
+        local nextRow = {}
+        local knots = {}
+        local function addKnot(x, f)
+            local kCount = #knots
+            if kCount > 0 and math.abs(x - knots[kCount][1]) < 0.08 then
+                if f > knots[kCount][2] then
+                    knots[kCount][2] = f
+                end
+            else
+                knots[kCount + 1] = { x, f }
+            end
+        end
+
+        local dPrev = evalD(xMin, ym)
+        local dPrev2 = dPrev
+        if dPrev < outerT then
+            addKnot(xMin, clamp((outerT - dPrev) * invSpan, 0.0, 1.0))
+        end
+        for xi = xMin + 1, xMax do
+            local dCur = evalD(xi, ym)
+            if xi >= xMin + 2 and dPrev > innerT and dPrev < outerT then
+                if (dPrev <= dPrev2 and dPrev < dCur) or (dPrev >= dPrev2 and dPrev > dCur) then
+                    addKnot(xi - 1, clamp((outerT - dPrev) * invSpan, 0.0, 1.0))
+                end
+            end
+            if (dPrev < outerT) ~= (dCur < outerT) then
+                local t = (outerT - dPrev) / (dCur - dPrev)
+                addKnot((xi - 1) + t, 0.0)
+            end
+            if (dPrev < innerT) ~= (dCur < innerT) then
+                local t = (innerT - dPrev) / (dCur - dPrev)
+                addKnot((xi - 1) + t, 1.0)
+            end
+            dPrev2 = dPrev
+            dPrev = dCur
+        end
+        if dPrev < outerT then
+            addKnot(xMax, clamp((outerT - dPrev) * invSpan, 0.0, 1.0))
+        end
+
+        for i = 1, #knots - 1 do
+            local a, b = knots[i], knots[i + 1]
+            local kL, kR = qLevel(a[2]), qLevel(b[2])
+            if kL > 0 or kR > 0 then
+                emit(a[1], b[1], y, y2, kL, kR, nextRow)
+            end
+        end
+        prevRow = nextRow
+        y = y2
+    end
+    return spans
+end
+
+local function getULoopData(uiScale)
     local scaleKey = math.floor(uiScale * 200.0 + 0.5)
-    if uTurnCache.loopScale == scaleKey and uTurnCache.loopSpans then
-        return uTurnCache.loopSpans
+    if uTurnCache.loopScale == scaleKey and uTurnCache.loopData then
+        return uTurnCache.loopData
     end
 
     local r = 17.5 * uiScale
@@ -1353,80 +1440,29 @@ local function getULoopSpans(uiScale)
     local yMin = math.floor(archCy - r - hw - pad)
     local yMax = math.ceil(tipY + pad)
 
-    -- Quantize weights to 24 levels and merge identical spans vertically (2D RLE)
-    -- to keep soft AA edges smooth while cutting ImDrawList calls by ~4-5x.
-    local spans = {}
-    local activeByKey = {}
-    local nextActive = {}
-    local glowSigma = 2.4 * uiScale
-    local shadowBlur = 1.5 * uiScale
-    local coreBlur = 0.65
-
-    local function emitSpan(x0, x1, y, rS, rG, rC)
-        local k = x0 .. ":" .. x1 .. ":" .. rS .. ":" .. rG .. ":" .. rC
-        local prev = activeByKey[k]
-        if prev and prev[4] == y then
-            prev[4] = y + 1
-            nextActive[k] = prev
-        else
-            local rec = { x0, x1, y, y + 1, rS, rG, rC }
-            spans[#spans + 1] = rec
-            nextActive[k] = rec
-        end
+    local function evalD(px, py)
+        local dLeft  = sdSegment2D(px, py, -r, leftBotY, -r, archCy) - hw
+        local dArc   = sdUpperSemicircle2D(px, py, 0.0, archCy, r) - hw
+        local dRight = sdSegment2D(px, py, r, archCy, r, headBaseY + 1.0) - hw
+        local dTri   = sdDownTriangle2D(px, py, r, headBaseY, headW, tipY)
+        return math.min(dLeft, dArc, dRight, dTri)
     end
 
-    for y = yMin, yMax - 1 do
-        local py = y + 0.5
-        local runStart, runEnd = nil, nil
-        local rS, rG, rC = 0.0, 0.0, 0.0
-        for k in pairs(nextActive) do nextActive[k] = nil end
-        for x = xMin, xMax - 1 do
-            local px = x + 0.5
-            local dLeft  = sdSegment2D(px, py, -r, leftBotY, -r, archCy) - hw
-            local dArc   = sdUpperSemicircle2D(px, py, 0.0, archCy, r) - hw
-            local dRight = sdSegment2D(px, py, r, archCy, r, headBaseY + 1.0) - hw
-            local dTri   = sdDownTriangle2D(px, py, r, headBaseY, headW, tipY)
-            local dCore  = math.min(dLeft, dArc, dRight, dTri)
-
-            local wS, wG, wC = 0.0, 0.0, 0.0
-            if dCore <= 5.0 * uiScale then
-                local dShadow = dCore - 1.45 * uiScale
-                wS = 0.68 * (1.0 - smoothstep(-shadowBlur * 0.5, shadowBlur, dShadow))
-                local gT = math.max(0.0, dCore) / glowSigma
-                wG = 0.18 * math.exp(-gT * gT)
-                wC = 0.96 * (1.0 - smoothstep(-coreBlur, coreBlur, dCore))
-            end
-
-            local qS = math.floor(wS * 24.0 + 0.5) / 24.0
-            local qG = math.floor(wG * 24.0 + 0.5) / 24.0
-            local qC = math.floor(wC * 24.0 + 0.5) / 24.0
-            if qS > 0.004 or qG > 0.004 or qC > 0.004 then
-                if runStart and qS == rS and qG == rG and qC == rC and x == runEnd then
-                    runEnd = x + 1
-                else
-                    if runStart then
-                        emitSpan(runStart, runEnd, y, rS, rG, rC)
-                    end
-                    runStart, runEnd = x, x + 1
-                    rS, rG, rC = qS, qG, qC
-                end
-            elseif runStart then
-                emitSpan(runStart, runEnd, y, rS, rG, rC)
-                runStart = nil
-            end
-        end
-        if runStart then
-            emitSpan(runStart, runEnd, y, rS, rG, rC)
-        end
-        activeByKey, nextActive = nextActive, activeByKey
-    end
+    -- Two analytical PrimRect layers (soft shadow+glow halo + 1px crisp AA core) using
+    -- exact SDF knot crossings and 17-level precomputed color LUTs.
+    local dyHalo = math.max(2, math.floor(2.5 * uiScale + 0.5))
+    local dyCore = math.max(1, math.floor(uiScale + 0.25))
+    local data = {
+        halo = buildULoopLayer(evalD, xMin, xMax, yMin, yMax, 1.6 * uiScale, 2.2 * uiScale, dyHalo, 2.0),
+        core = buildULoopLayer(evalD, xMin, xMax, yMin, yMax, 0.0, 0.65, dyCore, 4.0),
+    }
 
     uTurnCache.loopScale = scaleKey
-    uTurnCache.loopSpans = spans
-    return spans
+    uTurnCache.loopData = data
+    return data
 end
 
-local RIM_Y_OFFSETS = { -4.5, -2.2, -0.9, 0.0, 0.9, 2.2, 4.5 }
+local RIM_Y_OFFSETS = { -4.4, -1.6, 0.0, 1.6, 4.4 }
 
 local function getRimCols(uiScale, curveSign)
     local key = math.floor(uiScale * 200.0 + 0.5) * 4 + (curveSign > 0.0 and 1 or 2)
@@ -1439,7 +1475,7 @@ local function getRimCols(uiScale, curveSign)
     local baseY = 11.0 * uiScale * (-curveSign)
     local endY  = 24.0 * uiScale * curveSign
     local spanX = endX - gapX
-    local dx = 14
+    local dx = math.max(20, math.floor(30.0 * uiScale + 0.5))
     local glowSigma = 2.4 * uiScale
     local shadowBlur = 1.4 * uiScale
     local coreBlur = 0.70
@@ -1503,6 +1539,24 @@ local function getRimCols(uiScale, curveSign)
     return cols
 end
 
+local function drawULoopLayer(list, cx, cy, spans, pal, useMulti)
+    local count = #spans
+    for i = 1, count do
+        local s = spans[i]
+        local kL, kR = s[5], s[6]
+        if kL == kR then
+            ImGui.ImDrawListAddRectFilled(list, cx + s[1], cy + s[3], cx + s[2], cy + s[4], pal[kL], 0.0)
+        elseif useMulti then
+            local cL, cR = pal[kL], pal[kR]
+            ImGui.ImDrawListAddRectFilledMultiColor(list, cx + s[1], cy + s[3], cx + s[2], cy + s[4], cL, cR, cR, cL)
+        else
+            local cM = pal[math.floor((kL + kR) * 0.5 + 0.5)]
+            ImGui.ImDrawListAddRectFilled(list, cx + s[1], cy + s[3], cx + s[2], cy + s[4], cM, 0.0)
+        end
+    end
+    return count
+end
+
 function Callouts.drawUTurnIndicator(list, view, opts)
     if not opts or not view then return end
     local alpha = opts.alpha or 0.0
@@ -1548,10 +1602,11 @@ function Callouts.drawUTurnIndicator(list, view, opts)
 
     local track = Perf.enabled
     local emitted = 0
+    local useMulti = (ImGui.ImDrawListAddRectFilledMultiColor ~= nil)
     if showRim then
         local curveSign = (fracY < 0.50) and 1.0 or -1.0
         local rimCols = getRimCols(uiScale, curveSign)
-        local useMulti = (ImGui.ImDrawListAddRectFilledMultiColor ~= nil)
+        local rimZero = abgrKeepRgb3(r1, g1, b1, 0.0)
         for i = 1, #rimCols do
             local colData = rimCols[i]
             local x0, x1, rows = cx + colData[1], cx + colData[2], colData[3]
@@ -1559,8 +1614,18 @@ function Callouts.drawUTurnIndicator(list, view, opts)
             for j = 1, #rows do
                 local r = rows[j]
                 local curY = cy + r[1]
-                local colL, actL = packStrokeComposite(r[2], r[3], r[4], effAlpha, r1, g1, b1, cr1, cg1, cb1)
-                local colR, actR = packStrokeComposite(r[5], r[6], r[7], effAlpha, r1, g1, b1, cr1, cg1, cb1)
+                local colL, actL
+                if r[2] <= 0.002 and r[3] <= 0.002 and r[4] <= 0.002 then
+                    colL, actL = rimZero, false
+                else
+                    colL, actL = packStrokeComposite(r[2], r[3], r[4], effAlpha, r1, g1, b1, cr1, cg1, cb1)
+                end
+                local colR, actR
+                if r[5] <= 0.002 and r[6] <= 0.002 and r[7] <= 0.002 then
+                    colR, actR = rimZero, false
+                else
+                    colR, actR = packStrokeComposite(r[5], r[6], r[7], effAlpha, r1, g1, b1, cr1, cg1, cb1)
+                end
                 local act = actL or actR
                 if j > 1 and (act or prevAct) then
                     if useMulti then
@@ -1575,14 +1640,32 @@ function Callouts.drawUTurnIndicator(list, view, opts)
         end
     end
 
-    local loopSpans = getULoopSpans(uiScale)
-    for i = 1, #loopSpans do
-        local s = loopSpans[i]
-        local col, act = packStrokeComposite(s[5], s[6], s[7], effAlpha, r1, g1, b1, cr1, cg1, cb1)
-        if act then
-            ImGui.ImDrawListAddRectFilled(list, cx + s[1], cy + s[3], cx + s[2], cy + s[4], col, 0.0)
-            if track then emitted = emitted + 1 end
-        end
+    local loopData = getULoopData(uiScale)
+    -- Precompute 17-level (0..16) halo and core color LUTs once per frame.
+    local aS = 0.68 * effAlpha
+    local aG = 0.18 * effAlpha
+    local invG = 1.0 - aG
+    local hPa = aG + aS * invG
+    local hR, hG, hB = r1, g1, b1
+    if hPa > 0.002 then
+        hR = (r1 * aG + 6.0 * aS * invG) / hPa
+        hG = (g1 * aG + 10.0 * aS * invG) / hPa
+        hB = (b1 * aG + 14.0 * aS * invG) / hPa
+    end
+    local coreBaseA = 0.96 * effAlpha
+    for k = 0, 16 do
+        local frac = k / 16.0
+        uTurnHaloPal[k] = abgrKeepRgb3(hR, hG, hB, hPa * frac)
+        uTurnCorePal[k] = abgrKeepRgb3(cr1, cg1, cb1, coreBaseA * frac)
+    end
+
+    if hPa > 0.002 then
+        local n = drawULoopLayer(list, cx, cy, loopData.halo, uTurnHaloPal, useMulti)
+        if track then emitted = emitted + n end
+    end
+    if coreBaseA > 0.002 then
+        local n = drawULoopLayer(list, cx, cy, loopData.core, uTurnCorePal, useMulti)
+        if track then emitted = emitted + n end
     end
     if track and emitted > 0 then
         Perf.curDrawOps = Perf.curDrawOps + emitted

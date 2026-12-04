@@ -659,6 +659,27 @@ end
 Callouts.drawDestinationRing({}, mockView, destM.pos, { radius = 2.0, zOffset = 0.08, rgb = { 96, 220, 245 }, alpha = 0.85, timeSec = 1.2 })
 Callouts.drawPortalThreshold({}, mockView, portalM, { radius = 1.8, zOffset = 0.08, rgb = { 96, 220, 245 }, alpha = 0.85, timeSec = 1.2 })
 Callouts.drawUTurnIndicator({}, mockView, { rgb = { 96, 220, 245 }, alpha = 0.9, pulseBoost = true, timeSec = 1.2, lumBoost = 1.0, cfg = smokeCfg })
+do
+    local PerfMod = require("perf")
+    local prevPerf = PerfMod.enabled
+    PerfMod.enabled = true
+
+    PerfMod.curDrawOps = 0
+    Callouts.drawUTurnIndicator({}, mockView, { rgb = { 96, 220, 245 }, alpha = 0.9, pulseBoost = true, timeSec = 1.2, lumBoost = 1.0, cfg = smokeCfg })
+    local ops1080 = PerfMod.curDrawOps
+    assert(ops1080 > 0 and ops1080 <= 310, "1080p U-turn HUD draw ops must stay <= 310, got " .. tostring(ops1080))
+
+    local mockView1440 = {
+        origin = mockView.origin, forward = mockView.forward, right = mockView.right, up = mockView.up,
+        tanHalfFov = mockView.tanHalfFov, aspect = mockView.aspect, w = 2560, h = 1440,
+    }
+    PerfMod.curDrawOps = 0
+    Callouts.drawUTurnIndicator({}, mockView1440, { rgb = { 96, 220, 245 }, alpha = 0.9, pulseBoost = true, timeSec = 1.2, lumBoost = 1.0, cfg = smokeCfg })
+    local ops1440 = PerfMod.curDrawOps
+    assert(ops1440 > 0 and ops1440 <= 350, "1440p U-turn HUD draw ops must stay <= 350 (was 899), got " .. tostring(ops1440))
+
+    PerfMod.enabled = prevPerf
+end
 
 Audio.resetRouteMemory()
 spawnedVoices = {}
