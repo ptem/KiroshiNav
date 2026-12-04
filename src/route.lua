@@ -1,5 +1,6 @@
 local Config = require("config")
 local World = require("world")
+local Races = require("races")
 
 local Route = {}
 
@@ -7,6 +8,7 @@ Route.MARKER_CATEGORIES = {
     { key = "quest",      label = "Quests & Story",              tip = "Main jobs, side jobs, and quest objectives." },
     { key = "gig",        label = "Gigs, Fixers & Cyberpsychos", tip = "Fixer gigs, vehicle contracts, and Cyberpsycho sightings." },
     { key = "ncpd",       label = "NCPD Scanner Hustles",        tip = "Assaults in progress, reported crimes, and suspected organized crime." },
+    { key = "race",       label = "Street Races",                tip = "Street race courses and repeatable race start markers." },
     { key = "waypoint",   label = "Custom Waypoint",             tip = "Player-placed custom map pins (white target bullseye in 3D, cyan on minimap)." },
     { key = "fastTravel", label = "Fast Travel Dataterms",       tip = "Fast travel terminal beacons." },
     { key = "metro",      label = "NCART Metro Stations",        tip = "NCART metro station entrances." },
@@ -73,8 +75,9 @@ local NCPD_VARIANTS = {
 local GIG_VARIANTS = {
     "Gig", "Bounty", "ClientInDistress", "Retrieving", "Sabotage",
     "Thievery", "SOS", "HuntForPsycho", "Fixer", "Courier", "Contract",
-    "Racing", "WorldEncounter",
+    "WorldEncounter",
 }
+local RACE_VARIANTS = { "Racing" }
 local SERVICE_VARIANTS = {
     "ServicePoint", "Ripperdoc", "Gunsmith", "Melee", "Clothes", "Netrunner",
     "MedPoint", "Food", "Junk", "DropPoint", "Apartment", "Tarot",
@@ -131,6 +134,8 @@ local function resolveMappinCategory(mappin, fallbackState, kind)
             return "waypoint", rawVariant, rawWidgetState
         elseif string.find(rawVariant, "FastTravel", 1, true) then
             return "fastTravel", rawVariant, rawWidgetState
+        elseif matchAny(rawVariant, RACE_VARIANTS) then
+            return "race", rawVariant, rawWidgetState
         elseif matchAny(rawVariant, GIG_VARIANTS) then
             return "gig", rawVariant, rawWidgetState
         elseif matchAny(rawVariant, SERVICE_VARIANTS) then
@@ -236,13 +241,30 @@ local function readFlightRoute(skipPointsRev)
     return nil, nil, nil, isFlying
 end
 
-local function readRawInner(cfg, skipFlightRev)
+local function callHasQuestMappin()
+    if not InWorldNavigation then return false end
+    local iwn = InWorldNavigation.GetInstance()
+    if not IsDefined(iwn) then return false end
+    local mmcc = iwn.mmcc
+    if not IsDefined(mmcc) then return false end
+    return IsDefined(mmcc:GetQuestMappin())
+end
+
+local function hasActiveQuestMappin()
+    local ok, res = pcall(callHasQuestMappin)
+    return ok and res == true
+end
+
+local function readRawInner(cfg, skipFlightRev, questOnly)
     local iwn = InWorldNavigation.GetInstance()
     if not IsDefined(iwn) then return nil end
     local mmcc = iwn.mmcc
     if not IsDefined(mmcc) then return nil end
 
-    local poiMappin = mmcc:GetPOIMappin()
+    local poiMappin = nil
+    if not questOnly then
+        poiMappin = mmcc:GetPOIMappin()
+    end
     local questMappin = mmcc:GetQuestMappin()
     local hasPoiPin = IsDefined(poiMappin)
     local hasQuestPin = IsDefined(questMappin)
@@ -359,11 +381,11 @@ end
 
 -- Reads GPS points from MinimapContainerController, or returns mappin-only metadata
 -- (hasGpsPath = false) when a tracked waypoint has no road path.
-function Route.readRaw(cfg, skipFlightRev)
+function Route.readRaw(cfg, skipFlightRev, questOnly)
     if not InWorldNavigation then
         return nil, "Missing dependency: In-World Navigation (in_world_navigation.dll)"
     end
-    local ok, result = pcall(readRawInner, cfg, skipFlightRev)
+    local ok, result = pcall(readRawInner, cfg, skipFlightRev, questOnly)
     if not ok then
         return nil, result
     end
@@ -1344,7 +1366,7 @@ local function sampleCoordsAtS(samples, targetS)
 end
 
 -- Sliding-window heading scan to extract turn/S-bend/destination maneuvers.
-local function extractManeuvers(samples, totalDist, isDriving, profile, rawDest, mappinPos, mappinHint, reachedDest)
+local function extractManeuvers(samples, totalDist, isDriving, profile, rawDest, mappinPos, mappinHint, reachedDest, isRace)
     local maneuvers = {}
     if #samples < 4 then return maneuvers end
 
@@ -1580,14 +1602,14 @@ local function extractManeuvers(samples, totalDist, isDriving, profile, rawDest,
     local endGap = 0.0
     local endDz = 0.0
     local isPortal = false
-    if mappinPos then
+    if (not isRace) and mappinPos then
         endGap = dist3D(destPos, mappinPos)
         endDz = mappinPos.z - destPos.z
         if endGap > 12.0 or math.abs(endDz) > 4.0 then
             isPortal = true
         end
     end
-    if not isPortal and mappinHint and mappinHint ~= "" then
+    if (not isRace) and (not isPortal) and mappinHint and mappinHint ~= "" then
         local lh = string.lower(mappinHint)
         if string.find(lh, "exit", 1, true) or string.find(lh, "portal", 1, true) or string.find(lh, "elevator", 1, true) then
             isPortal = true
@@ -2074,9 +2096,13 @@ local function buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, s
         return nil
     end
 
-    local rawDest = raw.points[#raw.points]
+    local isRace = (raw.isRaceTrack == true)
+    local effReachedDest = reachedDest and ((not isRace) or (raw.raceReachedFinish == true))
+    local effTotalDist = (isRace and (not effReachedDest) and raw.raceRemainingDist)
+        and math.max(totalDist, raw.raceRemainingDist) or totalDist
+    local rawDest = isRace and raw.mappinPos or raw.points[#raw.points]
     local maneuvers, endIsPortal, mappinGap = extractManeuvers(
-        samples, totalDist, isDriving, profile, rawDest, raw.mappinPos, raw.mappinHint, reachedDest
+        samples, effTotalDist, isDriving, profile, rawDest, raw.mappinPos, raw.mappinHint, effReachedDest, isRace
     )
     local pulseHints = extractTrajectoryShifts(samples, maneuvers, isDriving, profile)
     local windowEnd = samples[#samples].arc
@@ -2092,17 +2118,20 @@ local function buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, s
         swimMode = isSwim and swimMode or nil,
         isFlight = isFlight,
         flightRevision = raw.flightRevision,
+        isRaceTrack = isRace,
+        raceTrackId = raw.raceTrackId,
+        raceTrackName = isRace and (raw.rawWidgetState or "") or nil,
         isOffRoad = false,
         curveSparseChords = doCurveSparse,
         pruneSpurs = doPrune,
         samples = samples,
-        rawPoints = copyRawPoints(raw.points),
+        rawPoints = (not isRace) and copyRawPoints(raw.points) or nil,
         maneuvers = maneuvers,
         pulseHints = pulseHints,
-        baseTotalDist = reachedDest and windowEnd or totalDist,
-        totalDist = reachedDest and windowEnd or totalDist,
+        baseTotalDist = effReachedDest and windowEnd or effTotalDist,
+        totalDist = effReachedDest and windowEnd or effTotalDist,
         cachedWindowEnd = windowEnd,
-        reachedDest = reachedDest,
+        reachedDest = effReachedDest,
         endIsPortal = endIsPortal,
         mappinGap = mappinGap,
         playerArc = 0.0,
@@ -2311,7 +2340,7 @@ end
 
 -- Returns true when an off-road terrain-snapped bearing should replace the road polyline.
 local function shouldUseOffRoad(raw, cfg, playerPos, isDriving, cached, isSwimming)
-    if raw.isFlight or cfg.offRoadFallback == false or not playerPos or not raw.mappinPos then
+    if raw.isFlight or raw.isRaceTrack or cfg.offRoadFallback == false or not playerPos or not raw.mappinPos then
         return false
     end
     local directDist = dist2D(playerPos, raw.mappinPos)
@@ -2519,7 +2548,7 @@ end
 -- switch, or window exhaustion. Tracks moving objectives without firing "new_route" pulses.
 -- swimMode: nil | "surface" | "diving"
 -- Returns: route, changeEvent ("new_route" | "recalc" | nil), rebuilt (bool), err
-function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode)
+function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode, raceCtx)
     local normSwim = (not isDriving) and (swimMode == "surface" or swimMode == "diving") and swimMode or nil
     -- Skip marshaling FlightGuidance.GetRoute() when flying on an unchanged revision with enough window ahead.
     local skipFlightRev = nil
@@ -2532,7 +2561,21 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode)
         end
     end
 
-    local raw, err = Route.readRaw(cfg, skipFlightRev)
+    local raw, err
+    local wantRaceTrack = isDriving and raceCtx and raceCtx.active and (cfg.raceMode == "track")
+    if wantRaceTrack then
+        local hasQuest = hasActiveQuestMappin()
+        raw = Races.buildRaw(playerPos, forward2D, Route.colorForState("race", cfg), raceCtx.dt, raceCtx.maxCheckpoints, hasQuest)
+        if not raw then
+            if Races.isYieldedToQuest() then
+                raw, err = Route.readRaw(cfg, skipFlightRev, true)
+            elseif not Races.getActiveTrack() then
+                raw, err = Route.readRaw(cfg, skipFlightRev, false)
+            end
+        end
+    else
+        raw, err = Route.readRaw(cfg, skipFlightRev, false)
+    end
     if not raw then
         return nil, nil, false, err
     end
@@ -2544,7 +2587,7 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode)
         return nil, nil, false, err
     end
 
-    local rawDest = raw.reuseFlightCached and (cached and cached.dest) or (useOffRoad and raw.mappinPos or raw.points[#raw.points])
+    local rawDest = raw.reuseFlightCached and (cached and cached.dest) or ((useOffRoad or raw.isRaceTrack) and raw.mappinPos or raw.points[#raw.points])
     if not rawDest then
         return nil, nil, false, err
     end
@@ -2582,7 +2625,7 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode)
         end
 
         local flightChanged = ((cached.isFlight == true) ~= (raw.isFlight == true))
-        local kindChanged = (cached.kind ~= raw.kind)
+        local kindChanged = (cached.kind ~= raw.kind) or (cached.raceTrackId ~= raw.raceTrackId)
         local trackStep = flightChanged and pinStep or maxStep
         local teleported = (trackStep > 45.0)
         if kindChanged or teleported then
@@ -2647,7 +2690,7 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode)
         local rawShiftDetected = false
         local recalcDetected = false
         local minProbeTotal = isDriving and 10.0 or 5.0
-        local useRawProbe = (not useOffRoad) and (not cached.isMovingTarget) and not offRoadChanged and not flightChanged and not modeChanged and not swimChanged and not strayedOff
+        local useRawProbe = (not useOffRoad) and (not raw.isRaceTrack) and (not cached.isMovingTarget) and not offRoadChanged and not flightChanged and not modeChanged and not swimChanged and not strayedOff
             and ((not raw.isFlight) or raw.flightRevision == nil)
         if useRawProbe and cached.totalDist > minProbeTotal and cached.rawPoints and #cached.rawPoints >= 2 then
             local nearDist = isDriving
@@ -2713,7 +2756,7 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode)
             preserveLockedManeuvers(fresh, cached, isDriving)
         end
         -- Suppress recalc pulses while silently updating a moving objective, swim transition/depth, or flight transition.
-        local ev = (not cached.isMovingTarget) and (not raw.isFlight) and (not flightChanged) and (not swimChanged) and (not swimDepthChanged)
+        local ev = (not cached.isMovingTarget) and (not raw.isFlight) and (not raw.isRaceTrack) and (not flightChanged) and (not swimChanged) and (not swimDepthChanged)
             and (recalcDetected or strayedOff or offRoadChanged) and "recalc" or nil
         return fresh, ev, true, nil
     end

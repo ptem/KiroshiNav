@@ -10,6 +10,7 @@ Config.DEFAULTS = {
         quest      = { 255, 204, 42 },
         gig        = { 56, 232, 186 },
         ncpd       = { 94, 226, 238 },
+        race       = { 255, 118, 36 },
         waypoint   = { 232, 236, 240 },
         fastTravel = { 58, 168, 255 },
         metro      = { 196, 122, 255 },
@@ -53,9 +54,11 @@ Config.DEFAULTS = {
     hideInAutodrive = true,
     hideAsPassenger = true,
     hideOnMetro = true,
-    hideInRaces = true,
     hideWhenVehicleOff = true,
     hideWithoutRadarLens = true,
+    raceMode = "track", -- "track" | "hide"
+    raceIgnoreCombat = true,
+    raceHideVanillaChevrons = false,
 
     driving = {
         enabled = true,
@@ -428,6 +431,9 @@ function Config.load(path)
     local ok, decoded = pcall(json.decode, raw)
     if ok and type(decoded) == "table" then
         Config.mergeTyped(cfg, decoded)
+        if cfg.raceMode ~= "track" and cfg.raceMode ~= "hide" then
+            cfg.raceMode = Config.DEFAULTS.raceMode
+        end
     else
         spdlog.warning("[KiroshiNav] Failed to parse config.json; using defaults.")
     end

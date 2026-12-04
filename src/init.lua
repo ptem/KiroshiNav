@@ -1,6 +1,7 @@
 local Config = require("config")
 local World = require("world")
 local Route = require("route")
+local Races = require("races")
 local Render = require("render")
 local Callouts = require("callouts")
 local Audio = require("audio")
@@ -39,6 +40,7 @@ local calloutDrawOpts = {}
 local ringDrawOpts = {}
 local uTurnDrawOpts = {}
 local audioCtx = {}
+local raceCtxBuf = { active = false, dt = 0.15, maxCheckpoints = 0 }
 local perfFlags = {}
 local uiDrawCtx = {}
 local occViewBuf = World.newViewBuffer()
@@ -48,6 +50,7 @@ local prevPlayerPosBuf = { x = 0.0, y = 0.0, z = 0.0 }
 local cachedOverlayFlags = nil
 local metroRideTag = nil
 local raceHudActive = false
+local raceMaxCheckpoints = 0
 local loadingHoldTimer = 0.0
 local loadingLockActive = false
 local loadingLockTimer = 0.10
@@ -61,6 +64,7 @@ local state = {
     hasRadarLens = true,
     isDriving = false,
     prevIsDriving = false,
+    inRace = false,
     isSwimming = false,
     isDiving = false,
     mountInitialized = false,
@@ -508,12 +512,34 @@ local function readPsmBool(psm, key)
     return key ~= nil and psm.GetBool ~= nil and psm:GetBool(key) == true
 end
 
+local function clearRaceState(clearHud)
+    if clearHud then
+        raceHudActive = false
+    end
+    raceMaxCheckpoints = 0
+    state.inRace = false
+    Races.reset()
+end
+
+local function syncRaceChevrons()
+    local wantHide = cfg.enabled and state.inRace and (cfg.raceMode == "track") and (cfg.raceHideVanillaChevrons == true)
+    Races.syncVanillaChevrons(wantHide)
+end
+
+local function fillRaceCtx(elapsed)
+    raceCtxBuf.active = state.inRace
+    raceCtxBuf.dt = elapsed
+    raceCtxBuf.maxCheckpoints = raceMaxCheckpoints
+    return raceCtxBuf
+end
+
 local function clearRouteForSessionTransition()
     if currentRoute ~= nil then
         Audio.stopTrace(0.05, false)
         currentRoute = nil
     end
     fadeRoute = nil
+    clearRaceState(false)
     if next(occlusionMap) ~= nil then
         occlusionMap = {}
     end
@@ -605,7 +631,7 @@ local function updateLocomotionState(vehicle, mounted, psm)
         -- ~1 frame before gamePSMVehicle.Transition sets "mounting" (which primes 0.15).
         routeTimer = 0.10
     elseif not mounted and state.prevIsDriving then
-        raceHudActive = false
+        clearRaceState(true)
         state.mountPulsePending = false
         state.mountWaitTimer = 0.0
         state.mountSeatedTimer = 0.0
@@ -710,6 +736,7 @@ local function updateContext(dt)
     state.playerPos = playerPosBuf
 
     if not cfg.enabled then
+        Races.restoreVanillaChevrons()
         return setHidden("disabled", true)
     end
 
@@ -771,7 +798,32 @@ local function updateContext(dt)
     state.prevScannerActive = scannerActive
     state.scannerActive = scannerActive
 
-    if cfg.hideInCombat and player:IsInCombat() then
+    local inRace = false
+    if mounted then
+        inRace = raceHudActive
+        if not inRace then
+            local okRace, rActive = pcall(callIsRaceInProgress)
+            if okRace and rActive then
+                inRace = true
+            end
+        end
+        if inRace ~= state.inRace then
+            state.inRace = inRace
+            routeTimer = 0.15
+        end
+        if not inRace then
+            if raceMaxCheckpoints ~= 0 or Races.getActiveTrack() or Races.getHiddenChevronTrackId() then
+                clearRaceState(false)
+            end
+        elseif cfg.raceMode ~= "track" and (Races.getActiveTrack() or Races.getHiddenChevronTrackId()) then
+            Races.reset()
+        end
+    elseif state.inRace or Races.getActiveTrack() or Races.getHiddenChevronTrackId() then
+        clearRaceState(false)
+    end
+
+    local ignoreCombatForRace = mounted and inRace and (cfg.raceMode == "track") and (cfg.raceIgnoreCombat == true)
+    if cfg.hideInCombat and (not ignoreCombatForRace) and player:IsInCombat() then
         return setHidden("combat", false)
     end
 
@@ -797,17 +849,8 @@ local function updateContext(dt)
             end
         end
 
-        if cfg.hideInRaces then
-            local inRace = raceHudActive
-            if not inRace then
-                local okRace, rActive = pcall(callIsRaceInProgress)
-                if okRace and rActive then
-                    inRace = true
-                end
-            end
-            if inRace then
-                return setHidden("race", false)
-            end
+        if inRace and cfg.raceMode == "hide" then
+            return setHidden("race", false)
         end
 
         local okSpd, spd = pcall(callVehSpeed, vehicle)
@@ -934,6 +977,7 @@ end
 
 local function resetAllDefaults()
     cfg = Config.reset()
+    syncRaceChevrons()
     Audio.stopTrace(0.05, true)
     Config.save(CONFIG_PATH, cfg)
     return cfg
@@ -942,7 +986,8 @@ end
 registerForEvent("onInit", function()
     cfg = Config.load(CONFIG_PATH)
     profileStore = Profiles.loadStore(PROFILES_PATH)
-    raceHudActive = false
+    clearRaceState(true)
+    routeTimer = 0.15
     loadingHoldTimer = 0.0
     loadingLockActive = false
     loadingLockTimer = 0.10
@@ -951,10 +996,18 @@ registerForEvent("onInit", function()
         pcall(Observe, "hudCarRaceController", "OnForwardVehicleRaceUIEvent", function(_, evt)
             if evt and evt.mode ~= nil then
                 raceHudActive = not isRaceEndMode(evt.mode)
+                if raceHudActive then
+                    if type(evt.maxCheckpoints) == "number" and evt.maxCheckpoints > 0 then
+                        raceMaxCheckpoints = evt.maxCheckpoints
+                    end
+                else
+                    raceMaxCheckpoints = 0
+                end
             end
         end)
         pcall(Observe, "hudCarRaceController", "OnUninitialize", function()
             raceHudActive = false
+            raceMaxCheckpoints = 0
         end)
         pcall(Observe, "LoadingScreenProgressBarController", "SetProgress", function(_, progress)
             if type(progress) == "number" then
@@ -983,6 +1036,10 @@ registerForEvent("onInit", function()
     Audio.stopTrace(0.05, true)
     Audio.ensureTracerReady(true)
     spdlog.info("[KiroshiNav] Initialized.")
+end)
+
+registerForEvent("onShutdown", function()
+    Races.restoreVanillaChevrons()
 end)
 
 registerForEvent("onOverlayOpen", function()
@@ -1065,10 +1122,11 @@ registerForEvent("onUpdate", function(dt)
                 -- Pre-build driving spline while seated with ignition off so it is ready on frame 1.
                 routeTimer = routeTimer + dt
                 if routeTimer >= 0.15 then
+                    local elapsed = routeTimer
                     routeTimer = 0.0
                     routeTick = true
                     if prof then t0 = Perf.nowSec() end
-                    local synced, _, rebuilt, err = Route.sync(cfg, state.playerPos, true, currentRoute, state.forward2D)
+                    local synced, _, rebuilt, err = Route.sync(cfg, state.playerPos, true, currentRoute, state.forward2D, nil, fillRaceCtx(elapsed))
                     if prof then routeMs = (Perf.nowSec() - t0) * 1000.0 end
                     lastError = err
                     currentRoute = synced
@@ -1086,6 +1144,9 @@ registerForEvent("onUpdate", function(dt)
                     state.mountPulsePending = false
                 end
             end
+        end
+        if state.inRace or Races.getHiddenChevronTrackId() then
+            syncRaceChevrons()
         end
         if (not cfg.smoothFade) or state.hardHide then
             state.visAlpha = 0.0
@@ -1237,12 +1298,13 @@ registerForEvent("onUpdate", function(dt)
 
     routeTimer = routeTimer + dt
     if routeTimer >= 0.15 then
+        local elapsed = routeTimer
         routeTimer = 0.0
         routeTick = true
         if prof then t0 = Perf.nowSec() end
         local prevRoute = currentRoute
         local swimMode = state.isDiving and "diving" or (state.isSwimming and "surface" or nil)
-        local synced, changeEvent, rebuilt, err = Route.sync(cfg, state.playerPos, state.isDriving, currentRoute, state.forward2D, swimMode)
+        local synced, changeEvent, rebuilt, err = Route.sync(cfg, state.playerPos, state.isDriving, currentRoute, state.forward2D, swimMode, fillRaceCtx(elapsed))
         lastError = err
         currentRoute = synced
         if not synced then
@@ -1286,6 +1348,10 @@ registerForEvent("onUpdate", function(dt)
             resetPulsedAnchors()
         end
         if prof then routeMs = (Perf.nowSec() - t0) * 1000.0 end
+    end
+
+    if state.inRace or Races.getHiddenChevronTrackId() then
+        syncRaceChevrons()
     end
 
     if prof then t0 = Perf.nowSec() end

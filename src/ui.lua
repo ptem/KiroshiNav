@@ -23,6 +23,8 @@ local savedDestRadius = { driving = nil, walking = nil }
 
 local OCC_MODES = { "ghost", "hide", "off" }
 local OCC_LABELS = { "Ghost (dim behind obstacles)", "Hide behind obstacles", "Off" }
+local RACE_MODES = { "track", "hide" }
+local RACE_LABELS = { "Follow Track", "Hide" }
 local INTERMITTENT_MODES = { "both", "driving", "walking" }
 local INTERMITTENT_LABELS = { "Driving + Walking", "Driving only", "Walking only" }
 local OCT_LABELS = {
@@ -597,7 +599,7 @@ local function drawSetupTab(ctx, cfg, DEF)
 
     ImGui.Separator()
     if sectionHeader("Auto-Hide Contexts:", "setup_hide", cfg, DEF, {
-        "hideInCombat", "hideInAds", "hideInDialogue", "hideIndoors", "hideInAutodrive", "hideAsPassenger", "hideOnMetro", "hideInRaces", "hideWhenVehicleOff", "hideWithoutRadarLens"
+        "hideInCombat", "hideInAds", "hideInDialogue", "hideIndoors", "hideInAutodrive", "hideAsPassenger", "hideOnMetro", "hideWhenVehicleOff", "hideWithoutRadarLens"
     }, "Reset all auto-hide checkboxes.") then changed = true end
 
     v, c = ImGui.Checkbox("Combat", cfg.hideInCombat); if c then cfg.hideInCombat = v; changed = true end
@@ -620,9 +622,6 @@ local function drawSetupTab(ctx, cfg, DEF)
     ImGui.SameLine()
     v, c = ImGui.Checkbox("Metro", cfg.hideOnMetro); if c then cfg.hideOnMetro = v; changed = true end
     tip("Hide navigation on the NCART metro.", DEF.hideOnMetro)
-    ImGui.SameLine()
-    v, c = ImGui.Checkbox("Races", cfg.hideInRaces); if c then cfg.hideInRaces = v; changed = true end
-    tip("Hide driving navigation during street races when the race HUD and track markers are active.", DEF.hideInRaces)
 
     v, c = ImGui.Checkbox("(Enhanced Vehicle System) Vehicle Off", cfg.hideWhenVehicleOff)
     if c then cfg.hideWhenVehicleOff = v; changed = true end
@@ -631,6 +630,25 @@ local function drawSetupTab(ctx, cfg, DEF)
     v, c = ImGui.Checkbox("(Immersive Cyberware) No Radar Lens", cfg.hideWithoutRadarLens)
     if c then cfg.hideWithoutRadarLens = v; changed = true end
     tip("Hide navigation when Immersive Cyberware is installed and the Kiroshi Radar lens is not equipped (respects Immersive Cyberware's Radar setting).", DEF.hideWithoutRadarLens)
+
+    ImGui.Separator()
+    if sectionHeader("Street Races:", "setup_races", cfg, DEF, { "raceMode", "raceIgnoreCombat", "raceHideVanillaChevrons" }, "Reset street race settings.") then
+        changed = true
+    end
+    local raceIdx = cfg.raceMode == "hide" and 1 or 0
+    local defRaceLabel = DEF.raceMode == "hide" and RACE_LABELS[2] or RACE_LABELS[1]
+    local newRace, rc = ImGui.Combo("Race Mode##setup_race_mode", raceIdx, RACE_LABELS, 2)
+    if rc then cfg.raceMode = RACE_MODES[newRace + 1]; changed = true end
+    tip("Follow Track draws the course for official street races (and yields on quest detours). Hide turns navigation off during races. Set the track color under Advanced -> Colors.", defRaceLabel)
+    if cfg.raceMode == "track" then
+        v, c = ImGui.Checkbox("Show During Combat##setup_race_combat", cfg.raceIgnoreCombat)
+        if c then cfg.raceIgnoreCombat = v; changed = true end
+        tip("Ignore Auto-Hide on Combat while racing.", DEF.raceIgnoreCombat)
+
+        v, c = ImGui.Checkbox("(Codeware) Hide Vanilla Chevrons##setup_race_chevrons", cfg.raceHideVanillaChevrons)
+        if c then cfg.raceHideVanillaChevrons = v; changed = true end
+        tip("Hide the game's yellow road chevrons while racing (requires Codeware).", DEF.raceHideVanillaChevrons)
+    end
 
     return changed
 end
@@ -2204,7 +2222,20 @@ function UI.draw(ctx)
             local modeLabel = (currentRoute and currentRoute.isFlight)
                 and string.format("Flying (%.0f m/s)", state.speed)
                 or (state.isDriving and string.format("Driving (%.0f m/s)", state.speed) or string.format("Walking (%.1f m/s)", state.moveSpeed))
-            local endTag = currentRoute and (currentRoute.isFlight and "flight" or (currentRoute.isOffRoad and "off-road" or (currentRoute.endIsPortal and string.format("portal +%.0fm", currentRoute.mappinGap or 0) or "dest"))) or ""
+            local endTag = ""
+            if currentRoute then
+                if currentRoute.isFlight then
+                    endTag = "flight"
+                elseif currentRoute.isRaceTrack then
+                    endTag = currentRoute.raceTrackName or "race"
+                elseif currentRoute.isOffRoad then
+                    endTag = "off-road"
+                elseif currentRoute.endIsPortal then
+                    endTag = string.format("portal +%.0fm", currentRoute.mappinGap or 0)
+                else
+                    endTag = "dest"
+                end
+            end
             local routeLabel = currentRoute and string.format("%s (%s, %.0fm, %s, #%d)", currentRoute.kind, currentRoute.state, currentRoute.totalDist, endTag, ctx.routeRebuilds) or "None"
             ImGui.Text(string.format("%s  |  %s  |  Horizon: %.0fm",
                 state.visible and "Active" or ("Hidden: " .. state.reason), modeLabel, state.horizon))

@@ -219,7 +219,8 @@ local mockPlayer = {
     GetHudManager = function()
         return { IsBraindanceActive = function() return false end }
     end,
-    IsInCombat = function() return false end,
+    inCombat = false,
+    IsInCombat = function(self) return self.inCombat == true end,
 }
 
 VehicleComponent = {
@@ -491,15 +492,15 @@ do
     -- Spy on Route.sync calls driven by init.lua's onUpdate.
     local origSync = Route.sync
     local syncCalls = {}
-    Route.sync = function(c, pos, isDrv, prev, fwd, swimMode)
-        local r, ev, reb, err = origSync(c, pos, isDrv, prev, fwd, swimMode)
+    Route.sync = function(c, pos, isDrv, prev, fwd, swimMode, raceCtx)
+        local r, ev, reb, err = origSync(c, pos, isDrv, prev, fwd, swimMode, raceCtx)
         syncCalls[#syncCalls + 1] = {
             isDriving = isDrv,
             swimMode = swimMode,
             rebuilt = reb,
             event = ev,
             hasFwd = (fwd ~= nil),
-            avgX = (r and r.samples) and avgXInYRange(r.samples, 30, 150) or nil,
+            avgX = (r and r.samples and not r.isRaceTrack) and avgXInYRange(r.samples, 30, 150) or nil,
         }
         return r, ev, reb, err
     end
@@ -565,15 +566,19 @@ do
     assert(syncCalls[4].avgX > 4.5,
         "post-dismount walking spline must move onto sidewalk, got " .. tostring(syncCalls[4].avgX))
 
-    -- Race auto-hide (default on): hides while RacingSystem:IsRaceInProgress() or race HUD is active,
-    -- clears cleanly on RaceEnd/Disable/OnUninitialize/dismount, and respects hideInRaces = false.
-    assert(Config.DEFAULTS.hideInRaces == true, "hideInRaces must default to true")
+    -- Race navigation modes ("track" default, "hide"):
+    -- - "track": follows bundled official course spline while staying visible (with optional combat override).
+    -- - "hide": hides while RacingSystem:IsRaceInProgress() or race HUD is active, clearing on RaceEnd/OnUninitialize/dismount.
+    assert(Config.DEFAULTS.raceMode == "track", "raceMode must default to 'track'")
+    assert(Config.DEFAULTS.raceIgnoreCombat == true, "raceIgnoreCombat must default to true")
+    assert(Config.DEFAULTS.raceHideVanillaChevrons == false, "raceHideVanillaChevrons must default to false")
+    assert(Config.DEFAULTS.hideInRaces == nil, "legacy hideInRaces default must be removed")
     assert(type(observers["hudCarRaceController:OnForwardVehicleRaceUIEvent"]) == "function",
         "init.lua must observe hudCarRaceController:OnForwardVehicleRaceUIEvent")
     assert(type(observers["hudCarRaceController:OnUninitialize"]) == "function",
         "init.lua must observe hudCarRaceController:OnUninitialize")
 
-    -- Capture live UI draw context to inspect state.visible / state.reason and cfg.hideInRaces.
+    -- Capture live UI draw context to inspect state.visible / state.reason and cfg.raceMode.
     local uiMod = require("ui")
     local origUIDraw = uiMod.draw
     local origConfigSave = Config.save
@@ -613,34 +618,58 @@ do
     assert(lastUIState and lastUIState.visible == true and lastUIState.reason == "ok",
         "driving outside a race must be visible")
 
-    -- Case 1: RacingSystem reports active race -> hidden with reason "race" and Route.sync skipped.
-    local callsBeforeRace = #syncCalls
+    -- Case 1: Default raceMode = "track" stays visible during a race and acquires the matching race spline.
+    mockPlayer.pos = { x = -729.8, y = -511.3, z = 9.1 }
     mockRacingInProgress = true
     events.onUpdate(0.20)
     events.onDraw()
-    assert(lastUIState.visible == false and lastUIState.reason == "race",
-        "RacingSystem:IsRaceInProgress() must hide driving nav with reason='race', got " .. tostring(lastUIState.reason))
-    assert(#syncCalls == callsBeforeRace, "Route.sync must not run while hidden in race")
+    assert(lastUIState.visible == true and lastUIState.reason == "ok",
+        "raceMode='track' must stay visible during a race, got " .. tostring(lastUIState.reason))
+    assert(lastUIRoute and lastUIRoute.isRaceTrack == true and lastUIRoute.raceTrackId == "city_center"
+        and lastUIRoute.state == "race" and lastUIRoute.raceTrackName == "City Center",
+        "raceMode='track' at City Center grid must build the City Center race spline")
 
-    -- Case 2: Toggling hideInRaces off restores driving navigation even while race is active.
-    lastUICfg.hideInRaces = false
+    -- Case 1b: Combat during Follow Track stays visible when raceIgnoreCombat=true, hides when false.
+    lastUICfg.hideInCombat = true
+    mockPlayer.inCombat = true
     events.onUpdate(0.20)
     events.onDraw()
     assert(lastUIState.visible == true and lastUIState.reason == "ok",
-        "disabling hideInRaces must allow navigation during a race")
-    lastUICfg.hideInRaces = true
+        "Follow Track with raceIgnoreCombat=true must override hideInCombat during a race")
+
+    lastUICfg.raceIgnoreCombat = false
+    events.onUpdate(0.20)
+    events.onDraw()
+    assert(lastUIState.visible == false and lastUIState.reason == "combat",
+        "disabling raceIgnoreCombat must allow hideInCombat to hide during a race")
+
+    mockPlayer.inCombat = false
+    lastUICfg.hideInCombat = false
+    lastUICfg.raceIgnoreCombat = true
+
+    -- Case 2: Switching to raceMode = "hide" hides with reason "race" and skips Route.sync.
+    lastUICfg.raceMode = "hide"
+    local callsBeforeRace = #syncCalls
+    events.onUpdate(0.20)
+    events.onDraw()
+    assert(lastUIState.visible == false and lastUIState.reason == "race",
+        "raceMode='hide' must hide driving nav with reason='race', got " .. tostring(lastUIState.reason))
+    assert(#syncCalls == callsBeforeRace, "Route.sync must not run while hidden in race")
+
+    mockPlayer.pos = { x = 0.0, y = 5.0, z = 0.0 }
     mockRacingInProgress = false
     events.onUpdate(0.20)
     events.onDraw()
     assert(lastUIState.visible == true and lastUIState.reason == "ok",
         "ending RacingSystem race must restore navigation")
 
-    -- Case 3: Race HUD countdown/start event hides before IsRaceInProgress() flips, clears on RaceEnd/Disable/dismount.
-    observers["hudCarRaceController:OnForwardVehicleRaceUIEvent"](nil, { mode = vehicleRaceUI.CountdownStart })
+    -- Case 4: Race HUD countdown/start event hides under raceMode='hide' before IsRaceInProgress() flips,
+    -- and clears cleanly on RaceEnd/OnUninitialize/dismount.
+    observers["hudCarRaceController:OnForwardVehicleRaceUIEvent"](nil, { mode = vehicleRaceUI.CountdownStart, maxCheckpoints = 30 })
     events.onUpdate(0.20)
     events.onDraw()
     assert(lastUIState.visible == false and lastUIState.reason == "race",
-        "CountdownStart race HUD event must hide driving nav")
+        "CountdownStart race HUD event must hide driving nav in hide mode")
 
     observers["hudCarRaceController:OnForwardVehicleRaceUIEvent"](nil, { mode = vehicleRaceUI.RaceEnd })
     events.onUpdate(0.20)
@@ -652,7 +681,7 @@ do
     events.onUpdate(0.20)
     events.onDraw()
     assert(lastUIState.visible == false and lastUIState.reason == "race",
-        "PreRaceSetup event must hide driving nav")
+        "PreRaceSetup event must hide driving nav in hide mode")
 
     -- Dismounting clears stale raceHudActive so walking or next vehicle is never stuck hidden.
     mockPlayer.mounted = false
@@ -678,6 +707,7 @@ do
     events.onDraw()
     assert(lastUIState.visible == true and lastUIState.reason == "ok",
         "hudCarRaceController:OnUninitialize must clear raceHudActive")
+    lastUICfg.raceMode = "track"
 
     -- Hard-hides: device/camera takeover, remote-control driving (foot only), UI zoom, minigame, death, cinematic camera.
     local hardCases = {
@@ -931,7 +961,7 @@ do
     Observe = nil
 
     Route.sync = origSync
-    print("[PASS] init.lua avoids 1-frame pre-transition mount build, defers mounting, catches dismount swap, and auto-hides in races")
+    print("[PASS] init.lua avoids 1-frame pre-transition mount build, defers mounting, catches dismount swap, and handles race modes")
 end
 
 local function countTurns(maneuvers)
@@ -2063,7 +2093,7 @@ do
     -- 16e: Patch 2.0-2.3 / Phantom Liberty mappin variant categorization.
     local origVariant = mockQuestMappin.GetVariant
     local variantExpect = {
-        { variant = "Zzz18_RacingVariant", expected = "gig" },
+        { variant = "Zzz18_RacingVariant", expected = "race" },
         { variant = "Zzz12_WorldEncounterVariant", expected = "gig" },
         { variant = "Zzz19_DelamainTaxiVariant", expected = "service" },
         { variant = "Zzz20_DelamainTaxiDestinationVariant", expected = "service" },
@@ -2225,6 +2255,191 @@ do
     mockSpatialQueries.SyncRaycastByCollisionGroup = origRay18
     print(string.format("[PASS] Walking pulse occlusion bounds and far stride (%d/%d/%d static rays)",
         midRays, peakRays, steadyRays))
+end
+
+-- 19. Street Race Track Mode: bundled 4 splines, silent rolling window, finish detection,
+--     Badlands off-road guard, and The Big Race Sampson quest detour yield/resume.
+do
+    local Races = require("races")
+    assert(#Races.TRACKS == 4, "expected 4 bundled street race tracks, got " .. tostring(#Races.TRACKS))
+    for _, tr in ipairs(Races.TRACKS) do
+        assert(tr.count >= 200 and tr.totalLen > 5000.0,
+            "race track " .. tostring(tr.id) .. " must have >=200 pts and >5km length")
+        assert(tr.startPos and tr.finishPos, "race track missing startPos/finishPos")
+    end
+    assert(Config.DEFAULTS.markerColors.race ~= nil, "Config.DEFAULTS.markerColors.race must exist")
+
+    local raceCfg = Config.deepCopy(Config.DEFAULTS)
+    raceCfg.raceMode = "track"
+    raceCfg.prioritizePoi = true
+    raceCfg.offRoadFallback = true
+
+    -- Save/restore mock mappins and raycaster.
+    local origRay19 = mockSpatialQueries.SyncRaycastByCollisionGroup
+    local origGetPOI = mockMMCC.GetPOIMappin
+    local origGetQuest = mockMMCC.GetQuestMappin
+    local origPoiPts = mockMMCC.poiPoints
+    local origQuestPts = mockMMCC.questPoints
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(self, from, to, group)
+        return true, { position = { x = from.x, y = from.y, z = from.z - 1.05 }, normal = { x = 0, y = 0, z = 1 } }
+    end
+
+    -- 19a: City Center grid with an unrelated CustomPosition POI pin active -> race track takes precedence.
+    local fakePoi = {
+        pos = { x = 500.0, y = 500.0, z = 10.0 },
+        GetVariant = function() return "CustomPositionVariant" end,
+        GetWorldPosition = function(self) return self.pos end,
+    }
+    mockMMCC.GetPOIMappin = function() return fakePoi end
+    mockMMCC.GetQuestMappin = function() return nil end
+    mockMMCC.poiPoints = makeLine(500.0, { 0, 100, 300, 500 })
+    mockMMCC.questPoints = nil
+
+    Races.reset()
+    local raceCtx = { active = true, dt = 0.15, maxCheckpoints = 30 }
+    local gridPos = { x = -729.8, y = -511.3, z = 9.1 }
+    local gridFwd = { x = 0.59, y = 0.81 }
+    local r0, ev0, reb0 = Route.sync(raceCfg, gridPos, true, nil, gridFwd, nil, raceCtx)
+    assert(r0 and reb0 == true and ev0 == "new_route", "initial race track build must emit new_route")
+    assert(r0.isRaceTrack == true and r0.raceTrackId == "city_center" and r0.state == "race",
+        "must lock onto City Center with state='race'")
+    assert(r0.endIsPortal == false and r0.reachedDest == false and r0.totalDist > 5000.0,
+        string.format("initial City Center route must report >5km to finish, got %.0fm (portal=%s)",
+            r0.totalDist or -1, tostring(r0.endIsPortal)))
+
+    -- Steady ticks on the same rolling window stay cached (no rebuild).
+    local r1, ev1, reb1 = Route.sync(raceCfg, { x = -708.6, y = -478.2, z = 8.0 }, true, r0, gridFwd, nil, raceCtx)
+    assert(r1 == r0 and reb1 == false and ev1 == nil, "normal progress on race spline must stay cached")
+
+    -- 19b: Advancing far enough to extend the rolling window rebuilds silently (ev == nil, not new_route/recalc).
+    local cc = Races.TRACKS[1]
+    local midIdx = 45
+    local mj = (midIdx - 1) * 3
+    local midPos = { x = cc.pts[mj + 1], y = cc.pts[mj + 2], z = cc.pts[mj + 3] }
+    local rCur = r1
+    local sawSilentExtend = false
+    for idx = 6, midIdx, 4 do
+        local j = (idx - 1) * 3
+        local p = { x = cc.pts[j + 1], y = cc.pts[j + 2], z = cc.pts[j + 3] }
+        local rn, evn, rebn = Route.sync(raceCfg, p, true, rCur, nil, nil, raceCtx)
+        assert(rn and rn.raceTrackId == "city_center", "must stay locked on city_center while advancing")
+        if rebn then
+            assert(evn == nil, "rolling window extension must be silent (ev==nil), got " .. tostring(evn))
+            sawSilentExtend = true
+        end
+        rCur = rn
+    end
+    assert(sawSilentExtend, "advancing past initial buildWindow must trigger a silent rolling-window extension")
+
+    -- 19c: Approaching City Center finish line sets reachedDest = true with finishPos destination.
+    local finIdx = cc.count - 5
+    for idx = midIdx + 5, finIdx, 10 do
+        local j = (idx - 1) * 3
+        local p = { x = cc.pts[j + 1], y = cc.pts[j + 2], z = cc.pts[j + 3] }
+        rCur = Route.sync(raceCfg, p, true, rCur, nil, nil, raceCtx)
+    end
+    local fj = (finIdx - 1) * 3
+    local nearFin = { x = cc.pts[fj + 1], y = cc.pts[fj + 2], z = cc.pts[fj + 3] }
+    local rFin = Route.sync(raceCfg, nearFin, true, rCur, nil, nil, raceCtx)
+    assert(rFin and rFin.reachedDest == true and rFin.endIsPortal == false and rFin.totalDist < 400.0,
+        string.format("approaching race finish must mark reachedDest=true (dist=%.0fm)", rFin and rFin.totalDist or -1))
+
+    -- 19d: Badlands dirt course stays on race spline (never drops to off-road straight line).
+    Races.reset()
+    local bl = Races.TRACKS[2]
+    local blStart = { x = bl.pts[1], y = bl.pts[2], z = bl.pts[3] }
+    local rBl = Route.sync(raceCfg, blStart, true, nil, nil, nil, { active = true, dt = 0.15, maxCheckpoints = 35 })
+    assert(rBl and rBl.isRaceTrack == true and rBl.raceTrackId == "badlands" and rBl.isOffRoad == false,
+        "Badlands race must follow the spline and never fall back to off-road straight line")
+
+    -- 19e: The Big Race Sampson quest detour: peeling >65m off spline with active QuestMappin yields to QuestMappin
+    --      (ignoring stale CustomPosition POI even when prioritizePoi=true) and resumes within <=45m.
+    Races.reset()
+    local br = Races.TRACKS[4]
+    local brStart = { x = br.pts[1], y = br.pts[2], z = br.pts[3] }
+    local sampsonQuest = {
+        pos = { x = brStart.x + 260.0, y = brStart.y + 40.0, z = brStart.z },
+        GetVariant = function() return "DefaultQuestVariant" end,
+        GetWorldPosition = function(self) return self.pos end,
+    }
+    mockMMCC.GetQuestMappin = function() return sampsonQuest end
+    mockMMCC.questPoints = {
+        { x = brStart.x + 90.0, y = brStart.y, z = brStart.z },
+        { x = brStart.x + 170.0, y = brStart.y + 20.0, z = brStart.z },
+        { x = brStart.x + 260.0, y = brStart.y + 40.0, z = brStart.z },
+    }
+
+    local brCtx = { active = true, dt = 0.15, maxCheckpoints = 33 }
+    local rBr = Route.sync(raceCfg, brStart, true, nil, nil, nil, brCtx)
+    assert(rBr and rBr.isRaceTrack == true and rBr.raceTrackId == "big_race",
+        "must acquire big_race at start line")
+
+    local offPos = { x = brStart.x + 90.0, y = brStart.y, z = brStart.z }
+    local rDetour, evDetour = Route.sync(raceCfg, offPos, true, rBr, nil, nil, brCtx)
+    assert(Races.isYieldedToQuest() == true, "peeling >65m off spline with QuestMappin must yield to quest")
+    assert(rDetour and rDetour.isRaceTrack ~= true and rDetour.kind == "quest" and evDetour == "new_route",
+        "Sampson detour must switch cleanly to QuestMappin (not stale POI)")
+
+    local rResume, evResume = Route.sync(raceCfg, { x = brStart.x + 15.0, y = brStart.y, z = brStart.z }, true, rDetour, nil, nil, brCtx)
+    assert(Races.isYieldedToQuest() == false and rResume and rResume.isRaceTrack == true and rResume.raceTrackId == "big_race" and evResume == "new_route",
+        "returning within <=45m of spline must resume the race track")
+
+    -- 19f: Codeware WorldStateSystem vanilla race chevron hide/restore (and safe no-op when absent).
+    local expectedCounts = { city_center = 1148, badlands = 1663, santo_domingo = 1249, big_race = 1679 }
+    for _, tr in ipairs(Races.TRACKS) do
+        local ch = tr.chevrons
+        assert(ch and ch.pre and ch.suf and ch.minIdx and ch.maxIdx, "missing chevron metadata for " .. tr.id)
+        local n = (ch.maxIdx - ch.minIdx + 1) + (ch.hasBase and 1 or 0)
+        assert(n == expectedCounts[tr.id],
+            string.format("chevron count mismatch for %s: expected %d, got %d", tr.id, expectedCounts[tr.id], n))
+    end
+    -- Graceful no-op without Codeware WorldStateSystem.
+    assert(Races.syncVanillaChevrons(true) == false and Races.getHiddenChevronTrackId() == nil,
+        "syncVanillaChevrons must degrade safely without Codeware")
+
+    -- Mock Codeware WorldStateSystem + CreateNodeRef and verify idempotent hide + exact restore on reset.
+    local origCreateNodeRef = CreateNodeRef
+    local origGetWSS = Game.GetWorldStateSystem
+    local toggledNodes = {}
+    local hideCalls, showCalls = 0, 0
+    CreateNodeRef = function(s) return s end
+    local mockWSS = {
+        IsReady = function() return true end,
+        ToggleNode = function(_, nodeRef, visible)
+            toggledNodes[nodeRef] = visible
+            if visible then showCalls = showCalls + 1 else hideCalls = hideCalls + 1 end
+        end,
+    }
+    Game.GetWorldStateSystem = function() return mockWSS end
+
+    Races.reset()
+    local rCc = Route.sync(raceCfg, gridPos, true, nil, gridFwd, nil, raceCtx)
+    assert(rCc and rCc.raceTrackId == "city_center", "must acquire city_center for chevron toggle test")
+    assert(Races.syncVanillaChevrons(true) == true and Races.getHiddenChevronTrackId() == "city_center",
+        "syncVanillaChevrons(true) must hide active City Center chevrons")
+    assert(hideCalls == 1148 and showCalls == 0,
+        string.format("expected 1148 hide calls for City Center, got hide=%d show=%d", hideCalls, showCalls))
+    -- Repeated tick while already hidden must be a zero-cost no-op.
+    assert(Races.syncVanillaChevrons(true) == true and hideCalls == 1148,
+        "repeated syncVanillaChevrons(true) must not re-toggle already hidden track")
+    -- Resetting race state must restore all 1148 nodes cleanly.
+    Races.reset()
+    assert(Races.getHiddenChevronTrackId() == nil and showCalls == 1148,
+        string.format("Races.reset() must restore all 1148 City Center chevrons, got show=%d", showCalls))
+    for ref, vis in pairs(toggledNodes) do
+        assert(vis == true, "chevron node left hidden after restore: " .. tostring(ref))
+    end
+    CreateNodeRef = origCreateNodeRef
+    Game.GetWorldStateSystem = origGetWSS
+
+    -- Restore mocks.
+    Races.reset()
+    mockSpatialQueries.SyncRaycastByCollisionGroup = origRay19
+    mockMMCC.GetPOIMappin = origGetPOI
+    mockMMCC.GetQuestMappin = origGetQuest
+    mockMMCC.poiPoints = origPoiPts
+    mockMMCC.questPoints = origQuestPts
+    print("[PASS] Street Race Track Mode (4 splines, silent rolling window, finish line, Badlands guard, Sampson detour, vanilla chevron toggle)")
 end
 
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")
