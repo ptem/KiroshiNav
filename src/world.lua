@@ -219,7 +219,11 @@ function World.snapGroundPoint(x, y, refZ, anchorZ, maxRise, maxDrop, queries, m
     local drop = maxDrop or 1.80
     local driftLimit = maxDrift or 3.2
     local isWalking = (driftLimit <= 2.0)
-    local hasAnchor = (anchorZ ~= nil) and ((not isWalking) or (math_abs(anchorZ - refZ) <= driftLimit))
+    -- Walking keeps chaining across coarse stair/landing GPS chords up to a full story (3.8m)
+    -- instead of dropping anchorZ into mid-air at refZ; recovery below still switches floors if
+    -- a real walkable surface exists near refZ.
+    local anchorBreak = isWalking and math_max(driftLimit, 3.8) or driftLimit
+    local hasAnchor = (anchorZ ~= nil) and ((not isWalking) or (math_abs(anchorZ - refZ) <= anchorBreak))
     local seedZ = hasAnchor and anchorZ or refZ
 
     local fromA = seedZ + ((not isWalking and hasAnchor) and 1.15 or 1.35)
@@ -250,6 +254,15 @@ function World.snapGroundPoint(x, y, refZ, anchorZ, maxRise, maxDrop, queries, m
         local maxAllowed = (hasAnchor or isWalking) and (seedZ + rise) or (refZ + 3.2)
         if hzB and hzB <= maxAllowed and hzB >= (seedZ - drop) then
             return hzB, true, false
+        end
+    end
+
+    -- If walking missed around a drifted anchor (> driftLimit from refZ), probe refZ before giving up
+    -- so a genuine multi-story step still snaps when an actual floor exists at refZ.
+    if isWalking and hasAnchor and math_abs(anchorZ - refZ) > driftLimit then
+        local hzFallback = castDownwardGround(x, y, refZ + 1.15, refZ - 1.40, 0.55, queries)
+        if hzFallback and hzFallback <= (refZ + rise) and hzFallback >= (refZ - drop) then
+            return hzFallback, true, false
         end
     end
 

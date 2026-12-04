@@ -2084,4 +2084,87 @@ do
     print("[PASS] Swimming snapMode (surface, shore climb, diving, silent depth shift, water exit) and 2.x mappin variants")
 end
 
+-- 17. Multi-flight stair anchor chaining and walking interior stair-gap bridging.
+do
+    local origRay17 = mockSpatialQueries.SyncRaycastByCollisionGroup
+
+    -- 17a: Multi-flight stairs with flat mid-landing where linear GPS rawZ drifts +2.1m above the landing.
+    --      Walking must keep chaining smoothly along the landing and upper steps without floating into mid-air
+    --      or plunging back down in a V-dip.
+    local function stairSurfaceZ(y)
+        if y <= 8.0 then
+            return math.max(0.0, (y / 8.0) * 3.0)
+        elseif y <= 15.0 then
+            return 3.0 -- flat mid-landing
+        elseif y <= 22.0 then
+            return 3.0 + ((y - 15.0) / 7.0) * 4.5 -- upper flight: 3.0 -> 7.5m
+        else
+            return 7.5
+        end
+    end
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" then
+            local surfZ = stairSurfaceZ(from.y)
+            if from.z >= surfZ and to.z <= surfZ then
+                return true, { position = { x = from.x, y = from.y, z = surfZ }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+    mockQuestMappin.pos = { x = 0.0, y = 30.0, z = 7.5 }
+    mockMMCC.questPoints = {
+        { x = 0.0, y = 0.0, z = 0.0 },
+        { x = 0.0, y = 22.0, z = 7.5 }, -- coarse linear chord sits at rawZ=5.11m over y=15m landing (z=3.0m -> +2.11m drift!)
+        { x = 0.0, y = 30.0, z = 7.5 },
+    }
+    local stairRoute = Route.sync(cfg, { x = 0.0, y = 0.0, z = 0.0 }, false, nil, { x = 0.0, y = 1.0 })
+    assert(stairRoute and #stairRoute.samples > 40, "multi-flight stair route failed to build")
+    local maxStairErr = 0.0
+    for _, s in ipairs(stairRoute.samples) do
+        local expectZ = stairSurfaceZ(s.y)
+        local err = math.abs(s.z - expectZ)
+        if err > maxStairErr then maxStairErr = err end
+        assert(s.rawSnappedZ ~= nil, string.format("stair sample at y=%.2f should stay snapped (not float to rawZ)", s.y))
+        assert(err < 0.35, string.format("stair sample at y=%.2f floated/dipped: z=%.2f vs stair=%.2f (rawZ=%.2f)", s.y, s.z, expectZ, s.rawZ or -99))
+    end
+
+    -- 17b: Walking 5-sample interior stair/handrail clip (blocked=true while rawZ sits +2.0m above stairs)
+    --      must bridge smoothly along the walkable stair slope instead of jumping up to rawZ.
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" then
+            if from.y >= 4.0 and from.y <= 6.1 then
+                -- Simulate railing/open-riser miss: starts inside solid railing -> blocked=true, didHit=false.
+                return true, { position = { x = from.x, y = from.y, z = from.z }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+            local surfZ = math.min(4.0, math.max(0.0, (from.y / 10.0) * 4.0))
+            if from.z >= surfZ and to.z <= surfZ then
+                return true, { position = { x = from.x, y = from.y, z = surfZ }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+    mockQuestMappin.pos = { x = 0.0, y = 16.0, z = 4.0 }
+    mockMMCC.questPoints = {
+        { x = 0.0, y = 0.0, z = 0.0 },
+        { x = 0.0, y = 5.0, z = 4.0 }, -- elevated rawZ=+2.0m right over the blocked 5-sample gap
+        { x = 0.0, y = 10.0, z = 4.0 },
+        { x = 0.0, y = 16.0, z = 4.0 },
+    }
+    local gapRoute = Route.sync(cfg, { x = 0.0, y = 0.0, z = 0.0 }, false, nil, { x = 0.0, y = 1.0 })
+    assert(gapRoute and #gapRoute.samples > 20, "walking stair gap route failed to build")
+    local gapSamplesChecked = 0
+    for _, s in ipairs(gapRoute.samples) do
+        if s.y >= 4.0 and s.y <= 6.1 then
+            local expectZ = (s.y / 10.0) * 4.0
+            assert(math.abs(s.z - expectZ) < 0.30,
+                string.format("walking 5-sample stair gap at y=%.2f must bridge slope %.2f, got %.2f", s.y, expectZ, s.z))
+            gapSamplesChecked = gapSamplesChecked + 1
+        end
+    end
+    assert(gapSamplesChecked >= 4, "expected >= 4 samples inside stair gap, got " .. tostring(gapSamplesChecked))
+
+    mockSpatialQueries.SyncRaycastByCollisionGroup = origRay17
+    print(string.format("[PASS] Multi-flight stairs (maxErr=%.2fm) and 5-sample stair gap bridge", maxStairErr))
+end
+
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")

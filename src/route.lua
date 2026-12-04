@@ -942,31 +942,44 @@ local function chaikinSmoothSoA(ix, iy, iz, nIn, passes, ox, oy, oz)
     return cx, cy, cz, cn, nx, ny, nz
 end
 
--- Interpolate isolated 1..3 sample seam misses or wall-blocked corner clips between snapped neighbors.
-local function bridgeSeamGaps(samples, lo, hi)
+-- Interpolate interior seam misses, open stair risers, or wall-blocked clips between snapped
+-- neighbors (up to 8 samples walking when the endpoint slope is walkable; 2 samples driving so
+-- driving blocked-wall truncation at >= 3 samples remains intact).
+local function bridgeSeamGaps(samples, lo, hi, isDriving)
     local n = #samples
     if n < 3 then return false end
+    local maxGap = isDriving and 2 or 8
     local i = math.max(2, lo or 2)
     local iMax = math.min(n - 1, hi or (n - 1))
     local bridged = false
     while i <= iMax do
         if (not samples[i].rawSnappedZ) and samples[i - 1].rawSnappedZ then
             local j = i
-            while j <= n - 1 and (not samples[j].rawSnappedZ) and (j - i) < 3 do
+            while j <= n - 1 and (not samples[j].rawSnappedZ) and (j - i) < maxGap do
                 j = j + 1
             end
             if samples[j].rawSnappedZ then
-                local z0 = samples[i - 1].z
-                local z1 = samples[j].z
-                local span = j - (i - 1)
-                for k = i, j - 1 do
-                    local zInterp = z0 + (z1 - z0) * ((k - (i - 1)) / span)
-                    samples[k].z = zInterp
-                    samples[k].rawSnappedZ = zInterp
-                    samples[k].unsnapped = false
-                    samples[k].snapFailS = nil
+                local gapLen = j - i
+                local a, b = samples[i - 1], samples[j]
+                local z0 = a.z
+                local z1 = b.z
+                local slopeOk = (gapLen <= 2)
+                if not slopeOk then
+                    local dx, dy = b.x - a.x, b.y - a.y
+                    local hDist = math.sqrt(dx * dx + dy * dy)
+                    slopeOk = (math.abs(z1 - z0) / math.max(0.5, hDist)) <= 0.90
                 end
-                bridged = true
+                if slopeOk then
+                    local span = j - (i - 1)
+                    for k = i, j - 1 do
+                        local zInterp = z0 + (z1 - z0) * ((k - (i - 1)) / span)
+                        samples[k].z = zInterp
+                        samples[k].rawSnappedZ = zInterp
+                        samples[k].unsnapped = false
+                        samples[k].snapFailS = nil
+                    end
+                    bridged = true
+                end
             end
             i = j + 1
         else
@@ -1287,7 +1300,7 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
         smoothSampleZRange(samples, 1, #samples, false)
     elseif not isFlight then
         local n = #samples
-        bridgeSeamGaps(samples, 2, n - 1)
+        bridgeSeamGaps(samples, 2, n - 1, isDriving)
         smoothSampleZRange(samples, 1, n, isDriving)
         projectUnsnappedTail(samples, 1)
         trimBlockedDestTail(samples, isDriving, reachedDest)
@@ -2171,9 +2184,9 @@ function Route.refreshUnsnapped(route, isDriving)
     end
 
     if snappedCount > 0 and firstChanged and lastChanged then
-        local bLo = math.max(2, firstChanged - 3)
+        local bLo = math.max(2, firstChanged - (isDriving and 2 or 8))
         local sLo = math.max(1, bLo - (isDriving and 3 or 1))
-        bridgeSeamGaps(samples, bLo, lastChanged)
+        bridgeSeamGaps(samples, bLo, lastChanged, isDriving)
         smoothSampleZRange(samples, sLo, lastChanged + 1, isDriving)
         projectUnsnappedTail(samples, lastChanged)
         if route.maneuvers then
