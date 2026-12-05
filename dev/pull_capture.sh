@@ -20,7 +20,7 @@ if [[ ! -d "${MOD_DIR}" ]]; then
 fi
 
 shopt -s nullglob
-files=(
+candidates=(
     "${MOD_DIR}"/KiroshiNav_devprof_ab.csv
     "${MOD_DIR}"/KiroshiNav_devprof_ab_summary.txt
     "${MOD_DIR}"/KiroshiNav_devprof_trace.csv
@@ -28,6 +28,10 @@ files=(
     "${MOD_DIR}"/KiroshiNav_repro_*.json
     "${MOD_DIR}"/KiroshiNav_repro_*.note.txt
 )
+files=()
+for f in "${candidates[@]}"; do
+    [[ -f "${f}" ]] && files+=("${f}")
+done
 
 if [[ ${#files[@]} -eq 0 ]]; then
     echo "No profiler or repro capture files found in ${MOD_DIR}"

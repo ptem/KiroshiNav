@@ -296,8 +296,12 @@ local function bumpLayer()
     end
 end
 
+local drawWrapMode = "none"
+local origImGuiGlobal = nil
+local hadRawImGui = false
+
 function M.installDrawWrappers()
-    if drawWrappersInstalled or type(ImGui) ~= "table" then return end
+    if drawWrappersInstalled or ImGui == nil then return end
     local specs = {
         { "ImDrawListAddQuadFilled", "ops_quad" },
         { "ImDrawListAddLine", "ops_line" },
@@ -306,30 +310,78 @@ function M.installDrawWrappers()
         { "ImDrawListAddRectFilledMultiColor", "ops_rect_mc" },
         { "ImDrawListAddText", "ops_text" },
     }
+    local wrappers = {}
+    local wrappedCount = 0
     for i = 1, #specs do
         local fnName = specs[i][1]
         local counterKey = specs[i][2]
-        local orig = ImGui[fnName]
-        if type(orig) == "function" then
+        local okGet, orig = pcall(function() return ImGui[fnName] end)
+        local t = okGet and type(orig) or "nil"
+        if t == "function" or t == "userdata" then
             origImGui[fnName] = orig
-            ImGui[fnName] = function(...)
+            wrappers[fnName] = function(...)
                 if M.enabled and M.inDraw then
                     C[counterKey] = C[counterKey] + 1
                     bumpLayer()
                 end
                 return orig(...)
             end
+            wrappedCount = wrappedCount + 1
         end
     end
+    if wrappedCount == 0 then
+        drawWrapMode = "empty(" .. type(ImGui) .. ")"
+        return
+    end
+    local directOk = true
+    if type(ImGui) == "table" then
+        for fnName, wfn in pairs(wrappers) do
+            local okSet = pcall(function() ImGui[fnName] = wfn end)
+            if (not okSet) or ImGui[fnName] ~= wfn then
+                directOk = false
+                break
+            end
+        end
+    else
+        directOk = false
+    end
+    if directOk then
+        drawWrapMode = "direct"
+        drawWrappersInstalled = true
+        return
+    end
+    -- Revert any partial direct writes before installing a mod-local ImGui proxy
+    -- (needed when CET exposes ImGui as a read-only sol2 table/userdata).
+    if type(ImGui) == "table" then
+        for fnName, orig in pairs(origImGui) do
+            pcall(function() ImGui[fnName] = orig end)
+        end
+    end
+    local env = getfenv and getfenv(1) or _G
+    hadRawImGui = (rawget(env, "ImGui") ~= nil)
+    origImGuiGlobal = ImGui
+    ImGui = setmetatable(wrappers, { __index = origImGuiGlobal })
+    drawWrapMode = "proxy"
     drawWrappersInstalled = true
 end
 
 function M.removeDrawWrappers()
-    if not drawWrappersInstalled or type(ImGui) ~= "table" then return end
-    for fnName, orig in pairs(origImGui) do
-        ImGui[fnName] = orig
+    if not drawWrappersInstalled then return end
+    if origImGuiGlobal ~= nil then
+        if hadRawImGui then
+            ImGui = origImGuiGlobal
+        else
+            ImGui = nil
+        end
+        origImGuiGlobal = nil
+        hadRawImGui = false
+    elseif type(ImGui) == "table" then
+        for fnName, orig in pairs(origImGui) do
+            pcall(function() ImGui[fnName] = orig end)
+        end
     end
     origImGui = {}
+    drawWrapMode = "none"
     drawWrappersInstalled = false
 end
 
@@ -468,7 +520,7 @@ function M.probeEnvironment()
         jitInfo.hasOff = (type(jit.off) == "function" and type(jit.on) == "function")
     else
         jitInfo.hasJit = false
-        jitInfo.statusText = "unavailable"
+        jitInfo.statusText = "sandboxed"
     end
 
     -- 3. Probe InWorldNavigation & REDGraph.
@@ -724,9 +776,9 @@ local function buildAbStages()
         { id = "02_IDLE_CTX_ONLY",       desc = "updateContext only, no route/occ/draw",      idleCtxOnly = true, skipDraw = true },
         { id = "03_UPD_ONLY_NO_DRAW",    desc = "Full onUpdate (route+occ), skip onDraw",     skipDraw = true, preset = "Wide Glow" },
         { id = "04_EMPTY_IMGUI_WIN",     desc = "Full onUpdate + empty ImGui.Begin/End",      overlayMode = "empty_window" },
-        { id = "05_SKIP_EMPTY_BEGIN",    desc = "Full onUpdate + skip empty Begin/End",       overlayMode = "skip_empty_begin" },
-        { id = "06_DEFAULT_IDLE_WIN",    desc = "Default preset (steady off, no pulse)",      preset = "Default", forcePulse = false },
-        { id = "07_DEFAULT_PULSE_WIN",   desc = "Default preset + forced pulse (window)",     preset = "Default", forcePulse = true, overlayMode = "normal" },
+        { id = "05_SKIP_EMPTY_BEGIN",    desc = "Default idle + skip empty draw fast path",   preset = "Default", forcePulse = false, overlayMode = "skip_empty_begin" },
+        { id = "06_DEFAULT_IDLE_WIN",    desc = "Default preset (steady off, no pulse)",      preset = "Default", forcePulse = false, overlayMode = "window" },
+        { id = "07_DEFAULT_PULSE_WIN",   desc = "Default preset + forced pulse (window)",     preset = "Default", forcePulse = true, overlayMode = "window" },
         { id = "08_DEFAULT_PULSE_BGDL",  desc = "Default preset + forced pulse (BgDrawList)", preset = "Default", forcePulse = true, overlayMode = "bg_drawlist" },
         { id = "09_WIDE_GLOW_STEADY",    desc = "Wide Glow steady (always-on)",               preset = "Wide Glow", forcePulse = false },
         { id = "10_HEAVY_RAILS_STEADY",  desc = "Heavy Rails steady + pulse",                 preset = "Heavy Rails", forcePulse = true },
@@ -905,10 +957,10 @@ local function writeCsv(filename, includeSlots)
         return false
     end
     f:write(string.format(
-        "# kn_dev_prof v1 clock=%s qpc_hz=%.0f noop_us=%.4f noop_gc_b=%.1f scope_pair_us=%.4f cycles_per_us=%.1f jit=%s upd_tid=%d draw_tid=%d frames=%d\n",
+        "# kn_dev_prof v1 clock=%s qpc_hz=%.0f noop_us=%.4f noop_gc_b=%.1f scope_pair_us=%.4f cycles_per_us=%.1f jit=%s ops_wrap=%s upd_tid=%d draw_tid=%d frames=%d\n",
         native.available and "KNProf_QPC" or "os.clock",
         native.qpcFreqHz, native.noopUs, native.noopGcB, native.scopePairUs,
-        native.cyclesPerUs, jitInfo.statusText, native.updTid, native.drawTid, rec.count
+        native.cyclesPerUs, jitInfo.statusText, drawWrapMode, native.updTid, native.drawTid, rec.count
     ))
     local hdr = {
         "frame", "stage", "dt_ms",
@@ -1435,11 +1487,15 @@ function M.drawUiTab()
             "Clock: os.clock fallback (1000us ticks) - deploy KNProf.dll to red4ext/plugins/KiroshiNavProf/ and restart game")
     end
 
-    ImGui.Text(string.format(
-        "LuaJIT: %s (attach=%s, jit.off=%s) | traces start=%d stop=%d abort=%d flush=%d",
-        jitInfo.statusText, tostring(jitInfo.hasAttach), tostring(jitInfo.hasOff),
-        jitInfo.tracesStart, jitInfo.tracesStop, jitInfo.tracesAbort, jitInfo.tracesFlush
-    ))
+    if jitInfo.hasJit then
+        ImGui.Text(string.format(
+            "LuaJIT: %s (attach=%s, jit.off=%s) | traces start=%d stop=%d abort=%d flush=%d",
+            jitInfo.statusText, tostring(jitInfo.hasAttach), tostring(jitInfo.hasOff),
+            jitInfo.tracesStart, jitInfo.tracesStop, jitInfo.tracesAbort, jitInfo.tracesFlush
+        ))
+    else
+        ImGui.TextDisabled("LuaJIT API: sandboxed by CET (JIT runs normally; use dev/perf_suite.lua for trace aborts)")
+    end
     if extStats.iwnAvailable then
         ImGui.Text("InWorldNavigation: " .. (extStats.iwnText ~= "" and extStats.iwnText or "(waiting)"))
     end
@@ -1503,8 +1559,8 @@ function M.drawUiTab()
             m.gcKb, m.gcKb * (1000.0 / math.max(1.0, m.dtMs))
         ))
         ImGui.Text(string.format(
-            "Last frame ops=%d (quad=%d line=%d tri=%d rect=%d rectMC=%d txt=%d) | layers: sh=%d co=%d rib=%d rng=%d cg=%d cf=%d ut=%d",
-            totalOps(), C.ops_quad, C.ops_line, C.ops_tri, C.ops_rect, C.ops_rect_mc, C.ops_text,
+            "Last frame ops=%d [%s] (quad=%d line=%d tri=%d rect=%d rectMC=%d txt=%d) | layers: sh=%d co=%d rib=%d rng=%d cg=%d cf=%d ut=%d",
+            totalOps(), drawWrapMode, C.ops_quad, C.ops_line, C.ops_tri, C.ops_rect, C.ops_rect_mc, C.ops_text,
             C.layer_shell, C.layer_core, C.layer_ribbon, C.layer_ring,
             C.layer_call_gnd, C.layer_call_flt, C.layer_call_uturn
         ))
@@ -1552,7 +1608,7 @@ function M.drawUiTab()
                 setJitHotOff(jOff)
             end
             ImGui.Text("Overlay mode:")
-            for _, mode in ipairs({ "normal", "empty_window", "skip_empty_begin", "bg_drawlist" }) do
+            for _, mode in ipairs({ "normal", "bg_drawlist", "window", "empty_window", "skip_empty_begin" }) do
                 ImGui.SameLine()
                 if ImGui.RadioButton(mode .. "##ovm", M.override.overlayMode == mode) then
                     M.override.overlayMode = mode

@@ -12,10 +12,21 @@ local MAX_GND_RAYS = 320
 
 local available = false
 local probed = false
+local lastProbeDiag = "not probed"
 local channelCName = nil
 local ribbonCName = nil
 local lastXRay = false
 local lastMatIdx = 1
+local caps = {
+    rgba = false,
+    clear = false,
+    clearPlot = false,
+    setXRay = false,
+    setMaterial = false,
+    plot = false,
+    showCollision = false,
+    showNavmesh = false,
+}
 
 -- Reusable color cache (lazy-initialized on first probe).
 local COL = {}
@@ -74,52 +85,102 @@ for i = 1, MAX_GND_RAYS do
     }
 end
 
+local function hasMember(obj, key)
+    if obj == nil then return false end
+    local ok, val = pcall(function() return obj[key] end)
+    return ok and val ~= nil
+end
+
 local function makeColor(r, g, b, a)
-    if DebugDraw and DebugDraw.Rgba then
-        return DebugDraw.Rgba(r, g, b, a or 0)
+    if caps.rgba then
+        local ok, col = pcall(DebugDraw.Rgba, r, g, b, a or 0)
+        if ok and col ~= nil then
+            return col
+        end
     end
     return Color.new({ Red = r, Green = g, Blue = b, Alpha = a or 255 })
 end
 
-function M.probe()
-    if probed then return available end
+function M.probe(force)
+    if probed and not force then return available end
     probed = true
-    if type(DebugDraw) == "table" and DebugDraw.Line and DebugDraw.Lines then
-        local ok, cn = pcall(CName.new, CHANNEL_NAME)
-        if ok and cn then
-            channelCName = cn
-            ribbonCName = CName.new(RIBBON_CHANNEL_NAME)
-            COL.raw         = makeColor(255, 165, 30, 0)
-            COL.rawVert     = makeColor(255, 210, 80, 0)
-            COL.snapStatic  = makeColor(60, 245, 120, 0)
-            COL.snapTerrain = makeColor(245, 225, 50, 0)
-            COL.unsnapped   = makeColor(235, 70, 235, 0)
-            COL.blocked     = makeColor(255, 65, 65, 0)
-            COL.occluded    = makeColor(70, 110, 220, 0)
-            COL.occSpan     = makeColor(255, 80, 140, 0)
-            COL.rayClear    = makeColor(70, 230, 110, 140)
-            COL.rayHit      = makeColor(255, 70, 70, 220)
-            COL.rayVehHit   = makeColor(255, 165, 40, 230)
-            COL.rayBisect   = makeColor(110, 210, 255, 200)
-            COL.rayNear     = makeColor(255, 240, 90, 210)
-            COL.gndHit      = makeColor(70, 255, 140, 200)
-            COL.gndTerr     = makeColor(255, 220, 60, 200)
-            COL.gndMiss     = makeColor(255, 70, 70, 180)
-            COL.gndBlk      = makeColor(255, 40, 180, 220)
-            COL.gndNorm     = makeColor(90, 220, 255, 0)
-            COL.manSphere   = makeColor(60, 230, 255, 0)
-            COL.axisFwd     = makeColor(60, 255, 100, 0)
-            COL.axisSide    = makeColor(255, 80, 80, 0)
-            COL.axisUp      = makeColor(80, 140, 255, 0)
-            COL.chevPoly    = makeColor(255, 240, 80, 0)
-            COL.white       = makeColor(245, 248, 255, 0)
-            COL.plotUpd     = makeColor(80, 220, 255, 0)
-            COL.plotDraw    = makeColor(255, 160, 60, 0)
-            COL.plotOps     = makeColor(120, 255, 120, 0)
-            COL.plotRays    = makeColor(255, 90, 140, 0)
-            available = true
-        end
+    available = false
+    caps.rgba = false
+    caps.clear = false
+    caps.clearPlot = false
+    caps.setXRay = false
+    caps.setMaterial = false
+    caps.plot = false
+    caps.showCollision = false
+    caps.showNavmesh = false
+
+    if DebugDraw == nil then
+        lastProbeDiag = "DebugDraw global is nil"
+        return false
     end
+
+    -- CET exposes RED4ext/Redscript RTTI classes as sol2 userdata, not Lua tables.
+    local hasLine = hasMember(DebugDraw, "Line")
+    local hasLines = hasMember(DebugDraw, "Lines")
+    if not (hasLine and hasLines) then
+        lastProbeDiag = string.format("DebugDraw type=%s Line=%s Lines=%s",
+            type(DebugDraw), tostring(hasLine), tostring(hasLines))
+        return false
+    end
+
+    local ok, cn = pcall(CName.new, CHANNEL_NAME)
+    if not (ok and cn) then
+        lastProbeDiag = "CName.new failed: " .. tostring(cn)
+        return false
+    end
+    local okR, rcn = pcall(CName.new, RIBBON_CHANNEL_NAME)
+    if not (okR and rcn) then
+        lastProbeDiag = "CName.new ribbon failed: " .. tostring(rcn)
+        return false
+    end
+
+    caps.rgba = hasMember(DebugDraw, "Rgba")
+    caps.clear = hasMember(DebugDraw, "Clear")
+    caps.clearPlot = hasMember(DebugDraw, "ClearPlot")
+    caps.setXRay = hasMember(DebugDraw, "SetXRay")
+    caps.setMaterial = hasMember(DebugDraw, "SetMaterial")
+    caps.plot = hasMember(DebugDraw, "Plot")
+    caps.showCollision = hasMember(DebugDrawOverlays, "ShowCollision")
+    caps.showNavmesh = hasMember(DebugDrawOverlays, "ShowNavmesh")
+
+    channelCName = cn
+    ribbonCName = rcn
+    COL.raw         = makeColor(255, 165, 30, 0)
+    COL.rawVert     = makeColor(255, 210, 80, 0)
+    COL.snapStatic  = makeColor(60, 245, 120, 0)
+    COL.snapTerrain = makeColor(245, 225, 50, 0)
+    COL.unsnapped   = makeColor(235, 70, 235, 0)
+    COL.blocked     = makeColor(255, 65, 65, 0)
+    COL.occluded    = makeColor(70, 110, 220, 0)
+    COL.occSpan     = makeColor(255, 80, 140, 0)
+    COL.rayClear    = makeColor(70, 230, 110, 140)
+    COL.rayHit      = makeColor(255, 70, 70, 220)
+    COL.rayVehHit   = makeColor(255, 165, 40, 230)
+    COL.rayBisect   = makeColor(110, 210, 255, 200)
+    COL.rayNear     = makeColor(255, 240, 90, 210)
+    COL.gndHit      = makeColor(70, 255, 140, 200)
+    COL.gndTerr     = makeColor(255, 220, 60, 200)
+    COL.gndMiss     = makeColor(255, 70, 70, 180)
+    COL.gndBlk      = makeColor(255, 40, 180, 220)
+    COL.gndNorm     = makeColor(90, 220, 255, 0)
+    COL.manSphere   = makeColor(60, 230, 255, 0)
+    COL.axisFwd     = makeColor(60, 255, 100, 0)
+    COL.axisSide    = makeColor(255, 80, 80, 0)
+    COL.axisUp      = makeColor(80, 140, 255, 0)
+    COL.chevPoly    = makeColor(255, 240, 80, 0)
+    COL.white       = makeColor(245, 248, 255, 0)
+    COL.plotUpd     = makeColor(80, 220, 255, 0)
+    COL.plotDraw    = makeColor(255, 160, 60, 0)
+    COL.plotOps     = makeColor(120, 255, 120, 0)
+    COL.plotRays    = makeColor(255, 90, 140, 0)
+    available = true
+    lastProbeDiag = string.format("ok (type=%s overlays=%s)",
+        type(DebugDraw), tostring(caps.showCollision or caps.showNavmesh))
     return available
 end
 
@@ -180,13 +241,13 @@ function M.recordGroundRay(x, y, fromZ, toZ, hitZ, hit, blocked, fromTerrain, nx
 end
 
 local function clearChannels()
-    if not available then return end
+    if not (available and caps.clear) then return end
     pcall(DebugDraw.Clear, channelCName)
     pcall(DebugDraw.Clear, ribbonCName)
 end
 
 local function clearPlots()
-    if not (available and DebugDraw.ClearPlot) then return end
+    if not (available and caps.clearPlot) then return end
     pcall(DebugDraw.ClearPlot, "KN upd_us")
     pcall(DebugDraw.ClearPlot, "KN draw_us")
     pcall(DebugDraw.ClearPlot, "KN ops")
@@ -197,16 +258,16 @@ local function syncMaterialAndXRay()
     if not available then return end
     if M.opts.throughWalls ~= lastXRay then
         lastXRay = M.opts.throughWalls
-        if DebugDraw.SetXRay then
+        if caps.setXRay then
             pcall(DebugDraw.SetXRay, channelCName, lastXRay, 0.25)
         end
     end
     if M.opts.ribbonMatIdx ~= lastMatIdx then
         lastMatIdx = M.opts.ribbonMatIdx
         local spec = MAT_OPTIONS[lastMatIdx]
-        if spec and DebugDraw.SetMaterial then
+        if spec and caps.setMaterial then
             local matPath = spec.path
-            if (not matPath) and spec.fn and DebugDraw[spec.fn] then
+            if (not matPath) and spec.fn and hasMember(DebugDraw, spec.fn) then
                 local ok, p = pcall(DebugDraw[spec.fn])
                 matPath = ok and p or ""
             end
@@ -487,18 +548,18 @@ function M.update(ctx)
     end
 
     -- 8. Engine collision / navmesh overlays around V
-    if playerPos and type(DebugDrawOverlays) == "table" then
+    if playerPos and DebugDrawOverlays ~= nil then
         local rad = M.opts.worldOverlayRadius or 22.0
-        if M.opts.showCollision and DebugDrawOverlays.ShowCollision then
+        if M.opts.showCollision and caps.showCollision then
             pcall(DebugDrawOverlays.ShowCollision, Vector4.new(playerPos.x, playerPos.y, playerPos.z, 1.0), rad)
         end
-        if M.opts.showNavmesh and DebugDrawOverlays.ShowNavmesh then
+        if M.opts.showNavmesh and caps.showNavmesh then
             pcall(DebugDrawOverlays.ShowNavmesh, Vector4.new(playerPos.x, playerPos.y, playerPos.z, 1.0), rad)
         end
     end
 
     -- 9. Live DebugDraw.Plot sparklines (rendered in engine debug pass, zero ImGui overhead)
-    if M.opts.showDebugPlots and ctx and ctx.profMetrics and DebugDraw.Plot then
+    if M.opts.showDebugPlots and ctx and ctx.profMetrics and caps.plot then
         local pm = ctx.profMetrics
         pcall(DebugDraw.Plot, "KN upd_us", pm.updUs or 0.0, COL.plotUpd)
         pcall(DebugDraw.Plot, "KN draw_us", pm.drawUs or 0.0, COL.plotDraw)
@@ -517,6 +578,10 @@ function M.drawUiTab()
     if not M.probe() then
         ImGui.TextColored(1.0, 0.55, 0.30, 1.0,
             "Debug Draw plugin not detected (red4ext/plugins/debug_draw). Install/enable it to use 3D geometry overlays.")
+        ImGui.TextDisabled("Probe: " .. lastProbeDiag)
+        if ImGui.Button("Re-probe Debug Draw") then
+            M.probe(true)
+        end
         return
     end
 
