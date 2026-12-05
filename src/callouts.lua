@@ -296,6 +296,39 @@ local function buildPortalChevronPoly(centerV, scale)
     }
 end
 
+local DIAMOND_POLY = buildDiamondPoly(0.62)
+local PORTAL_CHEV_1 = buildPortalChevronPoly(-0.22, 1.08)
+local PORTAL_CHEV_2 = buildPortalChevronPoly( 0.24, 1.08)
+
+local arrowPolyCache = {}
+local arrowPolyCacheCount = 0
+
+local function getBlockArrowPolyCached(maneuver)
+    local sev = maneuver.severity or "medium"
+    local dir = maneuver.dir or "left"
+    local tight = clamp(maneuver.tightness == nil and 0.55 or maneuver.tightness, 0.0, 1.0)
+    local tightQ = math.floor(tight * 50.0 + 0.5)
+    local key
+    if sev == "sbend" then
+        key = "sb:" .. dir .. ":" .. tightQ
+    else
+        local fallbackDeg = (sev == "slight" and 42.0) or (sev == "sharp" and 128.0) or (sev == "uturn" and 180.0) or 90.0
+        local deg = clamp(maneuver.displayAngle or maneuver.absAngle or fallbackDeg, 22.0, 180.0)
+        local degQ = math.floor(deg * 2.0 + 0.5)
+        key = dir .. ":" .. degQ .. ":" .. tightQ
+    end
+    local cached = arrowPolyCache[key]
+    if cached then return cached end
+    local poly = buildBlockArrowPoly(maneuver)
+    if arrowPolyCacheCount >= 64 then
+        arrowPolyCache = {}
+        arrowPolyCacheCount = 0
+    end
+    arrowPolyCache[key] = poly
+    arrowPolyCacheCount = arrowPolyCacheCount + 1
+    return poly
+end
+
 local function preallocArray(n)
     local t = {}
     for i = 1, n do t[i] = 0.0 end
@@ -319,9 +352,11 @@ end
 
 local fillPolygonSolid
 
--- Anti-aliased 1px scanline fill for concave polygons (e.g. ground chevrons) with zero internal
+-- Anti-aliased scanline fill for concave polygons (e.g. ground chevrons) with zero internal
 -- triangulation seams and smooth sub-pixel edge ramps via AddRectFilledMultiColor.
-local function fillPolygonAA(list, sPts, rgb, baseAlpha)
+-- When hasOutline is true, the mitered rim/bloom strokes cover perimeter edges, allowing a 2px
+-- adaptive row step on taller chevrons for ~45% fewer draw ops with virtually identical visuals.
+local function fillPolygonAA(list, sPts, rgb, baseAlpha, hasOutline)
     local dev = Perf.dev
     if dev and dev.override.calloutMode == "ground_solid" then
         return fillPolygonSolid(list, sPts, rgb, baseAlpha, 0.0)
@@ -364,7 +399,16 @@ local function fillPolygonAA(list, sPts, rgb, baseAlpha)
         return
     end
 
-    local step = spanY > 180.0 and (spanY / 180.0) or (spanY < 2.0 and (spanY * 0.5) or 1.0)
+    local step
+    if spanY > 180.0 then
+        step = spanY / 180.0
+    elseif spanY < 2.0 then
+        step = spanY * 0.5
+    elseif hasOutline and spanY >= 6.0 then
+        step = spanY >= 12.0 and 2.0 or (spanY / 6.0)
+    else
+        step = 1.0
+    end
     local colSolid = abgrKeepRgb(rgb, baseAlpha)
     local colZero  = abgrKeepRgb(rgb, 0.0)
     local useMulti = (ImGui.ImDrawListAddRectFilledMultiColor ~= nil)
@@ -801,6 +845,7 @@ local function drawGroundChevron(list, view, geom, style)
     local rgb = style.rgb
     local coreRgb = style.coreRgb
 
+    local outLum = style.outlineLum == nil and 1.00 or style.outlineLum
     local fillLum = style.fillLum == nil and 0.60 or style.fillLum
     if fillLum > 0.005 then
         local fillOver = fillLum > 1.0 and clamp((fillLum - 1.0) / 0.60, 0.0, 1.0) or 0.0
@@ -809,10 +854,9 @@ local function drawGroundChevron(list, view, geom, style)
         chevFillRgb[2] = rgb[2] + (255 - rgb[2]) * fillLift
         chevFillRgb[3] = rgb[3] + (255 - rgb[3]) * fillLift
         local fillA = clamp(alpha * (0.60 * math.min(fillLum, 1.0) + fillOver * 0.32), 0.0, 0.94)
-        fillPolygonAA(list, chevPoly, chevFillRgb, fillA)
+        fillPolygonAA(list, chevPoly, chevFillRgb, fillA, outLum > 0.05)
     end
 
-    local outLum = style.outlineLum == nil and 1.00 or style.outlineLum
     if outLum > 0.005 then
         local outOver = outLum > 1.0 and clamp((outLum - 1.0) / 0.60, 0.0, 1.0) or 0.0
         local outScale = math.min(outLum, 1.0) + outOver * 0.25
@@ -1088,23 +1132,58 @@ local function drawGroundChevronCallout(list, view, maneuver, rgb, effAlpha, opt
     end
 end
 
+local DARK_BEVEL_RGB = { 6, 10, 16 }
+local SHADOW_RGB = { 5, 9, 14 }
+local floatAnchorBuf = { x = 0.0, y = 0.0, z = 0.0 }
+local floatCoreRgbBuf = { 0, 0, 0 }
+local floatFillRgbBuf = { 0, 0, 0 }
+local floatFrontPool, floatBackPool = {}, {}
+local floatFrontPts, floatBackPts = {}, {}
+local floatLastPolyN = 0
+for i = 1, 80 do
+    floatFrontPool[i] = { x = 0.0, y = 0.0 }
+    floatBackPool[i]  = { x = 0.0, y = 0.0 }
+end
+
 local function drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, poly, rgb, coreRgb, effAlpha)
-    local frontPts, backPts = {}, {}
+    local n = #poly
     local minX, maxX, maxY = 1e9, -1e9, -1e9
-    for i = 1, #poly do
+    for i = 1, n do
         local fx = sx + poly[i].u * halfPx
         local fy = sy - poly[i].v * halfPx
-        frontPts[i] = { x = fx, y = fy }
-        backPts[i]  = { x = fx + bxOff, y = fy + byOff }
+        local fp = floatFrontPool[i]
+        if not fp then
+            fp = { x = fx, y = fy }
+            floatFrontPool[i] = fp
+        else
+            fp.x, fp.y = fx, fy
+        end
+        local bp = floatBackPool[i]
+        if not bp then
+            bp = { x = fx + bxOff, y = fy + byOff }
+            floatBackPool[i] = bp
+        else
+            bp.x, bp.y = fx + bxOff, fy + byOff
+        end
+        floatFrontPts[i] = fp
+        floatBackPts[i] = bp
         if fx < minX then minX = fx end
         if fx > maxX then maxX = fx end
         if fy > maxY then maxY = fy end
     end
+    for i = n + 1, floatLastPolyN do
+        floatFrontPts[i] = nil
+        floatBackPts[i] = nil
+    end
+    floatLastPolyN = n
 
-    fillPolygonSolid(list, backPts, { 6, 10, 16 }, effAlpha * 0.34, 0.0)
-    fillPolygonSolid(list, frontPts, brighten(rgb, 0.06), effAlpha * 0.66, 0.24)
+    floatFillRgbBuf[1] = rgb[1] + (255 - rgb[1]) * 0.06
+    floatFillRgbBuf[2] = rgb[2] + (255 - rgb[2]) * 0.06
+    floatFillRgbBuf[3] = rgb[3] + (255 - rgb[3]) * 0.06
+    fillPolygonSolid(list, floatBackPts, DARK_BEVEL_RGB, effAlpha * 0.34, 0.0)
+    fillPolygonSolid(list, floatFrontPts, floatFillRgbBuf, effAlpha * 0.66, 0.24)
     local rimW = math.max(1.8, halfPx * 0.052)
-    strokeClosedNeon(list, frontPts, rgb, coreRgb, effAlpha, rimW, 2.7)
+    strokeClosedNeon(list, floatFrontPts, rgb, coreRgb, effAlpha, rimW, 2.7)
     return minX, maxX, maxY
 end
 
@@ -1119,13 +1198,11 @@ local function drawFloatingIconCallout(list, view, maneuver, rgb, effAlpha, opts
     if iconScale <= 0.02 and textScale <= 0.02 then return end
 
     local zBase = maneuver.pos.z + (opts.isFlight and Config.flightZOffset(cfg) or 0.0)
-    local anchor = {
-        x = maneuver.pos.x,
-        y = maneuver.pos.y,
-        z = zBase + (profile.calloutHeight or (isDriving and 1.85 or 1.05)),
-    }
+    floatAnchorBuf.x = maneuver.pos.x
+    floatAnchorBuf.y = maneuver.pos.y
+    floatAnchorBuf.z = zBase + (profile.calloutHeight or (isDriving and 1.85 or 1.05))
 
-    local sx, sy, depth, onScreen = World.project(view, anchor)
+    local sx, sy, depth, onScreen = World.project(view, floatAnchorBuf)
     if not sx or not onScreen then return end
 
     local uiScale = math.max(0.75, view.h / 1440.0)
@@ -1135,9 +1212,11 @@ local function drawFloatingIconCallout(list, view, maneuver, rgb, effAlpha, opts
     local baseHalfPx = clamp(rawPx, (isDriving and 30.0 or 18.0) * uiScale, (isDriving and 68.0 or 38.0) * uiScale)
     local halfPx = baseHalfPx * iconScale
 
-    local coreRgb = brighten(rgb, 0.16)
-    local coreCol = abgr(coreRgb, effAlpha * 0.98)
-    local shadowCol = abgr({ 5, 9, 14 }, effAlpha * 0.84)
+    floatCoreRgbBuf[1] = rgb[1] + (255 - rgb[1]) * 0.16
+    floatCoreRgbBuf[2] = rgb[2] + (255 - rgb[2]) * 0.16
+    floatCoreRgbBuf[3] = rgb[3] + (255 - rgb[3]) * 0.16
+    local coreCol = abgr(floatCoreRgbBuf, effAlpha * 0.98)
+    local shadowCol = abgr(SHADOW_RGB, effAlpha * 0.84)
 
     local minX, maxX, maxY = sx - 16.0 * uiScale, sx + 16.0 * uiScale, sy
     if iconScale > 0.02 then
@@ -1147,23 +1226,16 @@ local function drawFloatingIconCallout(list, view, maneuver, rgb, effAlpha, opts
 
         local dev = Perf.dev
         if maneuver.kind == "dest" then
-            if dev then dev.scopeBegin(dev.SLOT.call_arrow) end
-            local poly = buildDiamondPoly(0.62)
-            if dev then dev.scopeEnd(dev.SLOT.call_arrow) end
-            minX, maxX, maxY = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, poly, rgb, coreRgb, effAlpha)
+            minX, maxX, maxY = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, DIAMOND_POLY, rgb, floatCoreRgbBuf, effAlpha)
         elseif maneuver.kind == "portal" then
-            if dev then dev.scopeBegin(dev.SLOT.call_arrow) end
-            local p1 = buildPortalChevronPoly(-0.22, 1.08)
-            local p2 = buildPortalChevronPoly( 0.24, 1.08)
-            if dev then dev.scopeEnd(dev.SLOT.call_arrow) end
-            local l1, r1, b1 = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, p1, rgb, coreRgb, effAlpha * 0.72)
-            local l2, r2, b2 = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, p2, rgb, coreRgb, effAlpha)
+            local l1, r1, b1 = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, PORTAL_CHEV_1, rgb, floatCoreRgbBuf, effAlpha * 0.72)
+            local l2, r2, b2 = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, PORTAL_CHEV_2, rgb, floatCoreRgbBuf, effAlpha)
             minX, maxX, maxY = math.min(l1, l2), math.max(r1, r2), math.max(b1, b2)
         else
             if dev then dev.scopeBegin(dev.SLOT.call_arrow) end
-            local poly = buildBlockArrowPoly(maneuver)
+            local poly = getBlockArrowPolyCached(maneuver)
             if dev then dev.scopeEnd(dev.SLOT.call_arrow) end
-            minX, maxX, maxY = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, poly, rgb, coreRgb, effAlpha)
+            minX, maxX, maxY = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, poly, rgb, floatCoreRgbBuf, effAlpha)
         end
     end
 
@@ -1191,7 +1263,7 @@ local function drawFloatingIconCallout(list, view, maneuver, rgb, effAlpha, opts
         local secBevel = clamp(secHalfPx * 0.06, 1.0, 2.5)
         local secBx = (chainedNext.dir == "right" and -1.0 or 1.0) * secBevel
         local secBy = secBevel * 0.85
-        drawFloatingHoloPoly(list, secX, sy, secHalfPx, secBx, secBy, buildBlockArrowPoly(chainedNext), rgb, coreRgb, effAlpha * 0.58)
+        drawFloatingHoloPoly(list, secX, sy, secHalfPx, secBx, secBy, getBlockArrowPolyCached(chainedNext), rgb, floatCoreRgbBuf, effAlpha * 0.58)
     end
 end
 

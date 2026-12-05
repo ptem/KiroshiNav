@@ -80,16 +80,26 @@ local function drawShadowText(list, x, y, text, col, shadowAlpha, fontSize)
 end
 
 -- CET's ImGui.GetFontSize may be nil; CalcTextSize lineHeight matches g.FontSize.
+-- Cache font metrics across frames (ImGui font size is fixed per session).
+local cachedBaseFontSize = nil
+local textWidthRatioCache = {}
+local textWidthRatioCount = 0
+
 local function getBaseFontSize()
+    if cachedBaseFontSize then
+        return cachedBaseFontSize
+    end
     if ImGui.GetFontSize then
         local ok, sz = pcall(ImGui.GetFontSize)
         if ok and type(sz) == "number" and sz > 1.0 then
+            cachedBaseFontSize = sz
             return sz
         end
     end
     if ImGui.CalcTextSize then
         local ok, _, ch = pcall(ImGui.CalcTextSize, "Hg")
         if ok and type(ch) == "number" and ch > 1.0 then
+            cachedBaseFontSize = ch
             return ch
         end
     end
@@ -97,11 +107,22 @@ local function getBaseFontSize()
 end
 
 local function estimateTextWidth(label, fontSize)
+    local ratio = textWidthRatioCache[label]
+    if ratio then
+        return ratio * fontSize
+    end
     if ImGui.CalcTextSize then
         local ok, cw, ch = pcall(ImGui.CalcTextSize, label)
         if ok and type(cw) == "number" and cw > 0 then
             local refH = (type(ch) == "number" and ch > 1.0) and ch or getBaseFontSize()
-            return cw * (fontSize / math_max(1.0, refH))
+            ratio = cw / math_max(1.0, refH)
+            if textWidthRatioCount >= 128 then
+                textWidthRatioCache = {}
+                textWidthRatioCount = 0
+            end
+            textWidthRatioCache[label] = ratio
+            textWidthRatioCount = textWidthRatioCount + 1
+            return ratio * fontSize
         end
     end
     return #label * fontSize * 0.56
@@ -1143,6 +1164,96 @@ local function emitRunPolys(rStart, rEnd, hasFade)
     end
 end
 
+-- Single-pass O(n) corridor coalescer (Reumann-Witkam): collapses redundant near-collinear
+-- vertices in one flat loop (low register pressure, zero JIT coalescing aborts) while
+-- guaranteeing <=0.22px corridor error, smooth alpha/pulse fades, and exact corner entry vertices.
+local function coalescePolyline(pStart, pEnd)
+    if (pEnd - pStart) < 2 then return pEnd end
+    local write = pStart
+    local ax, ay = polyX[pStart], polyY[pStart]
+    local ux, uy = 0.0, 0.0
+    local hasDir = false
+    local prevAlong = 0.0
+
+    for i = pStart + 1, pEnd - 1 do
+        local keep = false
+        local bx, by = polyX[i], polyY[i]
+        do
+            local dx, dy = bx - ax, by - ay
+            local dist2 = dx * dx + dy * dy
+            if not hasDir and dist2 > 1e-4 then
+                local inv = 1.0 / math_sqrt(dist2)
+                ux, uy = dx * inv, dy * inv
+                prevAlong = dist2 * inv
+                hasDir = true
+            end
+            if dist2 > 1024.0 then
+                keep = true
+            elseif hasDir then
+                local along = dx * ux + dy * uy
+                local perp = dx * uy - dy * ux
+                if along < prevAlong or math_abs(perp) > 0.22 then
+                    keep = true
+                else
+                    local nx, ny = polyX[i + 1] - ax, polyY[i + 1] - ay
+                    local nAlong = nx * ux + ny * uy
+                    local nPerp = nx * uy - ny * ux
+                    if nAlong < along or math_abs(nPerp) > 0.22 then
+                        keep = true
+                    else
+                        prevAlong = along
+                    end
+                end
+            end
+        end
+
+        if not keep then
+            local aa = polyA[write]
+            local aVis = (aa > 0.004)
+            local ba, na = polyA[i], polyA[i + 1]
+            if (ba > 0.004) ~= aVis or (na > 0.004) ~= aVis
+                or math_abs(ba - aa) > 0.045 or math_abs(na - aa) > 0.055 then
+                keep = true
+            else
+                local apb = polyPb[write]
+                if math_abs(polyPb[i] - apb) > 0.06 or math_abs(polyPb[i + 1] - apb) > 0.07 then
+                    keep = true
+                else
+                    local ad = polyD[write]
+                    local dCap = (ad > 1.2 and ad or 1.2) * 0.12
+                    if math_abs(polyD[i] - ad) > dCap or math_abs(polyD[i + 1] - ad) > dCap then
+                        keep = true
+                    end
+                end
+            end
+        end
+
+        if keep then
+            write = write + 1
+            if write ~= i then
+                polyX[write]  = bx
+                polyY[write]  = by
+                polyD[write]  = polyD[i]
+                polyA[write]  = polyA[i]
+                polyPb[write] = polyPb[i]
+            end
+            ax, ay = bx, by
+            hasDir = false
+            prevAlong = 0.0
+        end
+    end
+
+    write = write + 1
+    if write ~= pEnd then
+        polyX[write]  = polyX[pEnd]
+        polyY[write]  = polyY[pEnd]
+        polyD[write]  = polyD[pEnd]
+        polyA[write]  = polyA[pEnd]
+        polyPb[write] = polyPb[pEnd]
+    end
+    return write
+end
+
 -- Subdivides projected runs [1..runCount] into flat dense Bezier polylines in polyX..polyNy.
 local function buildDensePolysFromRuns(rc, occIntervals, occCount, occFade, ghostMult, hasNear, nearLo, nearHi)
     fadeState.occCount = occCount
@@ -1211,6 +1322,7 @@ local function buildDensePolysFromRuns(rc, occIntervals, occCount, occFade, ghos
             end
 
             if (polyCursor - pStart + 1) >= 2 then
+                polyCursor = coalescePolyline(pStart, polyCursor)
                 computePolyNormals(pStart, polyCursor)
                 polyCount = polyCount + 1
                 polyStarts[polyCount] = pStart
