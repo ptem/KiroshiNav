@@ -12,15 +12,12 @@ local math_min = math.min
 local math_exp = math.exp
 
 local function clamp(x, lo, hi)
-    if x < lo then return lo end
-    if x > hi then return hi end
-    return x
+    return math_min(hi, math_max(lo, x))
 end
 
 local function smoothstep(edge0, edge1, x)
     if edge1 == edge0 then return x >= edge1 and 1.0 or 0.0 end
-    local t = (x - edge0) / (edge1 - edge0)
-    if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
+    local t = math_min(1.0, math_max(0.0, (x - edge0) / (edge1 - edge0)))
     return t * t * (3.0 - 2.0 * t)
 end
 
@@ -31,15 +28,11 @@ end
 -- ImGui DrawList expects 0xAABBGGRR
 local function abgrRGB(rIn, gIn, bIn, alpha01)
     if alpha01 <= 0.0 then return 0 end
-    if alpha01 > 1.0 then alpha01 = 1.0 end
-    local a = math_floor(alpha01 * 255.0 + 0.5)
+    local a = math_floor(math_min(1.0, alpha01) * 255.0 + 0.5)
     if a <= 0 then return 0 end
-    local r = math_floor(rIn + 0.5)
-    if r < 0 then r = 0 elseif r > 255 then r = 255 end
-    local g = math_floor(gIn + 0.5)
-    if g < 0 then g = 0 elseif g > 255 then g = 255 end
-    local b = math_floor(bIn + 0.5)
-    if b < 0 then b = 0 elseif b > 255 then b = 255 end
+    local r = math_min(255, math_max(0, math_floor(rIn + 0.5)))
+    local g = math_min(255, math_max(0, math_floor(gIn + 0.5)))
+    local b = math_min(255, math_max(0, math_floor(bIn + 0.5)))
     return a * 0x1000000 + b * 0x10000 + g * 0x100 + r
 end
 
@@ -141,60 +134,93 @@ local SHELL_WFRAC   = { 1.00,  0.76,  0.56,  0.38,  0.22 }
 local SHELL_AWEIGHT = { 0.055, 0.072, 0.090, 0.110, 0.130 }
 local SHELL_COUNT   = 5
 
+-- Pre-size reusable SoA tables so LuaJIT allocates their array parts up front and records
+-- pure ASTORE instead of NEWREF/HSTORE growth guards on early frames.
+local function preallocArray(n, clearNil)
+    local t = {}
+    for i = 1, n do t[i] = 0.0 end
+    if clearNil then
+        for i = 1, n do t[i] = nil end
+    end
+    return t
+end
+
 -- Reused flat Structure-of-Arrays scratch buffers (eliminates per-frame GC churn).
-local sCx, sCy, sCz = {}, {}, {}
-local sLx, sLy, sRx, sRy = {}, {}, {}, {}
-local sCoreA, sCorePb, sCoreSmRaw = {}, {}, {}
-local sShellA, sShellPb, sShellSmRaw = {}, {}, {}
-local sRibA, sRibPb = {}, {}
-local sRibSmRaw, sRibOcc, sRibNx, sRibNy = {}, {}, {}, {}
-local sSampleOcc = {}
+local sCx, sCy, sCz = preallocArray(512), preallocArray(512), preallocArray(512)
+local sLx, sLy, sRx, sRy = preallocArray(512, true), preallocArray(512), preallocArray(512, true), preallocArray(512)
+local sCoreA, sCorePb, sCoreSmRaw = preallocArray(512), preallocArray(512), preallocArray(512)
+local sShellA, sShellPb, sShellSmRaw = preallocArray(512), preallocArray(512), preallocArray(512)
+local sRibA, sRibPb = preallocArray(512), preallocArray(512)
+local sRibSmRaw, sRibNx, sRibNy = preallocArray(512), preallocArray(512), preallocArray(512)
+local sSampleOcc = preallocArray(512)
 
-local runX, runY, runD, runA, runPb, runS, runDh = {}, {}, {}, {}, {}, {}, {}
-local runStarts, runEnds = {}, {}
+local runX, runY, runD = preallocArray(1024), preallocArray(1024), preallocArray(1024)
+local runA, runPb = preallocArray(1024), preallocArray(1024)
+local runS, runDh = preallocArray(1024, true), preallocArray(1024, true)
+local runStarts, runEnds = preallocArray(128), preallocArray(128)
 
-local polyX, polyY, polyD, polyA, polyPb, polyNx, polyNy = {}, {}, {}, {}, {}, {}, {}
-local polyStarts, polyEnds = {}, {}
+local polyX, polyY, polyD = preallocArray(2048), preallocArray(2048), preallocArray(2048)
+local polyA, polyPb = preallocArray(2048), preallocArray(2048)
+local polyNx, polyNy = preallocArray(2048), preallocArray(2048)
+local polyStarts, polyEnds = preallocArray(128), preallocArray(128)
 
-local stLx, stLy, stRx, stRy, stHw, stA = {}, {}, {}, {}, {}, {}
-local shBaseHw, shBaseA = {}, {}
+local stLx, stLy, stRx, stRy = preallocArray(2048), preallocArray(2048), preallocArray(2048), preallocArray(2048)
+local stHw, stA = preallocArray(2048), preallocArray(2048)
+local shBaseHw, shBaseA = preallocArray(2048), preallocArray(2048)
 
 -- Precomputed per-wave parameters for multi-wave pulse evaluation (max 6 concurrent waves).
 local pwCount = 0
-local pwWorld = {}
-local pwStart = {}
-local pwCallStart = {}
-local pwReach = {}
-local pwFront = {}
-local pwCallFront = {}
-local pwInvV = {}
-local pwElapsed = {}
-local pwLead = {}
-local pwInvLead = {}
-local pwFarStart = {}
-local pwSpawn = {}
+local pwWorld = preallocArray(16, true)
+local pwStart = preallocArray(16)
+local pwCallStart = preallocArray(16)
+local pwReach = preallocArray(16)
+local pwFront = preallocArray(16)
+local pwCallFront = preallocArray(16)
+local pwInvV = preallocArray(16)
+local pwElapsed = preallocArray(16)
+local pwLead = preallocArray(16)
+local pwInvLead = preallocArray(16)
+local pwFarStart = preallocArray(16)
+local pwSpawn = preallocArray(16)
 
-local function evalOccMult(s, intervals, nIntervals, fade, ghostMult)
-    if nIntervals == 0 then return 1.0 end
-    local minDist = 1e9
-    for k = 1, nIntervals do
-        local iv = intervals[k]
-        local a, b = iv[1], iv[2]
-        if s >= a and s <= b then
-            return ghostMult
-        elseif s < a then
-            local d = a - s
-            if d < minDist then minDist = d end
-            break
-        else
-            local d = s - b
-            if d < minDist then minDist = d end
+-- Flat occlusion interval arrays and branchless distance evaluator (avoids inner-loop trace
+-- aborts and nested table indexing inside buildDensePolysFromRuns).
+local occIvA, occIvB = preallocArray(32), preallocArray(32)
+local fadeState = {
+    occCount = 0,
+    occFade = 0.0,
+    invOccFade = 0.0,
+    ghostMult = 0.0,
+    hasNear = false,
+    nearLo = 0.0,
+    nearHi = 0.0,
+    invNearSpan = 0.0,
+}
+
+local function evalOccMultFlat(s)
+    local n = fadeState.occCount
+    if n == 0 then return 1.0 end
+    local minDist
+    if n == 1 then
+        minDist = math_max(occIvA[1] - s, math_max(s - occIvB[1], 0.0))
+    elseif n == 2 then
+        local d1 = math_max(occIvA[1] - s, math_max(s - occIvB[1], 0.0))
+        local d2 = math_max(occIvA[2] - s, math_max(s - occIvB[2], 0.0))
+        minDist = math_min(d1, d2)
+    else
+        minDist = 1e9
+        for k = 1, n do
+            local d = math_max(occIvA[k] - s, math_max(s - occIvB[k], 0.0))
+            minDist = math_min(minDist, d)
         end
     end
-    if fade <= 0.01 or minDist >= fade then
-        return 1.0
+    local invF = fadeState.invOccFade
+    if invF <= 0.0 then
+        return (minDist <= 0.0) and fadeState.ghostMult or 1.0
     end
-    return ghostMult + (1.0 - ghostMult) * smoothstep(0.0, fade, minDist)
+    local t = math_min(1.0, minDist * invF)
+    local gm = fadeState.ghostMult
+    return gm + (1.0 - gm) * (t * t * (3.0 - 2.0 * t))
 end
 
 local function evalSteadyScalar(s, h, band, endCap, endFade, backFade)
@@ -217,54 +243,75 @@ local function evalTurnScalar(s, d)
     return d.masterAlpha * aIn * aOut * apexBoost
 end
 
-local function evalPulseScalar(s, arc, D, ramp, isCallout, backFade)
-    local bf = isCallout and 0.5 or (backFade or 0.5)
-    if s < -bf or pwCount == 0 then return 0.0, 0.0 end
-    local bestA = 0.0
-    local bestEnv = 0.0
-    for i = 1, pwCount do
-        local wl = pwWorld[i] and (arc ~= nil)
-        local coord, startC, callStartC, frontC
-        if wl then
-            coord = arc
-            callStartC = pwCallStart[i]
-            startC = isCallout and callStartC or pwStart[i]
-            frontC = isCallout and pwCallFront[i] or pwFront[i]
-        else
-            coord = s
-            callStartC = 0.0
-            startC = isCallout and 0.0 or pwStart[i]
-            frontC = isCallout and pwCallFront[i] or pwFront[i]
-        end
+local function evalOnePulseWave(i, s, arc, D, ramp, isCallout, bf)
+    local wl = pwWorld[i] and (arc ~= nil)
+    local coord = wl and arc or s
+    local startC, envF
+    do
+        local callStartC = wl and pwCallStart[i] or 0.0
+        startC = isCallout and callStartC or pwStart[i]
         local reachC = pwReach[i]
         local minEnvC = isCallout and callStartC or (callStartC - bf)
-        if (not wl or coord >= minEnvC) and coord <= reachC then
-            local env = 0.0
-            if coord <= frontC then
-                local tHit = (coord - startC) * pwInvV[i]
-                if tHit < 0.0 then tHit = 0.0 end
-                local age = pwElapsed[i] - tHit
-                if age >= 0.0 and age < D then
-                    env = 1.0 - smoothstep(0.0, D, age)
-                end
-            else
-                local ahead = coord - frontC
-                if ahead < pwLead[i] then
-                    local z = ahead * pwInvLead[i]
-                    env = math_exp(-(z * z))
-                end
+        if (wl and coord < minEnvC) or coord > reachC then
+            return 0.0, 0.0
+        end
+        local frontC = isCallout and pwCallFront[i] or pwFront[i]
+        local env = 0.0
+        if coord <= frontC then
+            local tHit = math_max(0.0, (coord - startC) * pwInvV[i])
+            local age = pwElapsed[i] - tHit
+            if age >= 0.0 and age < D then
+                env = 1.0 - smoothstep(0.0, D, age)
             end
-            if env > 0.004 then
-                local far = 1.0 - smoothstep(pwFarStart[i], reachC, coord)
-                local envF = env * far * pwSpawn[i]
-                if envF > bestEnv then bestEnv = envF end
-                if (not wl) or coord >= startC then
-                    local near = (ramp > 0.0) and smoothstep(startC, startC + ramp, coord) or 1.0
-                    local val = envF * near
-                    if val > bestA then bestA = val end
-                end
+        else
+            local ahead = coord - frontC
+            if ahead < pwLead[i] then
+                local z = ahead * pwInvLead[i]
+                env = math_exp(-(z * z))
             end
         end
+        if env <= 0.004 then
+            return 0.0, 0.0
+        end
+        local far = 1.0 - smoothstep(pwFarStart[i], reachC, coord)
+        envF = env * far * pwSpawn[i]
+    end
+    local val = 0.0
+    if (not wl) or coord >= startC then
+        local near = (ramp > 0.0) and smoothstep(startC, startC + ramp, coord) or 1.0
+        val = envF * near
+    end
+    return val, envF
+end
+
+local function evalPulseScalar(s, arc, D, ramp, isCallout, backFade)
+    local bf = isCallout and 0.5 or (backFade or 0.5)
+    local n = pwCount
+    if s < -bf or n == 0 then return 0.0, 0.0 end
+    if n == 1 then
+        return evalOnePulseWave(1, s, arc, D, ramp, isCallout, bf)
+    end
+    if n == 2 then
+        local v1, e1 = evalOnePulseWave(1, s, arc, D, ramp, isCallout, bf)
+        local v2, e2 = evalOnePulseWave(2, s, arc, D, ramp, isCallout, bf)
+        return math_max(v1, v2), math_max(e1, e2)
+    end
+    if n == 3 then
+        local v1, e1 = evalOnePulseWave(1, s, arc, D, ramp, isCallout, bf)
+        do
+            local v2, e2 = evalOnePulseWave(2, s, arc, D, ramp, isCallout, bf)
+            v1 = math_max(v1, v2)
+            e1 = math_max(e1, e2)
+        end
+        local v3, e3 = evalOnePulseWave(3, s, arc, D, ramp, isCallout, bf)
+        return math_max(v1, v3), math_max(e1, e3)
+    end
+    local bestA = 0.0
+    local bestEnv = 0.0
+    for i = 1, n do
+        local val, envF = evalOnePulseWave(i, s, arc, D, ramp, isCallout, bf)
+        bestEnv = math_max(bestEnv, envF)
+        bestA = math_max(bestA, val)
     end
     return bestA, bestEnv
 end
@@ -280,70 +327,34 @@ local function sideVector(samples, n, idx)
     return ty / len, -tx / len
 end
 
--- Clips and projects segment (ax,ay,az)-(bx,by,bz) directly into scalars with zero allocations.
--- Returns x1, y1, d1, x2, y2, d2, clippedA, clippedB, caX, caY, caZ, cbX, cbY, cbZ (or nil if culled).
-local function clipAndProjectSeg(view, ax, ay, az, bx, by, bz)
-    local ox, oy, oz = view.origin.x, view.origin.y, view.origin.z
-    local fx, fy, fz = view.forward.x, view.forward.y, view.forward.z
+-- Cached view projection constants for the active drawSplineBeam call (keeps pushRunSeg
+-- compact and cuts repeated table lookups + live register pressure in projection loops).
+local viewCache = {
+    ox = 0.0, oy = 0.0, oz = 0.0,
+    fx = 0.0, fy = 1.0, fz = 0.0,
+    rx = 1.0, ry = 0.0, rz = 0.0,
+    ux = 0.0, uy = 0.0, uz = 1.0,
+    invSx = 1.0, invSy = 1.0,
+    vox = 0.0, voy = 0.0,
+    halfW = 960.0, halfH = 540.0,
+    refX = 0.0, refY = 0.0,
+}
 
-    local dax, day, daz = ax - ox, ay - oy, az - oz
-    local dbx, dby, dbz = bx - ox, by - oy, bz - oz
-    local da = dax * fx + day * fy + daz * fz
-    local db = dbx * fx + dby * fy + dbz * fz
-
-    local near = World.NEAR_PLANE
-    if da <= near and db <= near then
-        return nil
-    end
-
-    local cax, cay, caz = ax, ay, az
-    local cbx, cby, cbz = bx, by, bz
-    local clippedA, clippedB = false, false
-
-    if da <= near then
-        local t = (near - da) / (db - da)
-        cax = ax + (bx - ax) * t
-        cay = ay + (by - ay) * t
-        caz = az + (bz - az) * t
-        dax, day, daz = cax - ox, cay - oy, caz - oz
-        da = near
-        clippedA = true
-    elseif db <= near then
-        local t = (near - da) / (db - da)
-        cbx = ax + (bx - ax) * t
-        cby = ay + (by - ay) * t
-        cbz = az + (bz - az) * t
-        dbx, dby, dbz = cbx - ox, cby - oy, cbz - oz
-        db = near
-        clippedB = true
-    end
-
-    local rx, ry, rz = view.right.x, view.right.y, view.right.z
-    local ux, uy, uz = view.up.x, view.up.y, view.up.z
+local function cacheViewProj(view, refX, refY)
+    local o, f, r, u = view.origin, view.forward, view.right, view.up
+    viewCache.ox, viewCache.oy, viewCache.oz = o.x, o.y, o.z
+    viewCache.fx, viewCache.fy, viewCache.fz = f.x, f.y, f.z
+    viewCache.rx, viewCache.ry, viewCache.rz = r.x, r.y, r.z
+    viewCache.ux, viewCache.uy, viewCache.uz = u.x, u.y, u.z
     local invSy = 1.0 / view.tanHalfFov
-    local invSx = invSy / view.aspect
-
-    local nx1 = (dax * rx + day * ry + daz * rz) * invSx / da
-    local ny1 = (dax * ux + day * uy + daz * uz) * invSy / da
-    local nx2 = (dbx * rx + dby * ry + dbz * rz) * invSx / db
-    local ny2 = (dbx * ux + dby * uy + dbz * uz) * invSy / db
-
-    local ok1 = math_abs(nx1) <= 1.25 and math_abs(ny1) <= 1.25
-    local ok2 = math_abs(nx2) <= 1.25 and math_abs(ny2) <= 1.25
-    if not (ok1 or ok2) then
-        return nil
-    end
-
-    local vox = view.ox or 0.0
-    local voy = view.oy or 0.0
-    local halfW = 0.5 * view.w
-    local halfH = 0.5 * view.h
-    local x1 = vox + (nx1 + 1.0) * halfW
-    local y1 = voy + (1.0 - ny1) * halfH
-    local x2 = vox + (nx2 + 1.0) * halfW
-    local y2 = voy + (1.0 - ny2) * halfH
-
-    return x1, y1, da, x2, y2, db, clippedA, clippedB, cax, cay, caz, cbx, cby, cbz
+    viewCache.invSy = invSy
+    viewCache.invSx = invSy / view.aspect
+    viewCache.vox = view.ox or 0.0
+    viewCache.voy = view.oy or 0.0
+    viewCache.halfW = 0.5 * view.w
+    viewCache.halfH = 0.5 * view.h
+    viewCache.refX = refX or 0.0
+    viewCache.refY = refY or 0.0
 end
 
 local runCount = 0
@@ -364,65 +375,101 @@ local function flushRun()
     end
 end
 
-local function pushRunSeg(view, ax, ay, az, bx, by, bz, a0, a1, pb0, pb1, s0, s1, refX, refY)
+-- Clips, projects, and appends segment (ax,ay,az)-(bx,by,bz) directly into flat run arrays.
+-- Clips in place and reuses input slots (ax..bz) for screen coords so every branch stays
+-- <= 15 live FP slots (under x86-64's 16 XMM limit in LuaJIT asm_head_side).
+local function pushRunSeg(ax, ay, az, bx, by, bz, a0, a1, pb0, pb1, s0, s1)
     if a0 <= 0.008 and a1 <= 0.008 then
         flushRun()
         return
     end
-    local x1, y1, d1, x2, y2, d2, clipA, clipB, cax, cay, caz, cbx, cby, cbz =
-        clipAndProjectSeg(view, ax, ay, az, bx, by, bz)
-    if not x1 then
-        flushRun()
-        return
-    end
+    local dh1, dh2, minEdge, clipA, clipB
+    do
+        local vc = viewCache
+        local da = (ax - vc.ox) * vc.fx + (ay - vc.oy) * vc.fy + (az - vc.oz) * vc.fz
+        local db = (bx - vc.ox) * vc.fx + (by - vc.oy) * vc.fy + (bz - vc.oz) * vc.fz
+        if math_max(da, db) <= World.NEAR_PLANE then
+            flushRun()
+            return
+        end
 
-    local sa, sb = s0, s1
-    if s0 and s1 and (clipA or clipB) then
-        local dx, dy, dz = bx - ax, by - ay, bz - az
-        local len2 = dx * dx + dy * dy + dz * dz
-        if len2 > 1e-6 then
-            if clipA then
-                local ta = clamp(((cax - ax) * dx + (cay - ay) * dy + (caz - az) * dz) / len2, 0.0, 1.0)
-                sa = lerp(s0, s1, ta)
+        clipA, clipB = false, false
+        if da <= World.NEAR_PLANE then
+            local t = (World.NEAR_PLANE - da) / (db - da)
+            ax = ax + (bx - ax) * t
+            ay = ay + (by - ay) * t
+            az = az + (bz - az) * t
+            if s0 and s1 then
+                s0 = s0 + (s1 - s0) * math_min(1.0, math_max(0.0, t))
             end
-            if clipB then
-                local tb = clamp(((cbx - ax) * dx + (cby - ay) * dy + (cbz - az) * dz) / len2, 0.0, 1.0)
-                sb = lerp(s0, s1, tb)
+            da = World.NEAR_PLANE
+            clipA = true
+        elseif db <= World.NEAR_PLANE then
+            local t = (World.NEAR_PLANE - da) / (db - da)
+            bx = ax + (bx - ax) * t
+            by = ay + (by - ay) * t
+            bz = az + (bz - az) * t
+            if s0 and s1 then
+                s1 = s0 + (s1 - s0) * math_min(1.0, math_max(0.0, t))
+            end
+            db = World.NEAR_PLANE
+            clipB = true
+        end
+
+        do
+            local dx1, dy1 = ax - vc.refX, ay - vc.refY
+            local dx2, dy2 = bx - vc.refX, by - vc.refY
+            if curRefZ then
+                local dz1, dz2 = az - curRefZ, bz - curRefZ
+                dh1 = math_sqrt(dx1 * dx1 + dy1 * dy1 + dz1 * dz1)
+                dh2 = math_sqrt(dx2 * dx2 + dy2 * dy2 + dz2 * dz2)
+            else
+                dh1 = math_sqrt(dx1 * dx1 + dy1 * dy1)
+                dh2 = math_sqrt(dx2 * dx2 + dy2 * dy2)
             end
         end
-    end
 
-    local dx1, dy1 = cax - refX, cay - refY
-    local dx2, dy2 = cbx - refX, cby - refY
-    local dh1, dh2
-    if curRefZ then
-        local dz1, dz2 = caz - curRefZ, cbz - curRefZ
-        dh1 = math_sqrt(dx1 * dx1 + dy1 * dy1 + dz1 * dz1)
-        dh2 = math_sqrt(dx2 * dx2 + dy2 * dy2 + dz2 * dz2)
-    else
-        dh1 = math_sqrt(dx1 * dx1 + dy1 * dy1)
-        dh2 = math_sqrt(dx2 * dx2 + dy2 * dy2)
+        local dax, day, daz = ax - vc.ox, ay - vc.oy, az - vc.oz
+        local dbx, dby, dbz = bx - vc.ox, by - vc.oy, bz - vc.oz
+        local invDa, invDb = 1.0 / da, 1.0 / db
+        local nx1 = (dax * vc.rx + day * vc.ry + daz * vc.rz) * vc.invSx * invDa
+        local ny1 = (dax * vc.ux + day * vc.uy + daz * vc.uz) * vc.invSy * invDa
+        local nx2 = (dbx * vc.rx + dby * vc.ry + dbz * vc.rz) * vc.invSx * invDb
+        local ny2 = (dbx * vc.ux + dby * vc.uy + dbz * vc.uz) * vc.invSy * invDb
+        local m1 = math_max(math_abs(nx1), math_abs(ny1))
+        local m2 = math_max(math_abs(nx2), math_abs(ny2))
+        minEdge = math_min(m1, m2)
+        ax = vc.vox + (nx1 + 1.0) * vc.halfW
+        ay = vc.voy + (1.0 - ny1) * vc.halfH
+        az = da
+        bx = vc.vox + (nx2 + 1.0) * vc.halfW
+        by = vc.voy + (1.0 - ny2) * vc.halfH
+        bz = db
+    end
+    if minEdge > 1.25 then
+        flushRun()
+        return
     end
 
     if runCurStart == 0 or clipA then
         flushRun()
         runPts = runPts + 1
         runCurStart = runPts
-        runX[runPts] = x1
-        runY[runPts] = y1
-        runD[runPts] = d1
+        runX[runPts] = ax
+        runY[runPts] = ay
+        runD[runPts] = az
         runA[runPts] = a0
         runPb[runPts] = pb0
-        runS[runPts] = sa
+        runS[runPts] = s0
         runDh[runPts] = dh1
     end
     runPts = runPts + 1
-    runX[runPts] = x2
-    runY[runPts] = y2
-    runD[runPts] = d2
+    runX[runPts] = bx
+    runY[runPts] = by
+    runD[runPts] = bz
     runA[runPts] = a1
     runPb[runPts] = pb1
-    runS[runPts] = sb
+    runS[runPts] = s1
     runDh[runPts] = dh2
 
     if clipB then
@@ -441,20 +488,41 @@ local function evalLayerAlpha(sm, pm, pmEnv, occ, masterOp)
     return 0.0, 0.0
 end
 
-local function segOverlapsNearBand(sp0, sp1, cz0, cz1, refX, refY, nearLo, nearHi)
-    local dx0, dy0 = sp0.x - refX, sp0.y - refY
-    local dx1, dy1 = sp1.x - refX, sp1.y - refY
-    local d0, d1
-    if curRefZ then
-        local dz0, dz1 = cz0 - curRefZ, cz1 - curRefZ
-        d0 = math_sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0)
-        d1 = math_sqrt(dx1 * dx1 + dy1 * dy1 + dz1 * dz1)
-    else
-        d0 = math_sqrt(dx0 * dx0 + dy0 * dy0)
-        d1 = math_sqrt(dx1 * dx1 + dy1 * dy1)
+-- Module-level projection & morphing context (keeps outer projection loops under 8 live
+-- variables so side traces never overflow LuaJIT's asm_head_side register coalescer).
+local projCtx = {
+    ptsX = nil, ptsY = nil, ptsZ = nil,
+    alphas = nil, blends = nil,
+    hardOcc = nil, occEdges = nil, ghostMult = 0.0,
+    samples = nil, refX = 0.0, refY = 0.0,
+    sideSign = 1.0, zOffset = 0.0,
+    sRibR = 0.0, radSpan = 0.0, absRadSpan = 0.0,
+    baseStep = 0.16, camX = 0.0, camY = 0.0, pxPerM = 1000.0,
+    pDRib = 1.2, pRampRib = 0.0,
+    hasWorldPulse = false, hasRibNear = false,
+    ribNearLo = 0.0, ribNearHi = 0.0,
+    masterOp = 1.0, backFade = 3.0,
+}
+
+local function segOverlapsNearBand(sp0, sp1, zOff, nearLo, nearHi)
+    local lo, hi
+    do
+        local pc = projCtx
+        local dx0, dy0 = sp0.x - pc.refX, sp0.y - pc.refY
+        local dx1, dy1 = sp1.x - pc.refX, sp1.y - pc.refY
+        local d0, d1
+        if curRefZ then
+            local dz0, dz1 = (sp0.z + zOff) - curRefZ, (sp1.z + zOff) - curRefZ
+            d0 = math_sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0)
+            d1 = math_sqrt(dx1 * dx1 + dy1 * dy1 + dz1 * dz1)
+        else
+            d0 = math_sqrt(dx0 * dx0 + dy0 * dy0)
+            d1 = math_sqrt(dx1 * dx1 + dy1 * dy1)
+        end
+        lo = math_min(d0, d1)
+        hi = math_max(d0, d1)
     end
-    if d0 > d1 then d0, d1 = d1, d0 end
-    return d1 >= (nearLo - 0.5) and d0 <= (nearHi + 0.5)
+    return math_min(hi - (nearLo - 0.5), (nearHi + 0.5) - lo) >= 0.0
 end
 
 -- Module-level near-band subdivision context for projectLayerRuns during world-locked pulses.
@@ -465,94 +533,134 @@ local nsD, nsRamp, nsMasterOp, nsBackFade = 1.2, 0.0, 1.0, 3.0
 local nsWantPulse = false
 local nsZOff = 0.0
 
--- Projects 3D sample arrays (ptsX, ptsY, ptsZ) into flat run arrays runX..runDh / runStarts / runEnds.
-local function projectLayerRuns(view, ptsX, ptsY, ptsZ, alphas, blends, hardOcc, occEdges, ghostMult, samples, n, refX, refY)
-    runCount = 0
-    runPts = 0
-    runCurStart = 0
+local function pushDirectSeg(i)
+    local pc = projCtx
+    local ptsX, ptsY, ptsZ = pc.ptsX, pc.ptsY, pc.ptsZ
+    local alphas, blends, samples = pc.alphas, pc.blends, pc.samples
+    local i2 = i + 1
+    pushRunSeg(
+        ptsX[i], ptsY[i], ptsZ[i], ptsX[i2], ptsY[i2], ptsZ[i2],
+        alphas[i], alphas[i2], blends[i] or 0.0, blends[i2] or 0.0,
+        samples[i].s, samples[i2].s
+    )
+end
 
-    for i = 1, n - 1 do
-        local a0, a1 = alphas[i], alphas[i + 1]
-        if a0 > 0.008 or a1 > 0.008 then
+local function pushOccSplitSeg(i, tEdge)
+    local pc = projCtx
+    local i2 = i + 1
+    local hardOcc = pc.hardOcc
+    local occ0 = hardOcc[i] == true
+    local occ1 = hardOcc[i2] == true
+    if occ0 == occ1 then
+        pushDirectSeg(i)
+        return
+    end
+    local ptsX, ptsY, ptsZ = pc.ptsX, pc.ptsY, pc.ptsZ
+    local alphas, blends, samples = pc.alphas, pc.blends, pc.samples
+    local ax, ay, az = ptsX[i], ptsY[i], ptsZ[i]
+    local bx, by, bz = ptsX[i2], ptsY[i2], ptsZ[i2]
+    local a0, a1 = alphas[i], alphas[i2]
+    local pb0, pb1 = blends[i] or 0.0, blends[i2] or 0.0
+    local s0, s1 = samples[i].s, samples[i2].s
+    local gm = pc.ghostMult
+    local aBefore, aAfter, pbEdge, sEdge, ex, ey, ez
+    do
+        local mult0 = occ0 and gm or 1.0
+        local mult1 = occ1 and gm or 1.0
+        local base0 = (mult0 > 1e-4) and (a0 / mult0) or 0.0
+        local base1 = (mult1 > 1e-4) and (a1 / mult1) or 0.0
+        if mult0 <= 1e-4 then base0 = base1 end
+        if mult1 <= 1e-4 then base1 = base0 end
+        local baseEdge = lerp(base0, base1, tEdge)
+        aBefore = baseEdge * mult0
+        aAfter  = baseEdge * mult1
+        pbEdge  = lerp(pb0, pb1, tEdge)
+        sEdge   = (s0 and s1) and lerp(s0, s1, tEdge) or nil
+        ex = lerp(ax, bx, tEdge)
+        ey = lerp(ay, by, tEdge)
+        ez = lerp(az, bz, tEdge)
+    end
+    if a0 > 0.008 or aBefore > 0.008 then
+        pushRunSeg(ax, ay, az, ex, ey, ez, a0, aBefore, pb0, pbEdge, s0, sEdge)
+    end
+    flushRun()
+    if aAfter > 0.008 or a1 > 0.008 then
+        pushRunSeg(ex, ey, ez, bx, by, bz, aAfter, a1, pbEdge, pb1, sEdge, s1)
+    end
+end
+
+local function subdivideNearSeg(i)
+    local pc = projCtx
+    local i2 = i + 1
+    local ptsX, ptsY, ptsZ = pc.ptsX, pc.ptsY, pc.ptsZ
+    local alphas, blends, samples = pc.alphas, pc.blends, pc.samples
+    local sp0, sp1 = samples[i], samples[i2]
+    local px0, py0, pz0 = ptsX[i], ptsY[i], ptsZ[i]
+    local pa0, ppb0, ps0 = alphas[i], blends[i] or 0.0, sp0.s
+    local subN = 8
+    local invSub = 0.125
+    for step = 1, subN do
+        local px1, py1, pz1, pa1, ppb1, ps1
+        if step == subN then
+            px1, py1, pz1 = ptsX[i2], ptsY[i2], ptsZ[i2]
+            pa1, ppb1, ps1 = alphas[i2], blends[i2] or 0.0, sp1.s
+        else
+            local t = step * invSub
             local ax, ay, az = ptsX[i], ptsY[i], ptsZ[i]
-            local bx, by, bz = ptsX[i + 1], ptsY[i + 1], ptsZ[i + 1]
-            if ax and bx then
-                local pb0 = blends[i] or 0.0
-                local pb1 = blends[i + 1] or 0.0
-                local sp0, sp1 = samples[i], samples[i + 1]
-                local s0, s1 = sp0.s, sp1.s
-                local tEdge = occEdges and occEdges[i] or nil
-                if nsActive and (not tEdge) and segOverlapsNearBand(sp0, sp1, sp0.z + nsZOff, sp1.z + nsZOff, refX, refY, nsLo, nsHi) then
-                    local subN = 8
-                    local invSub = 1.0 / subN
-                    local sm0, sm1 = nsSmRaw[i] or 0.0, nsSmRaw[i + 1] or 0.0
-                    local occ0, occ1 = sSampleOcc[i] or 1.0, sSampleOcc[i + 1] or 1.0
-                    local arc0, arc1 = sp0.arc, sp1.arc
-                    local cz0, cz1 = sp0.z + nsZOff, sp1.z + nsZOff
-                    local px0, py0, pz0, pa0, ppb0, ps0 = ax, ay, az, a0, pb0, s0
-                    for step = 1, subN do
-                        local px1, py1, pz1, pa1, ppb1, ps1
-                        if step == subN then
-                            px1, py1, pz1, pa1, ppb1, ps1 = bx, by, bz, a1, pb1, s1
-                        else
-                            local t = step * invSub
-                            px1 = ax + (bx - ax) * t
-                            py1 = ay + (by - ay) * t
-                            pz1 = az + (bz - az) * t
-                            ps1 = s0 + (s1 - s0) * t
-                            local sx = sp0.x + (sp1.x - sp0.x) * t
-                            local sy = sp0.y + (sp1.y - sp0.y) * t
-                            local sz = cz0 + (cz1 - cz0) * t
-                            local ddx, ddy = sx - refX, sy - refY
-                            local dNear
-                            if curRefZ then
-                                local ddz = sz - curRefZ
-                                dNear = math_sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
-                            else
-                                dNear = math_sqrt(ddx * ddx + ddy * ddy)
-                            end
-                            local sm = (ps1 <= -nsBackFade) and 0.0 or ((sm0 + (sm1 - sm0) * t) * smoothstep(nsLo, nsHi, dNear))
-                            local pm, pmEnv = 0.0, 0.0
-                            if nsWantPulse then
-                                local arcV = (arc0 and arc1) and (arc0 + (arc1 - arc0) * t) or nil
-                                pm, pmEnv = evalPulseScalar(ps1, arcV, nsD, nsRamp, false, nsBackFade)
-                            end
-                            local occV = occ0 + (occ1 - occ0) * t
-                            pa1, ppb1 = evalLayerAlpha(sm, pm, pmEnv, occV, nsMasterOp)
-                        end
-                        pushRunSeg(view, px0, py0, pz0, px1, py1, pz1, pa0, pa1, ppb0, ppb1, ps0, ps1, refX, refY)
-                        px0, py0, pz0, pa0, ppb0, ps0 = px1, py1, pz1, pa1, ppb1, ps1
-                    end
-                elseif tEdge then
-                    local occ0 = hardOcc[i] == true
-                    local occ1 = hardOcc[i + 1] == true
-                    if occ0 ~= occ1 then
-                        local mult0 = occ0 and ghostMult or 1.0
-                        local mult1 = occ1 and ghostMult or 1.0
-                        local base0 = (mult0 > 1e-4) and (a0 / mult0) or 0.0
-                        local base1 = (mult1 > 1e-4) and (a1 / mult1) or 0.0
-                        if mult0 <= 1e-4 then base0 = base1 end
-                        if mult1 <= 1e-4 then base1 = base0 end
-                        local baseEdge = lerp(base0, base1, tEdge)
-                        local aBefore = baseEdge * mult0
-                        local aAfter  = baseEdge * mult1
-                        local pbEdge  = lerp(pb0, pb1, tEdge)
-                        local sEdge   = (s0 and s1) and lerp(s0, s1, tEdge) or nil
-                        local ex = lerp(ax, bx, tEdge)
-                        local ey = lerp(ay, by, tEdge)
-                        local ez = lerp(az, bz, tEdge)
-                        if a0 > 0.008 or aBefore > 0.008 then
-                            pushRunSeg(view, ax, ay, az, ex, ey, ez, a0, aBefore, pb0, pbEdge, s0, sEdge, refX, refY)
-                        end
-                        flushRun()
-                        if aAfter > 0.008 or a1 > 0.008 then
-                            pushRunSeg(view, ex, ey, ez, bx, by, bz, aAfter, a1, pbEdge, pb1, sEdge, s1, refX, refY)
-                        end
+            px1 = ax + (ptsX[i2] - ax) * t
+            py1 = ay + (ptsY[i2] - ay) * t
+            pz1 = az + (ptsZ[i2] - az) * t
+            local s0, s1 = sp0.s, sp1.s
+            ps1 = s0 + (s1 - s0) * t
+            local sm, pm, pmEnv, occV
+            do
+                local dNear
+                do
+                    local sx = sp0.x + (sp1.x - sp0.x) * t
+                    local sy = sp0.y + (sp1.y - sp0.y) * t
+                    local ddx, ddy = sx - pc.refX, sy - pc.refY
+                    if curRefZ then
+                        local sz = (sp0.z + nsZOff) + (sp1.z - sp0.z) * t
+                        local ddz = sz - curRefZ
+                        dNear = math_sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
                     else
-                        pushRunSeg(view, ax, ay, az, bx, by, bz, a0, a1, pb0, pb1, s0, s1, refX, refY)
+                        dNear = math_sqrt(ddx * ddx + ddy * ddy)
                     end
+                end
+                local sm0, sm1 = nsSmRaw[i] or 0.0, nsSmRaw[i2] or 0.0
+                sm = (ps1 <= -nsBackFade) and 0.0 or ((sm0 + (sm1 - sm0) * t) * smoothstep(nsLo, nsHi, dNear))
+                pm, pmEnv = 0.0, 0.0
+                if nsWantPulse then
+                    local arc0, arc1 = sp0.arc, sp1.arc
+                    local arcV = (arc0 and arc1) and (arc0 + (arc1 - arc0) * t) or nil
+                    pm, pmEnv = evalPulseScalar(ps1, arcV, nsD, nsRamp, false, nsBackFade)
+                end
+                local occ0, occ1 = sSampleOcc[i] or 1.0, sSampleOcc[i2] or 1.0
+                occV = occ0 + (occ1 - occ0) * t
+            end
+            pa1, ppb1 = evalLayerAlpha(sm, pm, pmEnv, occV, nsMasterOp)
+        end
+        pushRunSeg(px0, py0, pz0, px1, py1, pz1, pa0, pa1, ppb0, ppb1, ps0, ps1)
+        px0, py0, pz0, pa0, ppb0, ps0 = px1, py1, pz1, pa1, ppb1, ps1
+    end
+end
+
+local function runLayerProjectionLoop(n)
+    local pc = projCtx
+    local alphas = pc.alphas
+    local ptsX = pc.ptsX
+    local occEdges = pc.occEdges
+    local samples = pc.samples
+    for i = 1, n - 1 do
+        if alphas[i] > 0.008 or alphas[i + 1] > 0.008 then
+            if ptsX[i] and ptsX[i + 1] then
+                local tEdge = occEdges and occEdges[i] or nil
+                if tEdge then
+                    pushOccSplitSeg(i, tEdge)
+                elseif nsActive and segOverlapsNearBand(samples[i], samples[i + 1], nsZOff, nsLo, nsHi) then
+                    subdivideNearSeg(i)
                 else
-                    pushRunSeg(view, ax, ay, az, bx, by, bz, a0, a1, pb0, pb1, s0, s1, refX, refY)
+                    pushDirectSeg(i)
                 end
             else
                 flushRun()
@@ -562,25 +670,178 @@ local function projectLayerRuns(view, ptsX, ptsY, ptsZ, alphas, blends, hardOcc,
         end
     end
     flushRun()
+end
+
+-- Projects 3D sample arrays (ptsX, ptsY, ptsZ) into flat run arrays runX..runDh / runStarts / runEnds.
+local function projectLayerRuns(view, ptsX, ptsY, ptsZ, alphas, blends, hardOcc, occEdges, ghostMult, samples, n, refX, refY)
+    runCount = 0
+    runPts = 0
+    runCurStart = 0
+    local pc = projCtx
+    pc.ptsX, pc.ptsY, pc.ptsZ = ptsX, ptsY, ptsZ
+    pc.alphas, pc.blends = alphas, blends
+    pc.hardOcc, pc.occEdges, pc.ghostMult = hardOcc, occEdges, ghostMult
+    pc.samples, pc.refX, pc.refY = samples, refX, refY
+    runLayerProjectionLoop(n)
     return runCount
 end
 
 -- Returns true if segment [s0..s1] / [arc0..arc1] overlaps any active pulse wavefront transition.
+local function segOverlapsOnePulseFront(i, s0, s1, arc0, arc1)
+    local wl = pwWorld[i] and (arc0 ~= nil) and (arc1 ~= nil)
+    local a = wl and arc0 or s0
+    local b = wl and arc1 or s1
+    local c0 = math_min(a, b)
+    local c1 = math_max(a, b)
+    local pad = pwLead[i] * 1.25
+    local fr = pwFront[i]
+    return math_min(c1 - (fr - pad), (fr + pad) - c0) >= 0.0
+end
+
 local function segOverlapsPulseFront(s0, s1, arc0, arc1)
-    if pwCount == 0 then return false end
-    for i = 1, pwCount do
-        local wl = pwWorld[i] and (arc0 ~= nil) and (arc1 ~= nil)
-        local c0 = wl and arc0 or s0
-        local c1 = wl and arc1 or s1
-        if c0 > c1 then c0, c1 = c1, c0 end
-        local pad = pwLead[i] * 1.25
-        local lo = pwFront[i] - pad
-        local hi = pwFront[i] + pad
-        if c1 >= lo and c0 <= hi then
+    local n = pwCount
+    if n == 0 then return false end
+    if n == 1 then
+        return segOverlapsOnePulseFront(1, s0, s1, arc0, arc1)
+    end
+    if n == 2 then
+        return segOverlapsOnePulseFront(1, s0, s1, arc0, arc1)
+            or segOverlapsOnePulseFront(2, s0, s1, arc0, arc1)
+    end
+    if n == 3 then
+        return segOverlapsOnePulseFront(1, s0, s1, arc0, arc1)
+            or segOverlapsOnePulseFront(2, s0, s1, arc0, arc1)
+            or segOverlapsOnePulseFront(3, s0, s1, arc0, arc1)
+    end
+    for i = 1, n do
+        if segOverlapsOnePulseFront(i, s0, s1, arc0, arc1) then
             return true
         end
     end
     return false
+end
+
+local function calcMorphSubN(i)
+    local pc = projCtx
+    local i2 = i + 1
+    local sp0, sp1 = pc.samples[i], pc.samples[i2]
+    do
+        local s0, s1 = sp0.s, sp1.s
+        local segArc = math_abs((sp1.arc or s1) - (sp0.arc or s0))
+        local dcx = sp0.x - pc.camX
+        local dcy = sp0.y - pc.camY
+        local dCam = math_max(4.0, math_sqrt(dcx * dcx + dcy * dcy))
+        local distScale = math_min(6.0, math_max(1.0, dCam * (1.0 / 18.0)))
+        local effStep = pc.baseStep * distScale
+        if segArc <= effStep * 1.25 then return 0 end
+        local dPb = math_abs((pc.blends[i2] or 0.0) - (pc.blends[i] or 0.0))
+        local overFront = segOverlapsPulseFront(s0, s1, sp0.arc, sp1.arc)
+        local morphPx = pc.absRadSpan * (overFront and 1.0 or dPb) * (pc.pxPerM / dCam)
+        if (morphPx >= 0.75) and (overFront or dPb > 0.035) then
+            return math_min(16, math_max(2, math_floor(segArc / effStep + 0.5)))
+        end
+    end
+    if pc.hasWorldPulse and pc.hasRibNear
+        and segOverlapsNearBand(sp0, sp1, pc.zOffset, pc.ribNearLo, pc.ribNearHi) then
+        return 8
+    end
+    return 0
+end
+
+local function subdivideMorphSeg(i, subN)
+    local pc = projCtx
+    local i2 = i + 1
+    local ptsX, ptsY, ptsZ = pc.ptsX, pc.ptsY, pc.ptsZ
+    local alphas, blends, samples = pc.alphas, pc.blends, pc.samples
+    local sp0, sp1 = samples[i], samples[i2]
+    local px0, py0, pz0 = ptsX[i], ptsY[i], ptsZ[i]
+    local pa0, ppb0, ps0 = alphas[i], blends[i] or 0.0, sp0.s
+    local invSub = 1.0 / subN
+    for step = 1, subN do
+        local px1, py1, pz1, pa1, ppb1, ps1
+        if step == subN then
+            px1, py1, pz1 = ptsX[i2], ptsY[i2], ptsZ[i2]
+            pa1, ppb1, ps1 = alphas[i2], blends[i2] or 0.0, sp1.s
+        else
+            local t = step * invSub
+            local s0, s1 = sp0.s, sp1.s
+            ps1 = s0 + (s1 - s0) * t
+            local sx = sp0.x + (sp1.x - sp0.x) * t
+            local sy = sp0.y + (sp1.y - sp0.y) * t
+            local sz = (sp0.z + pc.zOffset) + (sp1.z - sp0.z) * t
+            do
+                local smR0, smR1 = sRibSmRaw[i] or 0.0, sRibSmRaw[i2] or 0.0
+                local sm = (ps1 <= -pc.backFade) and 0.0 or (smR0 + (smR1 - smR0) * t)
+                if pc.hasWorldPulse and pc.hasRibNear and sm > 0.0 then
+                    local ddx, ddy = sx - pc.refX, sy - pc.refY
+                    local dNear
+                    if curRefZ then
+                        local ddz = sz - curRefZ
+                        dNear = math_sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
+                    else
+                        dNear = math_sqrt(ddx * ddx + ddy * ddy)
+                    end
+                    sm = sm * smoothstep(pc.ribNearLo, pc.ribNearHi, dNear)
+                end
+                local arc0, arc1 = sp0.arc, sp1.arc
+                local arcV = (arc0 and arc1) and (arc0 + (arc1 - arc0) * t) or nil
+                local pm, pmEnv = evalPulseScalar(ps1, arcV, pc.pDRib, pc.pRampRib, false, pc.backFade)
+                local occ0, occ1 = sSampleOcc[i] or 1.0, sSampleOcc[i2] or 1.0
+                local occV = occ0 + (occ1 - occ0) * t
+                pa1, ppb1 = evalLayerAlpha(sm, pm, pmEnv, occV, pc.masterOp)
+                if pa1 <= 0.008 then
+                    ppb1 = (pmEnv > 0.0) and pmEnv or ((alphas[i2] > alphas[i]) and (blends[i2] or 0.0) or (blends[i] or 0.0))
+                end
+            end
+            do
+                local nx0, ny0 = sRibNx[i] or 1.0, sRibNy[i] or 0.0
+                local nx1, ny1 = sRibNx[i2] or nx0, sRibNy[i2] or ny0
+                local rnx = nx0 + (nx1 - nx0) * t
+                local rny = ny0 + (ny1 - ny0) * t
+                local rnl = math_sqrt(rnx * rnx + rny * rny)
+                if rnl > 1e-4 then rnx, rny = rnx / rnl, rny / rnl else rnx, rny = nx0, ny0 end
+                local rad = pc.sRibR + pc.radSpan * ppb1
+                px1 = sx + pc.sideSign * rnx * rad
+                py1 = sy + pc.sideSign * rny * rad
+                pz1 = sz
+            end
+        end
+        if pa0 > 0.008 or pa1 > 0.008 then
+            pushRunSeg(px0, py0, pz0, px1, py1, pz1, pa0, pa1, ppb0, ppb1, ps0, ps1)
+        else
+            flushRun()
+        end
+        px0, py0, pz0, pa0, ppb0, ps0 = px1, py1, pz1, pa1, ppb1, ps1
+    end
+end
+
+local function runMorphProjectionLoop(n)
+    local pc = projCtx
+    local alphas = pc.alphas
+    local ptsX = pc.ptsX
+    local occEdges = pc.occEdges
+    for i = 1, n - 1 do
+        if alphas[i] > 0.008 or alphas[i + 1] > 0.008 then
+            if ptsX[i] and ptsX[i + 1] then
+                local tEdge = occEdges and occEdges[i] or nil
+                if tEdge then
+                    pushOccSplitSeg(i, tEdge)
+                else
+                    local subN = calcMorphSubN(i)
+                    if subN > 0 then
+                        subdivideMorphSeg(i, subN)
+                    else
+                        pushDirectSeg(i)
+                    end
+                end
+            else
+                flushRun()
+            end
+        else
+            flushRun()
+        end
+    end
+    flushRun()
 end
 
 -- Subdivides only ribbon segments straddling a morphing pulse wavefront so rail radius
@@ -593,137 +854,23 @@ local function projectMorphingRibbonRuns(
     runCount = 0
     runPts = 0
     runCurStart = 0
-    local baseStep = isDriving and 0.16 or 0.08
-    local radSpan = pRibR - sRibR
-    local absRadSpan = math_abs(radSpan)
-    local camX, camY = view.origin.x, view.origin.y
-    local pxPerM = view.h / (2.0 * view.tanHalfFov)
-
-    for i = 1, n - 1 do
-        local a0, a1 = alphas[i], alphas[i + 1]
-        if a0 > 0.008 or a1 > 0.008 then
-            local ax, ay, az = ptsX[i], ptsY[i], ptsZ[i]
-            local bx, by, bz = ptsX[i + 1], ptsY[i + 1], ptsZ[i + 1]
-            if ax and bx then
-                local pb0 = blends[i] or 0.0
-                local pb1 = blends[i + 1] or 0.0
-                local sp0, sp1 = samples[i], samples[i + 1]
-                local s0, s1 = sp0.s, sp1.s
-                local tEdge = occEdges and occEdges[i] or nil
-                local segArc = math_abs((sp1.arc or s1) - (sp0.arc or s0))
-                local nearHit = hasWorldPulse and hasRibNear
-                    and segOverlapsNearBand(sp0, sp1, sp0.z + zOffset, sp1.z + zOffset, refX, refY, ribNearLo, ribNearHi)
-                local dcx = sp0.x - camX
-                local dcy = sp0.y - camY
-                local dCam = math_sqrt(dcx * dcx + dcy * dcy)
-                if dCam < 4.0 then dCam = 4.0 end
-                local distScale = dCam * (1.0 / 18.0)
-                if distScale < 1.0 then distScale = 1.0 elseif distScale > 6.0 then distScale = 6.0 end
-                local effStep = baseStep * distScale
-                local dPb = math_abs(pb1 - pb0)
-                local overFront = segOverlapsPulseFront(s0, s1, sp0.arc, sp1.arc)
-                local morphPx = absRadSpan * (overFront and 1.0 or dPb) * (pxPerM / dCam)
-                local pulseHit = (morphPx >= 0.75) and (overFront or dPb > 0.035)
-                local needsSub = (not tEdge) and segArc > effStep * 1.25 and (pulseHit or nearHit)
-
-                if needsSub then
-                    local subN = pulseHit and math_floor(segArc / effStep + 0.5) or 8
-                    if subN < 2 then subN = 2 elseif subN > 16 then subN = 16 end
-                    local invSub = 1.0 / subN
-                    local smR0, smR1 = sRibSmRaw[i] or 0.0, sRibSmRaw[i + 1] or 0.0
-                    local occ0, occ1 = sRibOcc[i] or 1.0, sRibOcc[i + 1] or 1.0
-                    local nx0, ny0 = sRibNx[i] or 1.0, sRibNy[i] or 0.0
-                    local nx1, ny1 = sRibNx[i + 1] or nx0, sRibNy[i + 1] or ny0
-                    local arc0, arc1 = sp0.arc, sp1.arc
-                    local cz0, cz1 = sp0.z + zOffset, sp1.z + zOffset
-
-                    local px0, py0, pz0, pa0, ppb0, ps0 = ax, ay, az, a0, pb0, s0
-                    for step = 1, subN do
-                        local px1, py1, pz1, pa1, ppb1, ps1
-                        if step == subN then
-                            px1, py1, pz1, pa1, ppb1, ps1 = bx, by, bz, a1, pb1, s1
-                        else
-                            local t = step * invSub
-                            local sx = sp0.x + (sp1.x - sp0.x) * t
-                            local sy = sp0.y + (sp1.y - sp0.y) * t
-                            local sz = cz0 + (cz1 - cz0) * t
-                            ps1 = s0 + (s1 - s0) * t
-                            local arcV = (arc0 and arc1) and (arc0 + (arc1 - arc0) * t) or nil
-                            local smRaw = (ps1 <= -backFade) and 0.0 or (smR0 + (smR1 - smR0) * t)
-                            local sm = smRaw
-                            if hasWorldPulse and hasRibNear and sm > 0.0 then
-                                local ddx, ddy = sx - refX, sy - refY
-                                local dNear
-                                if curRefZ then
-                                    local ddz = sz - curRefZ
-                                    dNear = math_sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
-                                else
-                                    dNear = math_sqrt(ddx * ddx + ddy * ddy)
-                                end
-                                sm = sm * smoothstep(ribNearLo, ribNearHi, dNear)
-                            end
-                            local pm, pmEnv = evalPulseScalar(ps1, arcV, pDRib, pRampRib, false, backFade)
-                            local occV = occ0 + (occ1 - occ0) * t
-                            pa1, ppb1 = evalLayerAlpha(sm, pm, pmEnv, occV, masterOp)
-                            if pa1 <= 0.008 then
-                                ppb1 = (pmEnv > 0.0) and pmEnv or (a1 > a0 and pb1 or pb0)
-                            end
-
-                            local rnx = nx0 + (nx1 - nx0) * t
-                            local rny = ny0 + (ny1 - ny0) * t
-                            local rnl = math_sqrt(rnx * rnx + rny * rny)
-                            if rnl > 1e-4 then rnx, rny = rnx / rnl, rny / rnl else rnx, rny = nx0, ny0 end
-                            local rad = sRibR + radSpan * ppb1
-                            px1 = sx + sideSign * rnx * rad
-                            py1 = sy + sideSign * rny * rad
-                            pz1 = sz
-                        end
-                        if pa0 > 0.008 or pa1 > 0.008 then
-                            pushRunSeg(view, px0, py0, pz0, px1, py1, pz1, pa0, pa1, ppb0, ppb1, ps0, ps1, refX, refY)
-                        else
-                            flushRun()
-                        end
-                        px0, py0, pz0, pa0, ppb0, ps0 = px1, py1, pz1, pa1, ppb1, ps1
-                    end
-                elseif tEdge then
-                    local occ0 = hardOcc[i] == true
-                    local occ1 = hardOcc[i + 1] == true
-                    if occ0 ~= occ1 then
-                        local mult0 = occ0 and ghostMult or 1.0
-                        local mult1 = occ1 and ghostMult or 1.0
-                        local base0 = (mult0 > 1e-4) and (a0 / mult0) or 0.0
-                        local base1 = (mult1 > 1e-4) and (a1 / mult1) or 0.0
-                        if mult0 <= 1e-4 then base0 = base1 end
-                        if mult1 <= 1e-4 then base1 = base0 end
-                        local baseEdge = lerp(base0, base1, tEdge)
-                        local aBefore = baseEdge * mult0
-                        local aAfter  = baseEdge * mult1
-                        local pbEdge  = lerp(pb0, pb1, tEdge)
-                        local sEdge   = (s0 and s1) and lerp(s0, s1, tEdge) or nil
-                        local ex = lerp(ax, bx, tEdge)
-                        local ey = lerp(ay, by, tEdge)
-                        local ez = lerp(az, bz, tEdge)
-                        if a0 > 0.008 or aBefore > 0.008 then
-                            pushRunSeg(view, ax, ay, az, ex, ey, ez, a0, aBefore, pb0, pbEdge, s0, sEdge, refX, refY)
-                        end
-                        flushRun()
-                        if aAfter > 0.008 or a1 > 0.008 then
-                            pushRunSeg(view, ex, ey, ez, bx, by, bz, aAfter, a1, pbEdge, pb1, sEdge, s1, refX, refY)
-                        end
-                    else
-                        pushRunSeg(view, ax, ay, az, bx, by, bz, a0, a1, pb0, pb1, s0, s1, refX, refY)
-                    end
-                else
-                    pushRunSeg(view, ax, ay, az, bx, by, bz, a0, a1, pb0, pb1, s0, s1, refX, refY)
-                end
-            else
-                flushRun()
-            end
-        else
-            flushRun()
-        end
-    end
-    flushRun()
+    local pc = projCtx
+    pc.ptsX, pc.ptsY, pc.ptsZ = ptsX, ptsY, ptsZ
+    pc.alphas, pc.blends = alphas, blends
+    pc.hardOcc, pc.occEdges, pc.ghostMult = hardOcc, occEdges, ghostMult
+    pc.samples, pc.refX, pc.refY = samples, refX, refY
+    pc.sideSign, pc.zOffset = sideSign, zOffset
+    pc.sRibR = sRibR
+    pc.radSpan = pRibR - sRibR
+    pc.absRadSpan = math_abs(pRibR - sRibR)
+    pc.baseStep = isDriving and 0.16 or 0.08
+    pc.camX, pc.camY = view.origin.x, view.origin.y
+    pc.pxPerM = view.h / (2.0 * view.tanHalfFov)
+    pc.pDRib, pc.pRampRib = pDRib, pRampRib
+    pc.hasWorldPulse, pc.hasRibNear = hasWorldPulse, hasRibNear
+    pc.ribNearLo, pc.ribNearHi = ribNearLo, ribNearHi
+    pc.masterOp, pc.backFade = masterOp, backFade
+    runMorphProjectionLoop(n)
     return runCount
 end
 
@@ -769,38 +916,253 @@ local function computePolyNormals(pStart, pEnd)
     end
 end
 
--- Module-level fade parameters read by evalVertexFade (reduces live registers in Bezier loops).
-local fadeIntervals = nil
-local fadeOccCount = 0
-local fadeOccFade = 0.0
-local fadeGhostMult = 0.0
-local fadeHasNear = false
-local fadeNearLo = 0.0
-local fadeNearHi = 0.0
+-- Exact branchless lookup tables for Bezier subdivision and collinear thinning thresholds
+-- (eliminates 4-way if/elseif side-trace chains inside buildDensePolysFromRuns).
+local DEV_STEPS = {}
+for idx = 0, 45 do
+    if idx < 4 then
+        DEV_STEPS[idx] = 1
+    elseif idx < 17 then
+        DEV_STEPS[idx] = 4
+    elseif idx < 44 then
+        DEV_STEPS[idx] = 6
+    else
+        DEV_STEPS[idx] = 8
+    end
+end
+
+local COLLIN_DIST2 = {}
+for idx = 0, 21 do
+    if idx < 4 then
+        COLLIN_DIST2[idx] = 2.25
+    elseif idx < 11 then
+        COLLIN_DIST2[idx] = 9.0
+    elseif idx < 20 then
+        COLLIN_DIST2[idx] = 20.25
+    else
+        COLLIN_DIST2[idx] = 36.0
+    end
+end
 
 local function evalVertexFade(sVal, dhVal)
     local k = 1.0
-    if fadeOccCount > 0 and sVal ~= nil then
-        k = k * evalOccMult(sVal, fadeIntervals, fadeOccCount, fadeOccFade, fadeGhostMult)
+    if fadeState.occCount > 0 and sVal ~= nil then
+        k = k * evalOccMultFlat(sVal)
     end
-    if fadeHasNear and dhVal ~= nil then
-        k = k * smoothstep(fadeNearLo, fadeNearHi, dhVal)
+    if fadeState.hasNear and dhVal ~= nil then
+        local invS = fadeState.invNearSpan
+        if invS > 0.0 then
+            local t = math_min(1.0, math_max(0.0, (dhVal - fadeState.nearLo) * invS))
+            k = k * (t * t * (3.0 - 2.0 * t))
+        elseif dhVal < fadeState.nearHi then
+            k = 0.0
+        end
     end
     return k
 end
 
+local polyCursor = 0
+local segBuf = {
+    c1x = preallocArray(1024), c1y = preallocArray(1024),
+    c2x = preallocArray(1024), c2y = preallocArray(1024),
+    len = preallocArray(1024), dev = preallocArray(1024),
+    steps = preallocArray(1024), fade = preallocArray(1024),
+}
+
+local function computeRunBezier(rStart, rEnd)
+    local c1xA, c1yA = segBuf.c1x, segBuf.c1y
+    local c2xA, c2yA = segBuf.c2x, segBuf.c2y
+    local lenA, devA, stepA = segBuf.len, segBuf.dev, segBuf.steps
+    for k = rStart, rEnd - 1 do
+        local i2 = k + 1
+        local segLen, maxDev, steps
+        do
+            local x1, y1 = runX[k], runY[k]
+            local x2, y2 = runX[i2], runY[i2]
+            local segDx, segDy = x2 - x1, y2 - y1
+            segLen = math_sqrt(segDx * segDx + segDy * segDy)
+
+            local c1x, c1y, c2x, c2y
+            do
+                local i0 = (k > rStart) and (k - 1) or rStart
+                local i3 = (i2 < rEnd) and (k + 2) or rEnd
+                local h1x = (x2 - runX[i0]) * (1.0 / 6.0)
+                local h1y = (y2 - runY[i0]) * (1.0 / 6.0)
+                local h2x = (runX[i3] - x1) * (1.0 / 6.0)
+                local h2y = (runY[i3] - y1) * (1.0 / 6.0)
+                local maxH = segLen * 0.45
+                local l1 = math_sqrt(h1x * h1x + h1y * h1y)
+                local sc1 = math_min(1.0, maxH / math_max(l1, 1e-4))
+                local l2 = math_sqrt(h2x * h2x + h2y * h2y)
+                local sc2 = math_min(1.0, maxH / math_max(l2, 1e-4))
+                c1x, c1y = x1 + h1x * sc1, y1 + h1y * sc1
+                c2x, c2y = x2 - h2x * sc2, y2 - h2y * sc2
+                c1xA[k], c1yA[k], c2xA[k], c2yA[k] = c1x, c1y, c2x, c2y
+            end
+
+            maxDev = 0.0
+            steps = 1
+            if segLen > 2.0 then
+                local invLen = 1.0 / segLen
+                local ux, uy = segDx * invLen, segDy * invLen
+                local dev1 = math_abs((c1x - x1) * (-uy) + (c1y - y1) * ux)
+                local dev2 = math_abs((c2x - x1) * (-uy) + (c2y - y1) * ux)
+                maxDev = math_max(dev1, dev2)
+                steps = DEV_STEPS[math_min(45, math_floor(maxDev * 20.0))]
+            end
+        end
+        if steps == 1 and math_max(math_abs(runA[k] - runA[i2]), math_abs(runPb[k] - runPb[i2])) > 0.08 then
+            steps = 2
+        end
+        lenA[k] = segLen
+        devA[k] = maxDev
+        stepA[k] = steps
+    end
+end
+
+local function applyRunFadeSteps(rStart, rEnd)
+    local fadeA = segBuf.fade
+    for i = rStart, rEnd do
+        fadeA[i] = evalVertexFade(runS[i], runDh[i])
+    end
+    local lenA, stepA = segBuf.len, segBuf.steps
+    for k = rStart, rEnd - 1 do
+        local steps = stepA[k]
+        if steps < 8 then
+            local i2 = k + 1
+            local s1, s2 = runS[k], runS[i2]
+            local dh1, dh2 = runDh[k], runDh[i2]
+            local sMid = (s1 and s2) and ((s1 + s2) * 0.5) or nil
+            local dhMid = (dh1 and dh2) and ((dh1 + dh2) * 0.5) or nil
+            local mM = evalVertexFade(sMid, dhMid)
+            local f1, f2 = fadeA[k], fadeA[i2]
+            local fd = math_max(math_abs(f1 - f2), math_max(math_abs(f1 - mM), math_abs(f2 - mM)))
+            if fd > 0.02 then
+                local fadeSteps = math_min(8, math_max(2, math_floor(lenA[k] * 0.34 + 0.5)))
+                stepA[k] = math_max(steps, fadeSteps)
+            end
+        end
+    end
+end
+
+local function emitBezierSubsteps(k, minDist2, isLastSeg, hasFade)
+    local i2 = k + 1
+    local steps = segBuf.steps[k]
+    local invSteps = 1.0 / steps
+    local pc = polyCursor
+    for step = 1, steps do
+        local t = step * invSteps
+        local nx, ny
+        do
+            local mt = 1.0 - t
+            local mt2 = mt * mt
+            local t2 = t * t
+            local w0 = mt2 * mt
+            local w1 = 3.0 * mt2 * t
+            local w2 = 3.0 * mt * t2
+            local w3 = t2 * t
+            nx = w0 * runX[k] + w1 * segBuf.c1x[k] + w2 * segBuf.c2x[k] + w3 * runX[i2]
+            ny = w0 * runY[k] + w1 * segBuf.c1y[k] + w2 * segBuf.c2y[k] + w3 * runY[i2]
+        end
+        local keep
+        do
+            local ddx = nx - polyX[pc]
+            local ddy = ny - polyY[pc]
+            keep = (ddx * ddx + ddy * ddy) >= minDist2 or (isLastSeg and step == steps)
+        end
+        if keep then
+            local mk = 1.0
+            if hasFade then
+                if step == steps then
+                    mk = segBuf.fade[i2]
+                else
+                    local s1, s2 = runS[k], runS[i2]
+                    local dh1, dh2 = runDh[k], runDh[i2]
+                    local sVal = (s1 and s2) and (s1 + (s2 - s1) * t) or nil
+                    local dhVal = (dh1 and dh2) and (dh1 + (dh2 - dh1) * t) or nil
+                    mk = evalVertexFade(sVal, dhVal)
+                end
+            end
+            local d1, a1, pb1 = runD[k], runA[k], runPb[k]
+            pc = pc + 1
+            polyX[pc]  = nx
+            polyY[pc]  = ny
+            polyD[pc]  = d1 + (runD[i2] - d1) * t
+            polyA[pc]  = (a1 + (runA[i2] - a1) * t) * mk
+            polyPb[pc] = pb1 + (runPb[i2] - pb1) * t
+        end
+    end
+    polyCursor = pc
+end
+
+local function emitSingleSeg(k, rEnd, dMid, minDist2, hasFade)
+    local i2 = k + 1
+    local pc = polyCursor
+    local x2, y2 = runX[i2], runY[i2]
+    local a2F = runA[i2] * (hasFade and segBuf.fade[i2] or 1.0)
+    local pb2 = runPb[i2]
+    if segBuf.len[k] > 2.0 and segBuf.dev[k] < 0.05
+        and math_abs(a2F - polyA[pc]) < 0.04
+        and math_abs(pb2 - polyPb[pc]) < 0.04 then
+        local i3 = (i2 < rEnd) and (k + 2) or rEnd
+        local ax, ay = x2 - polyX[pc], y2 - polyY[pc]
+        local bx, by = runX[i3] - x2, runY[i3] - y2
+        local la2, lb2 = ax * ax + ay * ay, bx * bx + by * by
+        if la2 > 1e-4 and lb2 > 1e-4 then
+            local dot = ax * bx + ay * by
+            if dot > 0.0 and (dot * dot >= 0.997 * la2 * lb2) then
+                local bucket = math_min(21, math_max(0, math_floor((dMid - 1e-4) * 0.2)))
+                minDist2 = COLLIN_DIST2[bucket]
+            end
+        end
+    end
+    local ddx = x2 - polyX[pc]
+    local ddy = y2 - polyY[pc]
+    if (ddx * ddx + ddy * ddy) >= minDist2 or (i2 == rEnd) then
+        pc = pc + 1
+        polyX[pc]  = x2
+        polyY[pc]  = y2
+        polyD[pc]  = runD[i2]
+        polyA[pc]  = a2F
+        polyPb[pc] = pb2
+        polyCursor = pc
+    end
+end
+
+local function emitRunPolys(rStart, rEnd, hasFade)
+    local devA, stepA = segBuf.dev, segBuf.steps
+    for k = rStart, rEnd - 1 do
+        local i2 = k + 1
+        local dMid = (runD[k] + runD[i2]) * 0.5
+        local minDist2 = (dMid > 60.0 and devA[k] < 0.5) and 4.0 or 1.44
+        if stepA[k] == 1 then
+            emitSingleSeg(k, rEnd, dMid, minDist2, hasFade)
+        else
+            emitBezierSubsteps(k, minDist2, i2 == rEnd, hasFade)
+        end
+    end
+end
+
 -- Subdivides projected runs [1..runCount] into flat dense Bezier polylines in polyX..polyNy.
 local function buildDensePolysFromRuns(rc, occIntervals, occCount, occFade, ghostMult, hasNear, nearLo, nearHi)
-    fadeIntervals = occIntervals
-    fadeOccCount = occCount
-    fadeOccFade = occFade
-    fadeGhostMult = ghostMult
-    fadeHasNear = hasNear
-    fadeNearLo = nearLo
-    fadeNearHi = nearHi
+    fadeState.occCount = occCount
+    fadeState.occFade = occFade
+    fadeState.invOccFade = (occFade > 0.01) and (1.0 / occFade) or 0.0
+    fadeState.ghostMult = ghostMult
+    fadeState.hasNear = hasNear
+    fadeState.nearLo = nearLo
+    fadeState.nearHi = nearHi
+    fadeState.invNearSpan = (nearHi > nearLo) and (1.0 / (nearHi - nearLo)) or 0.0
+    if occCount > 0 and occIntervals then
+        for k = 1, occCount do
+            local iv = occIntervals[k]
+            occIvA[k] = iv[1]
+            occIvB[k] = iv[2]
+        end
+    end
 
     local polyCount = 0
-    local pCursor = 0
+    polyCursor = 0
     local hasFade = (occCount > 0) or hasNear
 
     for r = 1, rc do
@@ -808,14 +1170,14 @@ local function buildDensePolysFromRuns(rc, occIntervals, occCount, occFade, ghos
         local rEnd = runEnds[r]
         local m = rEnd - rStart + 1
         if m >= 2 then
-            local pStart = pCursor + 1
-            pCursor = pStart
+            local pStart = polyCursor + 1
+            polyCursor = pStart
             local m0 = hasFade and evalVertexFade(runS[rStart], runDh[rStart]) or 1.0
-            polyX[pCursor]  = runX[rStart]
-            polyY[pCursor]  = runY[rStart]
-            polyD[pCursor]  = runD[rStart]
-            polyA[pCursor]  = runA[rStart] * m0
-            polyPb[pCursor] = runPb[rStart]
+            polyX[pStart]  = runX[rStart]
+            polyY[pStart]  = runY[rStart]
+            polyD[pStart]  = runD[rStart]
+            polyA[pStart]  = runA[rStart] * m0
+            polyPb[pStart] = runPb[rStart]
 
             if m == 2 then
                 local i1, i2 = rStart, rStart + 1
@@ -826,172 +1188,35 @@ local function buildDensePolysFromRuns(rc, occIntervals, occCount, occFade, ghos
                 end
                 local x1, y1, d1, a1, pb1, s1, dh1 = runX[i1], runY[i1], runD[i1], runA[i1], runPb[i1], runS[i1], runDh[i1]
                 local x2, y2, d2, a2, pb2, s2, dh2 = runX[i2], runY[i2], runD[i2], runA[i2], runPb[i2], runS[i2], runDh[i2]
+                local pc = polyCursor
                 for step = 1, steps do
                     local t = step / steps
                     local sVal = (s1 and s2) and (s1 + (s2 - s1) * t) or nil
                     local dhVal = (dh1 and dh2) and (dh1 + (dh2 - dh1) * t) or nil
                     local mk = hasFade and evalVertexFade(sVal, dhVal) or 1.0
-                    pCursor = pCursor + 1
-                    polyX[pCursor]  = x1 + (x2 - x1) * t
-                    polyY[pCursor]  = y1 + (y2 - y1) * t
-                    polyD[pCursor]  = d1 + (d2 - d1) * t
-                    polyA[pCursor]  = (a1 + (a2 - a1) * t) * mk
-                    polyPb[pCursor] = pb1 + (pb2 - pb1) * t
+                    pc = pc + 1
+                    polyX[pc]  = x1 + (x2 - x1) * t
+                    polyY[pc]  = y1 + (y2 - y1) * t
+                    polyD[pc]  = d1 + (d2 - d1) * t
+                    polyA[pc]  = (a1 + (a2 - a1) * t) * mk
+                    polyPb[pc] = pb1 + (pb2 - pb1) * t
                 end
+                polyCursor = pc
             else
-                local prevFade = m0
-                for k = rStart, rEnd - 1 do
-                    local i0 = (k > rStart) and (k - 1) or rStart
-                    local i1 = k
-                    local i2 = k + 1
-                    local i3 = (k + 2 <= rEnd) and (k + 2) or rEnd
-
-                    local x1, y1 = runX[i1], runY[i1]
-                    local x2, y2 = runX[i2], runY[i2]
-                    local segDx, segDy = x2 - x1, y2 - y1
-                    local segLen = math_sqrt(segDx * segDx + segDy * segDy)
-
-                    local h1x = (x2 - runX[i0]) * (1.0 / 6.0)
-                    local h1y = (y2 - runY[i0]) * (1.0 / 6.0)
-                    local h2x = (runX[i3] - x1) * (1.0 / 6.0)
-                    local h2y = (runY[i3] - y1) * (1.0 / 6.0)
-                    local maxH = segLen * 0.45
-                    local l1 = math_sqrt(h1x * h1x + h1y * h1y)
-                    if l1 > maxH and l1 > 1e-4 then
-                        local sc = maxH / l1
-                        h1x, h1y = h1x * sc, h1y * sc
-                    end
-                    local l2 = math_sqrt(h2x * h2x + h2y * h2y)
-                    if l2 > maxH and l2 > 1e-4 then
-                        local sc = maxH / l2
-                        h2x, h2y = h2x * sc, h2y * sc
-                    end
-                    local c1x, c1y = x1 + h1x, y1 + h1y
-                    local c2x, c2y = x2 - h2x, y2 - h2y
-
-                    local maxDev = 0.0
-                    local steps = 1
-                    if segLen > 2.0 then
-                        local ux, uy = segDx / segLen, segDy / segLen
-                        local dev1 = math_abs((c1x - x1) * (-uy) + (c1y - y1) * ux)
-                        local dev2 = math_abs((c2x - x1) * (-uy) + (c2y - y1) * ux)
-                        maxDev = dev1 > dev2 and dev1 or dev2
-                        if maxDev < 0.20 then
-                            steps = 1
-                        elseif maxDev < 0.85 then
-                            steps = 4
-                        elseif maxDev < 2.2 then
-                            steps = 6
-                        else
-                            steps = 8
-                        end
-                    end
-
-                    local s1, s2 = runS[i1], runS[i2]
-                    local dh1, dh2 = runDh[i1], runDh[i2]
-                    local a1, a2 = runA[i1], runA[i2]
-                    local pb1, pb2 = runPb[i1], runPb[i2]
-
-                    if steps == 1 and (math_abs(a1 - a2) > 0.08 or math_abs(pb1 - pb2) > 0.08) then
-                        steps = 2
-                    end
-
-                    if hasFade then
-                        local m2 = evalVertexFade(s2, dh2)
-                        if steps < 8 then
-                            local sMid = (s1 and s2) and ((s1 + s2) * 0.5) or nil
-                            local dhMid = (dh1 and dh2) and ((dh1 + dh2) * 0.5) or nil
-                            local mM = evalVertexFade(sMid, dhMid)
-                            if math_abs(prevFade - m2) > 0.02 or math_abs(prevFade - mM) > 0.02 or math_abs(m2 - mM) > 0.02 then
-                                local fadeSteps = math_floor(segLen * 0.34 + 0.5)
-                                if fadeSteps < 2 then fadeSteps = 2 elseif fadeSteps > 8 then fadeSteps = 8 end
-                                if fadeSteps > steps then steps = fadeSteps end
-                            end
-                        end
-                        prevFade = m2
-                    end
-
-                    local d1, d2 = runD[i1], runD[i2]
-                    local dMid = (d1 + d2) * 0.5
-                    local minDist2 = (dMid > 60.0 and maxDev < 0.5) and 4.0 or 1.44
-                    local isLastSeg = (k == rEnd - 1)
-
-                    if steps == 1 then
-                        local a2F = a2 * prevFade
-                        local isCollin = false
-                        if segLen > 2.0 and maxDev < 0.05
-                            and math_abs(a2F - polyA[pCursor]) < 0.04
-                            and math_abs(pb2 - polyPb[pCursor]) < 0.04 then
-                            local ax, ay = x2 - polyX[pCursor], y2 - polyY[pCursor]
-                            local bx, by = runX[i3] - x2, runY[i3] - y2
-                            local la2, lb2 = ax * ax + ay * ay, bx * bx + by * by
-                            if la2 > 1e-4 and lb2 > 1e-4 then
-                                local dot = ax * bx + ay * by
-                                isCollin = (dot > 0.0) and (dot * dot >= 0.997 * la2 * lb2)
-                            end
-                        end
-                        if isCollin then
-                            if dMid > 100.0 then
-                                minDist2 = 36.0
-                            elseif dMid > 55.0 then
-                                minDist2 = 20.25
-                            elseif dMid > 20.0 then
-                                minDist2 = 9.0
-                            else
-                                minDist2 = 2.25
-                            end
-                        end
-                        local ddx = x2 - polyX[pCursor]
-                        local ddy = y2 - polyY[pCursor]
-                        if (ddx * ddx + ddy * ddy) >= minDist2 or isLastSeg then
-                            pCursor = pCursor + 1
-                            polyX[pCursor]  = x2
-                            polyY[pCursor]  = y2
-                            polyD[pCursor]  = d2
-                            polyA[pCursor]  = a2F
-                            polyPb[pCursor] = pb2
-                        end
-                    else
-                        local invSteps = 1.0 / steps
-                        for step = 1, steps do
-                            local t = step * invSteps
-                            local mt = 1.0 - t
-                            local mt2 = mt * mt
-                            local t2 = t * t
-                            local nx = mt2 * mt * x1 + 3.0 * mt2 * t * c1x + 3.0 * mt * t2 * c2x + t2 * t * x2
-                            local ny = mt2 * mt * y1 + 3.0 * mt2 * t * c1y + 3.0 * mt * t2 * c2y + t2 * t * y2
-                            local ddx = nx - polyX[pCursor]
-                            local ddy = ny - polyY[pCursor]
-                            if (ddx * ddx + ddy * ddy) >= minDist2 or (isLastSeg and step == steps) then
-                                local mk = 1.0
-                                if hasFade then
-                                    if step == steps then
-                                        mk = prevFade
-                                    else
-                                        local sVal = (s1 and s2) and (s1 + (s2 - s1) * t) or nil
-                                        local dhVal = (dh1 and dh2) and (dh1 + (dh2 - dh1) * t) or nil
-                                        mk = evalVertexFade(sVal, dhVal)
-                                    end
-                                end
-                                pCursor = pCursor + 1
-                                polyX[pCursor]  = nx
-                                polyY[pCursor]  = ny
-                                polyD[pCursor]  = d1 + (d2 - d1) * t
-                                polyA[pCursor]  = (a1 + (a2 - a1) * t) * mk
-                                polyPb[pCursor] = pb1 + (pb2 - pb1) * t
-                            end
-                        end
-                    end
+                computeRunBezier(rStart, rEnd)
+                if hasFade then
+                    applyRunFadeSteps(rStart, rEnd)
                 end
+                emitRunPolys(rStart, rEnd, hasFade)
             end
 
-            if (pCursor - pStart + 1) >= 2 then
-                computePolyNormals(pStart, pCursor)
+            if (polyCursor - pStart + 1) >= 2 then
+                computePolyNormals(pStart, polyCursor)
                 polyCount = polyCount + 1
                 polyStarts[polyCount] = pStart
-                polyEnds[polyCount] = pCursor
+                polyEnds[polyCount] = polyCursor
             else
-                pCursor = pStart - 1
+                polyCursor = pStart - 1
             end
         end
     end
@@ -1004,11 +1229,12 @@ local function segIntersect2D(ax, ay, bx, by, cx, cy, dx, dy)
     local r2x, r2y = dx - cx, dy - cy
     local denom = r1x * r2y - r1y * r2x
     if math_abs(denom) < 1e-5 then return nil end
+    local invD = 1.0 / denom
     local qpx, qpy = cx - ax, cy - ay
-    local t = (qpx * r2y - qpy * r2x) / denom
-    local u = (qpx * r1y - qpy * r1x) / denom
-    if t >= -0.05 and t <= 1.05 and u >= -0.05 and u <= 1.05 then
-        if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
+    local t = (qpx * r2y - qpy * r2x) * invD
+    local u = (qpx * r1y - qpy * r1x) * invD
+    if math_max(math_abs(t - 0.5), math_abs(u - 0.5)) <= 0.55 then
+        t = math_min(1.0, math_max(0.0, t))
         return ax + r1x * t, ay + r1y * t
     end
     return nil
@@ -1420,6 +1646,138 @@ local function resolveNearParams(ignoreNear, effOffset, nf)
     return true, effOffset, effOffset + ramp
 end
 
+-- Module-level sample-mask evaluation context and lean per-layer loops (isolates
+-- evalPulseScalar / smoothstep side exits from Render.drawSplineBeam's 100+ locals).
+local maskCtx = {
+    sdh = preallocArray(512),
+    needSdh = false,
+    useSmoothOcc = true,
+    activeOcc = nil,
+    ghostMult = 0.0,
+    zOffset = 0.0,
+    refX = 0.0, refY = 0.0,
+    wipeDir = 0, wipeLo = 0.0, wipeFront = 0.0,
+    masterOp = 1.0,
+    steadyKind = nil, steadyMaskFn = nil,
+    stBackFade = 0.0, stEndFade = 0.0, stEndCap = 0.0,
+    pulseKind = nil, pBackFade = 3.0,
+    hasWorldPulse = false,
+    wantSteady = false, wantPulse = false,
+    stH = 0.0, stBand = 0.0, steadyFn = nil,
+    hasNear = false, nearLo = 0.0, nearHi = 0.0,
+    pD = 1.2, pRamp = 0.0, pulseFn = nil,
+}
+
+local function fillSampleBase(samples, n)
+    local mc = maskCtx
+    local useSmoothOcc = mc.useSmoothOcc
+    local activeOcc = mc.activeOcc
+    local ghostMult = mc.ghostMult
+    local zOffset = mc.zOffset
+    local wipeDir = mc.wipeDir
+    local wipeLo, wipeFront = mc.wipeLo, mc.wipeFront
+    local needSdh = mc.needSdh
+    local refX, refY = mc.refX, mc.refY
+    local sdhArr = mc.sdh
+    for i = 1, n do
+        local s = samples[i]
+        local occ = useSmoothOcc and 1.0 or ((activeOcc and activeOcc[i]) and ghostMult or 1.0)
+        if wipeDir ~= 0 then
+            local w = smoothstep(wipeLo, wipeFront, s.s)
+            if wipeDir > 0 then w = 1.0 - w end
+            occ = occ * w
+        end
+        local cz = s.z + zOffset
+        sCx[i] = s.x
+        sCy[i] = s.y
+        sCz[i] = cz
+        sSampleOcc[i] = occ
+        if needSdh then
+            local sdx, sdy = s.x - refX, s.y - refY
+            if curRefZ then
+                local sdz = cz - curRefZ
+                sdhArr[i] = math_sqrt(sdx * sdx + sdy * sdy + sdz * sdz)
+            else
+                sdhArr[i] = math_sqrt(sdx * sdx + sdy * sdy)
+            end
+        end
+    end
+end
+
+local function evalLayerMaskSamples(samples, n, outSmRaw, outA, outPb)
+    local mc = maskCtx
+    local sdhArr = mc.sdh
+    local applyNear = mc.hasWorldPulse and mc.hasNear and mc.needSdh
+    local anyVis = false
+    for i = 1, n do
+        local s = samples[i]
+        local sv = s.s
+        local smRaw = 0.0
+        if mc.wantSteady then
+            if mc.steadyKind == "steady_layers" then
+                smRaw = evalSteadyScalar(sv, mc.stH, mc.stBand, mc.stEndCap, mc.stEndFade, mc.stBackFade)
+            elseif mc.steadyKind == "turn" then
+                smRaw = evalTurnScalar(sv, mc.steadyMaskFn)
+            elseif mc.steadyFn then
+                smRaw = mc.steadyFn(s)
+            end
+        end
+        outSmRaw[i] = smRaw
+        local sm = smRaw
+        if applyNear and sm > 0.0 then
+            sm = sm * smoothstep(mc.nearLo, mc.nearHi, sdhArr[i])
+        end
+        local pm, pmEnv = 0.0, 0.0
+        if mc.wantPulse then
+            if mc.pulseKind == "pulse_layers" then
+                pm, pmEnv = evalPulseScalar(sv, s.arc, mc.pD, mc.pRamp, false, mc.pBackFade)
+            elseif mc.pulseFn then
+                pm = mc.pulseFn(s)
+                pmEnv = pm
+            end
+        end
+        local a, pb = evalLayerAlpha(sm, pm, pmEnv, sSampleOcc[i], mc.masterOp)
+        outA[i] = a
+        outPb[i] = pb
+        if a > 0.0 then anyVis = true end
+    end
+    return anyVis
+end
+
+local function copyCenterMaskToShell(n)
+    local anyShell = false
+    for i = 1, n do
+        local a = sCoreA[i]
+        sShellSmRaw[i] = sCoreSmRaw[i]
+        sShellA[i] = a
+        sShellPb[i] = sCorePb[i]
+        if a > 0.0 then anyShell = true end
+    end
+    return anyShell
+end
+
+local function buildRibbonSides(samples, n, occEdges, sRibR, pRibR)
+    local radSpan = pRibR - sRibR
+    for i = 1, n do
+        local ra = sRibA[i]
+        local onOccEdge = occEdges ~= nil and (occEdges[i] ~= nil or occEdges[i - 1] ~= nil)
+        if ra > 0.0 or onOccEdge then
+            local s = samples[i]
+            local rx, ry = sideVector(samples, n, i)
+            local rad = sRibR + radSpan * sRibPb[i]
+            sLx[i] = s.x - rx * rad
+            sLy[i] = s.y - ry * rad
+            sRx[i] = s.x + rx * rad
+            sRy[i] = s.y + ry * rad
+            sRibNx[i] = rx
+            sRibNy[i] = ry
+        else
+            sLx[i] = nil
+            sRx[i] = nil
+        end
+    end
+end
+
 -- Draws Core (center line), Shell (concentric glow strips), and Ribbon (twin outer rails),
 -- blending per-sample between steady-state and pulse masks.
 function Render.drawSplineBeam(list, view, samples, opts)
@@ -1595,149 +1953,80 @@ function Render.drawSplineBeam(list, view, samples, opts)
     local wipeDir    = opts.wipeDir or 0
     local wipeFront  = opts.wipeFront or 0.0
     local wipeLo     = wipeFront - math_max(0.5, opts.wipeBand or 24.0)
-    local dev        = Perf.dev
+    local dev = Perf.dev
     if dev then dev.scopeBegin(dev.SLOT.beam_mask) end
 
-    for i = 1, n do
-        local s = samples[i]
-        local sv = s.s
-        local arc = s.arc
-        local occ = useSmoothOcc and 1.0 or ((activeOcc and activeOcc[i]) and ghostMult or 1.0)
-        if wipeDir ~= 0 then
-            local w = smoothstep(wipeLo, wipeFront, sv)
-            if wipeDir > 0 then w = 1.0 - w end
-            occ = occ * w
-        end
-        local onOccEdge = occEdges ~= nil and (occEdges[i] ~= nil or occEdges[i - 1] ~= nil)
-        local cz = s.z + zOffset
-        sCx[i] = s.x
-        sCy[i] = s.y
-        sCz[i] = cz
-        sSampleOcc[i] = occ
-        local sdh = nil
-        if needSdh then
-            local sdx, sdy = s.x - refX, s.y - refY
-            if curRefZ then
-                local sdz = cz - curRefZ
-                sdh = math_sqrt(sdx * sdx + sdy * sdy + sdz * sdz)
-            else
-                sdh = math_sqrt(sdx * sdx + sdy * sdy)
-            end
-        end
+    local mc = maskCtx
+    mc.needSdh = needSdh
+    mc.useSmoothOcc = useSmoothOcc
+    mc.activeOcc = activeOcc
+    mc.ghostMult = ghostMult
+    mc.zOffset = zOffset
+    mc.refX = refX
+    mc.refY = refY
+    mc.wipeDir = wipeDir
+    mc.wipeLo = wipeLo
+    mc.wipeFront = wipeFront
+    mc.masterOp = masterOp
+    mc.steadyKind = steadyKind
+    mc.steadyMaskFn = steadyMaskFn
+    mc.stBackFade = stBackFade
+    mc.stEndFade = stEndFade
+    mc.stEndCap = stEndCap
+    mc.pulseKind = pulseKind
+    mc.pBackFade = pBackFade
+    mc.hasWorldPulse = hasWorldPulse
 
-        local ca, cpb = 0.0, 0.0
-        local smCRaw = 0.0
-        if wantCore then
-            if wantCoreSteady then
-                if steadyKind == "steady_layers" then
-                    smCRaw = evalSteadyScalar(sv, stCoreH, stCoreBand, stEndCap, stEndFade, stBackFade)
-                elseif steadyKind == "turn" then
-                    smCRaw = evalTurnScalar(sv, steadyMaskFn)
-                elseif coreSteadyFn then
-                    smCRaw = coreSteadyFn(s)
-                end
-            end
-            sCoreSmRaw[i] = smCRaw
-            local smC = smCRaw
-            if hasWorldPulse and hasCoreNear and sdh and smC > 0.0 then
-                smC = smC * smoothstep(coreNearLo, coreNearHi, sdh)
-            end
-            local pmC, pmCEnv = 0.0, 0.0
-            if wantCorePulse then
-                if pulseKind == "pulse_layers" then
-                    pmC, pmCEnv = evalPulseScalar(sv, arc, pDCore, pRampCore, false, pBackFade)
-                elseif corePulseFn then
-                    pmC = corePulseFn(s)
-                    pmCEnv = pmC
-                end
-            end
-            ca, cpb = evalLayerAlpha(smC, pmC, pmCEnv, occ, masterOp)
-            sCoreA[i] = ca
-            sCorePb[i] = cpb
-            if ca > 0.0 then anyCore = true end
-        end
+    fillSampleBase(samples, n)
 
-        if wantShell then
-            local sa, spb
-            if sameCenterMask then
-                sa, spb = ca, cpb
-                sShellSmRaw[i] = smCRaw
-            else
-                local smSRaw = 0.0
-                if wantShellSteady then
-                    if steadyKind == "steady_layers" then
-                        smSRaw = evalSteadyScalar(sv, stShellH, stShellBand, stEndCap, stEndFade, stBackFade)
-                    elseif steadyKind == "turn" then
-                        smSRaw = evalTurnScalar(sv, steadyMaskFn)
-                    elseif shellSteadyFn then
-                        smSRaw = shellSteadyFn(s)
-                    end
-                end
-                sShellSmRaw[i] = smSRaw
-                local smS = smSRaw
-                if hasWorldPulse and hasShellNear and sdh and smS > 0.0 then
-                    smS = smS * smoothstep(shellNearLo, shellNearHi, sdh)
-                end
-                local pmS, pmSEnv = 0.0, 0.0
-                if wantShellPulse then
-                    if pulseKind == "pulse_layers" then
-                        pmS, pmSEnv = evalPulseScalar(sv, arc, pDShell, pRampShell, false, pBackFade)
-                    elseif shellPulseFn then
-                        pmS = shellPulseFn(s)
-                        pmSEnv = pmS
-                    end
-                end
-                sa, spb = evalLayerAlpha(smS, pmS, pmSEnv, occ, masterOp)
-            end
-            sShellA[i] = sa
-            sShellPb[i] = spb
-            if sa > 0.0 then anyShell = true end
-        end
+    if wantCore then
+        mc.wantSteady = wantCoreSteady
+        mc.wantPulse = wantCorePulse
+        mc.stH = stCoreH
+        mc.stBand = stCoreBand
+        mc.steadyFn = coreSteadyFn
+        mc.hasNear = hasCoreNear
+        mc.nearLo = coreNearLo
+        mc.nearHi = coreNearHi
+        mc.pD = pDCore
+        mc.pRamp = pRampCore
+        mc.pulseFn = corePulseFn
+        anyCore = evalLayerMaskSamples(samples, n, sCoreSmRaw, sCoreA, sCorePb)
+    end
 
-        if wantRibbon then
-            local smRRaw = 0.0
-            if wantRibbonSteady then
-                if steadyKind == "steady_layers" then
-                    smRRaw = evalSteadyScalar(sv, stRibH, stRibBand, stEndCap, stEndFade, stBackFade)
-                elseif steadyKind == "turn" then
-                    smRRaw = evalTurnScalar(sv, steadyMaskFn)
-                elseif ribSteadyFn then
-                    smRRaw = ribSteadyFn(s)
-                end
-            end
-            sRibSmRaw[i] = smRRaw
-            sRibOcc[i] = occ
-            local smR = smRRaw
-            if hasWorldPulse and hasRibNear and sdh and smR > 0.0 then
-                smR = smR * smoothstep(ribNearLo, ribNearHi, sdh)
-            end
-            local pmR, pmREnv = 0.0, 0.0
-            if wantRibbonPulse then
-                if pulseKind == "pulse_layers" then
-                    pmR, pmREnv = evalPulseScalar(sv, arc, pDRib, pRampRib, false, pBackFade)
-                elseif ribPulseFn then
-                    pmR = ribPulseFn(s)
-                    pmREnv = pmR
-                end
-            end
-            local ra, rpb = evalLayerAlpha(smR, pmR, pmREnv, occ, masterOp)
-            sRibA[i] = ra
-            sRibPb[i] = rpb
-            if ra > 0.0 or onOccEdge then
-                if ra > 0.0 then anyRib = true end
-                local rx, ry = sideVector(samples, n, i)
-                local rad = sRibR + (pRibR - sRibR) * rpb
-                sLx[i] = s.x - rx * rad
-                sLy[i] = s.y - ry * rad
-                sRx[i] = s.x + rx * rad
-                sRy[i] = s.y + ry * rad
-                sRibNx[i] = rx
-                sRibNy[i] = ry
-            else
-                sLx[i] = nil
-                sRx[i] = nil
-            end
+    if wantShell then
+        if sameCenterMask then
+            anyShell = copyCenterMaskToShell(n)
+        else
+            mc.wantSteady = wantShellSteady
+            mc.wantPulse = wantShellPulse
+            mc.stH = stShellH
+            mc.stBand = stShellBand
+            mc.steadyFn = shellSteadyFn
+            mc.hasNear = hasShellNear
+            mc.nearLo = shellNearLo
+            mc.nearHi = shellNearHi
+            mc.pD = pDShell
+            mc.pRamp = pRampShell
+            mc.pulseFn = shellPulseFn
+            anyShell = evalLayerMaskSamples(samples, n, sShellSmRaw, sShellA, sShellPb)
         end
+    end
+
+    if wantRibbon then
+        mc.wantSteady = wantRibbonSteady
+        mc.wantPulse = wantRibbonPulse
+        mc.stH = stRibH
+        mc.stBand = stRibBand
+        mc.steadyFn = ribSteadyFn
+        mc.hasNear = hasRibNear
+        mc.nearLo = ribNearLo
+        mc.nearHi = ribNearHi
+        mc.pD = pDRib
+        mc.pRamp = pRampRib
+        mc.pulseFn = ribPulseFn
+        anyRib = evalLayerMaskSamples(samples, n, sRibSmRaw, sRibA, sRibPb)
+        buildRibbonSides(samples, n, occEdges, sRibR, pRibR)
     end
 
     if dev then dev.scopeEnd(dev.SLOT.beam_mask) end
@@ -1781,6 +2070,7 @@ function Render.drawSplineBeam(list, view, samples, opts)
         ribHasNear, ribLo, ribHi = hasRibNear, ribNearLo, ribNearHi
     end
 
+    cacheViewProj(view, refX, refY)
     nsZOff = zOffset
     nsMasterOp = masterOp
     nsBackFade = pBackFade

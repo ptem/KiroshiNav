@@ -3,6 +3,12 @@ local World = require("world")
 local Render = require("render")
 local Perf = require("perf")
 
+local math_sqrt = math.sqrt
+local math_min = math.min
+local math_max = math.max
+local math_abs = math.abs
+local math_floor = math.floor
+
 local Callouts = {}
 
 local clamp = Render.clamp
@@ -290,10 +296,17 @@ local function buildPortalChevronPoly(centerV, scale)
     }
 end
 
-local fillXsScratch = {}
-local miterInX, miterInY, miterOutX, miterOutY = {}, {}, {}, {}
-local aaEY0, aaEY1, aaEX0, aaEDxDy, aaEAbs, aaEMinX, aaEMaxX = {}, {}, {}, {}, {}, {}, {}
-local aaIx, aaIl, aaIr = {}, {}, {}
+local function preallocArray(n)
+    local t = {}
+    for i = 1, n do t[i] = 0.0 end
+    return t
+end
+
+local fillXsScratch = preallocArray(64)
+local miterInX, miterInY, miterOutX, miterOutY = preallocArray(64), preallocArray(64), preallocArray(64), preallocArray(64)
+local aaEY0, aaEY1, aaEX0, aaEDxDy = preallocArray(64), preallocArray(64), preallocArray(64), preallocArray(64)
+local aaEAbs, aaEMinX, aaEMaxX = preallocArray(64), preallocArray(64), preallocArray(64)
+local aaIx, aaIl, aaIr = preallocArray(64), preallocArray(64), preallocArray(64)
 
 -- Preserves RGB at alpha == 0 so bilinear gradients fade in alpha instead of toward black.
 local function abgrKeepRgb(rgb, alpha01)
@@ -546,6 +559,52 @@ local function signedArea2D(sPts)
     return area * 0.5
 end
 
+local function computeClosedMiter(sPts, m, outW, inW, nSign)
+    for i = 1, m do
+        local curr = sPts[i]
+        local bx, by, effOut, effIn
+        do
+            local prev = sPts[((i - 2) % m) + 1]
+            local nxt  = sPts[(i % m) + 1]
+
+            local e1x, e1y = curr.x - prev.x, curr.y - prev.y
+            local l1 = math_sqrt(e1x * e1x + e1y * e1y)
+            local e2x, e2y = nxt.x - curr.x, nxt.y - curr.y
+            local l2 = math_sqrt(e2x * e2x + e2y * e2y)
+
+            if l1 > 1e-4 then e1x, e1y = e1x / l1, e1y / l1 else e1x, e1y = 1.0, 0.0 end
+            if l2 > 1e-4 then e2x, e2y = e2x / l2, e2y / l2 else e2x, e2y = e1x, e1y end
+
+            local n1x, n1y = e1y * nSign, -e1x * nSign
+            bx, by = n1x + e2y * nSign, n1y - e2x * nSign
+            local bl = math_sqrt(bx * bx + by * by)
+            local scale = 1.0
+            if bl > 1e-4 then
+                bx, by = bx / bl, by / bl
+                local denom = bx * n1x + by * n1y
+                scale = (denom > 0.35) and math_min(1.0 / denom, 1.95) or 1.35
+            else
+                bx, by = n1x, n1y
+            end
+
+            local maxSafeBend = math_max(0.45, math_min(l1, l2) * 0.45)
+            local turnCross = (e1x * e2y - e1y * e2x) * nSign
+            effOut = outW * scale
+            effIn  = inW * scale
+            if turnCross < -0.02 then
+                effOut = math_min(effOut, maxSafeBend)
+            elseif turnCross > 0.02 then
+                effIn = math_min(effIn, maxSafeBend)
+            end
+        end
+
+        miterOutX[i] = curr.x + bx * effOut
+        miterOutY[i] = curr.y + by * effOut
+        miterInX[i]  = curr.x - bx * effIn
+        miterInY[i]  = curr.y - by * effIn
+    end
+end
+
 -- Clamped-miter closed polygon stroke; outwardOnly = true avoids bowtie folds on concave elbows.
 -- Optional maxEdges limits emitted edge quads to the first N edges while preserving full-polygon miters.
 local function strokeClosedPolyMitered(list, sPts, col, width, outwardOnly, maxEdges)
@@ -557,54 +616,7 @@ local function strokeClosedPolyMitered(list, sPts, col, width, outwardOnly, maxE
     local outW = outwardOnly and width or (width * 0.5)
     local inW  = outwardOnly and 0.0   or (width * 0.5)
     local nSign = (signedArea2D(sPts) >= 0.0) and 1.0 or -1.0
-
-    for i = 1, m do
-        local prev = sPts[((i - 2) % m) + 1]
-        local curr = sPts[i]
-        local nxt  = sPts[(i % m) + 1]
-
-        local e1x, e1y = curr.x - prev.x, curr.y - prev.y
-        local l1 = math.sqrt(e1x * e1x + e1y * e1y)
-        local e2x, e2y = nxt.x - curr.x, nxt.y - curr.y
-        local l2 = math.sqrt(e2x * e2x + e2y * e2y)
-
-        if l1 > 1e-4 then e1x, e1y = e1x / l1, e1y / l1 else e1x, e1y = 1.0, 0.0 end
-        if l2 > 1e-4 then e2x, e2y = e2x / l2, e2y / l2 else e2x, e2y = e1x, e1y end
-
-        local n1x, n1y = e1y * nSign, -e1x * nSign
-        local n2x, n2y = e2y * nSign, -e2x * nSign
-        local bx, by = n1x + n2x, n1y + n2y
-        local bl = math.sqrt(bx * bx + by * by)
-        local scale = 1.0
-        if bl > 1e-4 then
-            bx, by = bx / bl, by / bl
-            local denom = bx * n1x + by * n1y
-            if denom > 0.35 then
-                scale = math.min(1.0 / denom, 1.95)
-            else
-                scale = 1.35
-            end
-        else
-            bx, by = n1x, n1y
-        end
-
-        local minEdge = math.min(l1, l2)
-        local turnCross = (e1x * e2y - e1y * e2x) * nSign
-        local maxSafeBend = math.max(0.45, minEdge * 0.45)
-
-        local effOut = outW * scale
-        local effIn  = inW * scale
-        if turnCross < -0.02 then
-            effOut = math.min(effOut, maxSafeBend)
-        elseif turnCross > 0.02 then
-            effIn = math.min(effIn, maxSafeBend)
-        end
-
-        miterOutX[i] = curr.x + bx * effOut
-        miterOutY[i] = curr.y + by * effOut
-        miterInX[i]  = curr.x - bx * effIn
-        miterInY[i]  = curr.y - by * effIn
-    end
+    computeClosedMiter(sPts, m, outW, inW, nSign)
 
     local emitCount = (maxEdges and maxEdges < m) and maxEdges or m
     for i = 1, emitCount do
@@ -718,49 +730,76 @@ local function projectChevPt(view, x, y, z)
     return World.project(view, chevProjPt)
 end
 
+-- Projects all 6 chevron vertices directly into chevPoly[1..6] with minimal live registers
+-- (avoids 32 live FP locals across World.project side exits). Returns dFT or nil if clipped.
+local function projectGroundChevronPoly(view, geom)
+    local pose = geom.pose
+    local px, py = pose.x, pose.y
+    local tx, ty = pose.tx, pose.ty
+    local tz = pose.tz or 0.0
+    local halfW = geom.halfW
+    local sweepBack = geom.sweepBack
+    local bandDepth = geom.bandDepth
+    local baseZ = pose.z + geom.zLift
+    local anyOn = false
+
+    local dFT
+    do
+        local dFront = bandDepth * 0.55
+        local x, y, d, ok = projectChevPt(view, px + tx * dFront, py + ty * dFront, baseZ + tz * dFront)
+        if not x then return nil end
+        chevPoly[2].x, chevPoly[2].y = x, y
+        dFT = d
+        anyOn = anyOn or ok
+    end
+    do
+        local dBack = -bandDepth * 0.45
+        local x, y, _, ok = projectChevPt(view, px + tx * dBack, py + ty * dBack, baseZ + tz * dBack)
+        if not x then return nil end
+        chevPoly[5].x, chevPoly[5].y = x, y
+        anyOn = anyOn or ok
+    end
+    local rx, ry = ty * halfW, -tx * halfW
+    do
+        local dWFront = -sweepBack + bandDepth * 0.55
+        local wfx, wfy, wfz = px + tx * dWFront, py + ty * dWFront, baseZ + tz * dWFront
+        local x, y, _, ok = projectChevPt(view, wfx - rx, wfy - ry, wfz)
+        if not x then return nil end
+        chevPoly[1].x, chevPoly[1].y = x, y
+        anyOn = anyOn or ok
+        x, y, _, ok = projectChevPt(view, wfx + rx, wfy + ry, wfz)
+        if not x then return nil end
+        chevPoly[3].x, chevPoly[3].y = x, y
+        anyOn = anyOn or ok
+    end
+    do
+        local dWBack = -sweepBack - bandDepth * 0.45
+        local wbx, wby, wbz = px + tx * dWBack, py + ty * dWBack, baseZ + tz * dWBack
+        local x, y, _, ok = projectChevPt(view, wbx - rx, wby - ry, wbz)
+        if not x then return nil end
+        chevPoly[6].x, chevPoly[6].y = x, y
+        anyOn = anyOn or ok
+        x, y, _, ok = projectChevPt(view, wbx + rx, wby + ry, wbz)
+        if not x then return nil end
+        chevPoly[4].x, chevPoly[4].y = x, y
+        anyOn = anyOn or ok
+    end
+    if not anyOn then return nil end
+    return dFT
+end
+
 -- Projects a rigid, slope-aligned ground chevron with mitered perimeter strokes so tight turns
 -- and spline boundaries never pinch wings, invert quads, or leave butt-joint corner seams.
 local function drawGroundChevron(list, view, geom, style)
     local alpha = style.alpha
     if alpha <= 0.015 then return end
 
-    local pose = geom.pose
-    if not pose then return end
+    if not geom.pose then return end
+    local dFT = projectGroundChevronPoly(view, geom)
+    if not dFT then return end
 
-    local halfW = geom.halfW
-    local sweepBack = geom.sweepBack
-    local bandDepth = geom.bandDepth
-    local zLift = geom.zLift
     local rgb = style.rgb
     local coreRgb = style.coreRgb
-
-    local tx, ty = pose.tx, pose.ty
-    local tz = pose.tz or 0.0
-    local rx, ry = ty * halfW, -tx * halfW
-    local dFront  =  bandDepth * 0.55
-    local dBack   = -bandDepth * 0.45
-    local dWFront = -sweepBack + dFront
-    local dWBack  = -sweepBack + dBack
-    local baseZ = pose.z + zLift
-
-    local xFT, yFT, dFT, okFT = projectChevPt(view, pose.x + tx * dFront,  pose.y + ty * dFront,  baseZ + tz * dFront)
-    local xBT, yBT, _,   okBT = projectChevPt(view, pose.x + tx * dBack,   pose.y + ty * dBack,   baseZ + tz * dBack)
-    local wfx, wfy, wfz = pose.x + tx * dWFront, pose.y + ty * dWFront, baseZ + tz * dWFront
-    local wbx, wby, wbz = pose.x + tx * dWBack,  pose.y + ty * dWBack,  baseZ + tz * dWBack
-    local xFL, yFL, _,   okFL = projectChevPt(view, wfx - rx, wfy - ry, wfz)
-    local xFR, yFR, _,   okFR = projectChevPt(view, wfx + rx, wfy + ry, wfz)
-    local xBL, yBL, _,   okBL = projectChevPt(view, wbx - rx, wby - ry, wbz)
-    local xBR, yBR, _,   okBR = projectChevPt(view, wbx + rx, wby + ry, wbz)
-
-    if not (xFT and xFL and xFR and xBT and xBL and xBR) then return end
-    if not (okFT or okFL or okFR or okBT or okBL or okBR) then return end
-
-    chevPoly[1].x, chevPoly[1].y = xFL, yFL
-    chevPoly[2].x, chevPoly[2].y = xFT, yFT
-    chevPoly[3].x, chevPoly[3].y = xFR, yFR
-    chevPoly[4].x, chevPoly[4].y = xBR, yBR
-    chevPoly[5].x, chevPoly[5].y = xBT, yBT
-    chevPoly[6].x, chevPoly[6].y = xBL, yBL
 
     local fillLum = style.fillLum == nil and 0.60 or style.fillLum
     if fillLum > 0.005 then
