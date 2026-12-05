@@ -2549,13 +2549,14 @@ do
             return { mask1 = 0, mask2 = m2 }
         end,
     }
-    local qfCounts = { all = 0, statAll = 0, statVeh = 0, ground = 0, vehOnly = 0, vd = 0, total = 0, badStaticOnly = 0, badDynamicOnly = 0, maxY = -1e9, minY = 1e9 }
+    local qfCounts = { all = 0, statAll = 0, statVeh = 0, ground = 0, statOnly = 0, terrOnly = 0, vehOnly = 0, vd = 0, total = 0, badStaticOnly = 0, badDynamicOnly = 0, maxY = -1e9, minY = 1e9 }
     local function resetQfCounts()
-        qfCounts.all, qfCounts.statAll, qfCounts.statVeh, qfCounts.ground, qfCounts.vehOnly, qfCounts.vd, qfCounts.total = 0, 0, 0, 0, 0, 0, 0
+        qfCounts.all, qfCounts.statAll, qfCounts.statVeh, qfCounts.ground, qfCounts.statOnly, qfCounts.terrOnly, qfCounts.vehOnly, qfCounts.vd, qfCounts.total = 0, 0, 0, 0, 0, 0, 0, 0, 0
         qfCounts.badStaticOnly, qfCounts.badDynamicOnly = 0, 0
         qfCounts.maxY, qfCounts.minY = -1e9, 1e9
     end
     local wallAtY = nil
+    local staticGroundZ = nil
     mockSpatialQueries.SyncRaycastByQueryFilter = function(_, from, to, filter, staticOnly, dynamicOnly)
         qfCounts.total = qfCounts.total + 1
         local m2 = filter and filter.mask2 or -1
@@ -2568,6 +2569,15 @@ do
             qfCounts.statVeh = qfCounts.statVeh + 1
         elseif m2 == 132 then -- Static(4)+Terrain(128)
             qfCounts.ground = qfCounts.ground + 1
+            if staticOnly ~= true then qfCounts.badStaticOnly = qfCounts.badStaticOnly + 1 end
+        elseif m2 == 4 then -- Static(4) only
+            qfCounts.statOnly = qfCounts.statOnly + 1
+            if staticOnly ~= true then qfCounts.badStaticOnly = qfCounts.badStaticOnly + 1 end
+            if staticGroundZ ~= nil and from.z > staticGroundZ and to.z < staticGroundZ then
+                return true, { position = { x = from.x, y = from.y, z = staticGroundZ }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        elseif m2 == 128 then -- Terrain(128) only
+            qfCounts.terrOnly = qfCounts.terrOnly + 1
             if staticOnly ~= true then qfCounts.badStaticOnly = qfCounts.badStaticOnly + 1 end
         elseif m2 == 88 then -- Vehicle(16)+Dynamic(8)+Destructible(64)
             qfCounts.vd = qfCounts.vd + 1
@@ -2613,12 +2623,19 @@ do
         and qfCounts.badStaticOnly == 0 and qfCounts.badDynamicOnly == 0,
         "1PP occlusionTargets='vehicles' must use staticOnly filterGround + dynamicOnly filterVehOnly")
 
-    -- Ground snap and LOS must route through filterGround (Static+Terrain) with staticOnly=true (excluding Destructible).
+    -- LOS uses filterGround (Static+Terrain), while snapGroundPoint queries Static(4) first (1 ray on city roads)
+    -- and falls back to Terrain(128) only on open-air Static miss (all staticOnly=true, excluding Destructible).
     resetQfCounts()
+    staticGroundZ = 0.0
     World.hasClearLOS({ x = 0.0, y = 0.0, z = 1.0 }, { x = 0.0, y = 10.0, z = 1.0 }, mockSpatialQueries)
+    local _, hitStat, _, fromTerrStat = World.snapGroundPoint(0.0, 5.0, 0.0, 0.0, 1.0, 1.2, mockSpatialQueries, 5.0)
+    assert(hitStat == true and fromTerrStat == false and qfCounts.ground == 1 and qfCounts.statOnly == 1 and qfCounts.terrOnly == 0 and qfCounts.badStaticOnly == 0,
+        string.format("loaded Static road must take 1 Static ray (ground=%d stat=%d terr=%d)", qfCounts.ground, qfCounts.statOnly, qfCounts.terrOnly))
+    staticGroundZ = nil
+    resetQfCounts()
     World.snapGroundPoint(0.0, 5.0, 0.0, 0.0, 1.0, 1.2, mockSpatialQueries, 5.0)
-    assert(qfCounts.ground >= 2 and qfCounts.ground == qfCounts.total and qfCounts.badStaticOnly == 0,
-        "hasClearLOS and snapGroundPoint must use filterGround (Static+Terrain) with staticOnly=true")
+    assert(qfCounts.statOnly == 1 and qfCounts.terrOnly == 1 and qfCounts.badStaticOnly == 0,
+        string.format("open-air Static miss must fall back to Terrain(128) (stat=%d terr=%d)", qfCounts.statOnly, qfCounts.terrOnly))
 
     -- 'static' target mode must use filterGround (Static+Terrain) with staticOnly=true and skip refreshNearOcclusion.
     local staticCfg = Config.deepCopy(occCfg)
@@ -2939,6 +2956,246 @@ do
     ImGui = origImGui
     print(string.format("[PASS] Beam & pulse render optimizations (Def=%d, WideGlow=%d, HeavyRails=%d, Shockwave=%d ops, curveErr=%.2fpx)",
         opsByProf["Default"], opsByProf["Wide Glow"], opsByProf["Heavy Rails"], opsByProf["Shockwave"], maxCurveErrPx))
+end
+
+-- 22. Underground pathing regressions: Static-first + upgradeable Terrain fallback, below-drop unblocked,
+--     under-slab pier deck re-entry, and refreshUnsnapped lookback across blocked obstacles.
+do
+    local origRay22 = mockSpatialQueries.SyncRaycastByCollisionGroup
+    local origQF22 = QueryFilter
+    local origSyncQF22 = mockSpatialQueries.SyncRaycastByQueryFilter
+
+    QueryFilter = {
+        ZERO = function() return { mask1 = 0, mask2 = 0 } end,
+        AddGroup = function(g)
+            local m2 = (g == "Static" and 4) or (g == "Dynamic" and 8) or (g == "Vehicle" and 16)
+                or (g == "Destructible" and 64) or (g == "Terrain" and 128) or 0
+            return { mask1 = 0, mask2 = m2 }
+        end,
+    }
+
+    -- 22a: Unstreamed Static intersection (y=110..135m) and late-streaming Static tile (y=155..175m) over Terrain(-0.5m),
+    --      plus pure Badlands Terrain stretch (y=195..220m) that must stop re-probing after Stage 1.
+    local staticStreamedA = false
+    local staticStreamedB = false
+    local raysStat, raysTerr = 0, 0
+    mockSpatialQueries.SyncRaycastByQueryFilter = function(_, from, to, filter)
+        local m2 = filter and filter.mask2 or 0
+        local isStatic = (m2 == 4 or m2 == 132)
+        local isTerrain = (m2 == 128 or m2 == 132)
+        local y = from.y
+        if isStatic then
+            raysStat = raysStat + 1
+            local hasStatic = (y < 110.0)
+                or (y >= 110.0 and y <= 135.0 and staticStreamedA)
+                or (y > 135.0 and y < 155.0)
+                or (y >= 155.0 and y <= 175.0 and staticStreamedB)
+                or (y > 175.0 and y < 195.0)
+            if hasStatic and from.z > 0.0 and to.z < 0.0 then
+                return true, { position = { x = from.x, y = y, z = 0.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        if isTerrain then
+            raysTerr = raysTerr + 1
+            local tz = -0.50
+            if from.z > tz and to.z < tz then
+                return true, { position = { x = from.x, y = y, z = tz }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+
+    mockQuestMappin.pos = { x = 0.0, y = 260.0, z = 0.0 }
+    mockMMCC.questPoints = makeLine(0.0, { 0, 60, 120, 180, 260 })
+    local r22a = Route.sync(cfg, { x = 0.0, y = 2.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(r22a and #r22a.samples > 180, "22a route build failed")
+    local terrFlagged = 0
+    for _, s in ipairs(r22a.samples) do
+        if s.y >= 112.0 and s.y <= 133.0 then
+            assert(s.terrainFallback == true and s.z < -0.35,
+                string.format("unstreamed intersection at y=%.1f must temporarily hold Terrain(-0.5m) with terrainFallback=true, got z=%.2f fb=%s",
+                    s.y, s.z, tostring(s.terrainFallback)))
+            terrFlagged = terrFlagged + 1
+        end
+    end
+    assert(terrFlagged >= 15, "expected intersection samples flagged terrainFallback")
+
+    -- Stream intersection A in and advance so y=110..135m enters <= 85m (Stage 0); must upgrade cleanly to z=0.0 with Static-only rays.
+    staticStreamedA = true
+    Route.updatePlayerProgress(r22a, { x = 0.0, y = 30.0, z = 0.0 })
+    Route.updatePlayerProgress(r22a, { x = 0.0, y = 55.0, z = 0.0 })
+    raysStat, raysTerr = 0, 0
+    local upA = 0
+    for _ = 1, 3 do
+        upA = upA + Route.refreshUnsnapped(r22a, true)
+    end
+    assert(upA >= 15 and raysStat >= 15, "Stage 0 refreshUnsnapped must upgrade streamed Static intersection")
+    for _, s in ipairs(r22a.samples) do
+        if s.y >= 110.0 and s.y <= 135.0 then
+            assert(math.abs(s.z) < 0.02 and s.terrainFallback == false,
+                string.format("upgraded intersection sample at y=%.1f must sit flat at z=0.0 without residual bend, got z=%.3f fb=%s",
+                    s.y, s.z, tostring(s.terrainFallback)))
+        end
+    end
+
+    -- Intersection B (y=155..175m) is still unstreamed at 80m -> Stage 0 misses and advances to Stage 1 (<=45m).
+    Route.updatePlayerProgress(r22a, { x = 0.0, y = 75.0, z = 0.0 })
+    Route.updatePlayerProgress(r22a, { x = 0.0, y = 95.0, z = 0.0 })
+    for _ = 1, 3 do Route.refreshUnsnapped(r22a, true) end
+    -- Now stream B in and approach within 40m -> Stage 1 must catch and upgrade it to z=0.0.
+    staticStreamedB = true
+    Route.updatePlayerProgress(r22a, { x = 0.0, y = 115.0, z = 0.0 })
+    Route.updatePlayerProgress(r22a, { x = 0.0, y = 135.0, z = 0.0 })
+    for _ = 1, 4 do Route.refreshUnsnapped(r22a, true) end
+    for _, s in ipairs(r22a.samples) do
+        if s.y >= 155.0 and s.y <= 175.0 then
+            assert(math.abs(s.z) < 0.02 and s.terrainFallback == false,
+                string.format("late-streaming intersection B at y=%.1f must upgrade on Stage 1 (<=45m), got z=%.3f fb=%s",
+                    s.y, s.z, tostring(s.terrainFallback)))
+        end
+    end
+
+    -- Pure Badlands Terrain stretch (y=195..220m): drive past <=45m so Stage 0+1 finish, then verify 0 wasted rays.
+    Route.updatePlayerProgress(r22a, { x = 0.0, y = 160.0, z = 0.0 })
+    Route.updatePlayerProgress(r22a, { x = 0.0, y = 185.0, z = -0.5 })
+    for _ = 1, 6 do Route.refreshUnsnapped(r22a, true) end
+    raysStat, raysTerr = 0, 0
+    Route.refreshUnsnapped(r22a, true)
+    assert(raysStat == 0 and raysTerr == 0,
+        string.format("settled Badlands Terrain stretch must fire 0 further rays, got stat=%d terr=%d", raysStat, raysTerr))
+
+    -- 22b: Unstreamed pier over lower seabed/Terrain (-2.0m < -maxDrop) must return blocked=false (unsnapped=true),
+    --      NOT permanently blocked, and must snap once Static pier streams in.
+    local pierStreamed = false
+    mockSpatialQueries.SyncRaycastByQueryFilter = function(_, from, to, filter)
+        local m2 = filter and filter.mask2 or 0
+        if m2 == 4 then
+            if (from.y < 80.0 or pierStreamed) and from.z > 0.0 and to.z < 0.0 then
+                return true, { position = { x = from.x, y = from.y, z = 0.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        elseif m2 == 128 then
+            -- Lower seabed/terrain 2.0m below pier (outside driving maxDrop=1.35m).
+            if from.z > -2.0 and to.z < -2.0 then
+                return true, { position = { x = from.x, y = from.y, z = -2.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+    local _, dropHit, dropBlocked = World.snapGroundPoint(0.0, 90.0, 0.0, 0.0, 1.05, 1.35, mockSpatialQueries, 5.5)
+    assert(dropHit == false and dropBlocked == false,
+        string.format("below-drop seabed hit (-2.0m) must stay unblocked (unsnapped) for streaming retry, got hit=%s blocked=%s",
+            tostring(dropHit), tostring(dropBlocked)))
+
+    mockQuestMappin.pos = { x = 0.0, y = 160.0, z = 0.0 }
+    mockMMCC.questPoints = makeLine(0.0, { 0, 60, 120, 160 })
+    local r22b = Route.sync(cfg, { x = 0.0, y = 2.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(r22b and #r22b.samples > 100, "22b pier build failed")
+    pierStreamed = true
+    Route.updatePlayerProgress(r22b, { x = 0.0, y = 40.0, z = 0.0 })
+    local pierSnapped = 0
+    for _ = 1, 6 do pierSnapped = pierSnapped + Route.refreshUnsnapped(r22b, true) end
+    assert(pierSnapped >= 30, "unblocked pier samples must snap once Static pier streams in, snapped=" .. tostring(pierSnapped))
+    for _, s in ipairs(r22b.samples) do
+        if s.y >= 80.0 and s.y <= 130.0 then
+            assert(s.rawSnappedZ ~= nil and math.abs(s.z) < 0.05,
+                string.format("streamed pier sample at y=%.1f must snap to z=0.0, got z=%.2f", s.y, s.z))
+        end
+    end
+
+    -- 22c: Under-slab pier deck re-entry: 2-sample -1.2m pier-edge dip (y=40..43m) followed by thin Static pier slab
+    --      at z=0.0m (only hittable when from.z > 0.0) must recover back onto z=0.0 instead of riding underneath.
+    mockSpatialQueries.SyncRaycastByQueryFilter = function(_, from, to, filter)
+        local m2 = filter and filter.mask2 or 0
+        if m2 == 4 then
+            if from.y >= 40.0 and from.y <= 43.0 then
+                -- Stepped dock ledge at -1.2m (2 consecutive samples agree -> pulls prevSnappedZ to -1.2m).
+                if from.z > -1.2 and to.z < -1.2 then
+                    return true, { position = { x = from.x, y = from.y, z = -1.2 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+                end
+            else
+                -- Thin Static pier slab at z=0.0m (empty air underneath; ray starting below 0.0 misses it!).
+                if from.z > 0.0 and to.z < 0.0 then
+                    return true, { position = { x = from.x, y = from.y, z = 0.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+                end
+            end
+        elseif m2 == 128 then
+            if from.z > -1.25 and to.z < -1.25 then
+                return true, { position = { x = from.x, y = from.y, z = -1.25 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+    mockQuestMappin.pos = { x = 0.0, y = 120.0, z = 0.0 }
+    mockMMCC.questPoints = makeLine(0.0, { 0, 40, 80, 120 })
+    local r22c = Route.sync(cfg, { x = 0.0, y = 2.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(r22c and #r22c.samples > 80, "22c pier-edge route build failed")
+    for _, s in ipairs(r22c.samples) do
+        if s.y >= 48.0 and s.y <= 110.0 then
+            assert(math.abs(s.z) < 0.05 and s.terrainFallback == false,
+                string.format("pier deck after -1.2m edge dip must re-enter z=0.0 instead of riding under slab at y=%.1f, got z=%.2f",
+                    s.y, s.z))
+        end
+    end
+
+    -- 22d: 4-sample blocked pillar/obstacle (y=160..165m) ahead of unsnapped samples (>165m) must NOT deadlock refreshUnsnapped.
+    mockSpatialQueries.SyncRaycastByQueryFilter = function(_, from, to, filter)
+        local m2 = filter and filter.mask2 or 0
+        if m2 == 4 then
+            if from.y >= 158.0 and from.y <= 164.0 then
+                -- Solid pillar/wall starting above from.z -> startedInside -> blocked=true.
+                return true, { position = { x = from.x, y = from.y, z = from.z }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+            if from.z > 0.0 and to.z < 0.0 then
+                return true, { position = { x = from.x, y = from.y, z = 0.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+    mockQuestMappin.pos = { x = 0.0, y = 260.0, z = 0.0 }
+    mockMMCC.questPoints = makeLine(0.0, { 0, 80, 160, 260 })
+    local r22d = Route.sync(cfg, { x = 0.0, y = 2.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(r22d and #r22d.samples > 180, "22d blocked-lookback build failed")
+    Route.updatePlayerProgress(r22d, { x = 0.0, y = 80.0, z = 0.0 })
+    local afterBlockSnapped = 0
+    for _ = 1, 4 do afterBlockSnapped = afterBlockSnapped + Route.refreshUnsnapped(r22d, true) end
+    assert(afterBlockSnapped >= 20,
+        "refreshUnsnapped must step across 4-sample blocked obstacle without deadlocking, snapped=" .. tostring(afterBlockSnapped))
+
+    -- 22e: Low 2.0m overhang/beam over a 0.0m road while GPS rawZ floats at +1.5m must NOT
+    --      let raised deck re-entry block/truncate the route; retry from baseFromA recovers 0.0m floor.
+    mockSpatialQueries.SyncRaycastByQueryFilter = function(_, from, to, filter)
+        local m2 = filter and filter.mask2 or 0
+        if m2 == 4 then
+            if from.y >= 30.0 and from.y <= 110.0 and from.z > 2.0 and to.z < 2.0 then
+                return true, { position = { x = from.x, y = from.y, z = 2.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+            if from.z > 0.0 and to.z < 0.0 then
+                return true, { position = { x = from.x, y = from.y, z = 0.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+    local lowRoofPts = {}
+    for _, y in ipairs({ 0, 25, 35, 70, 105, 115, 150 }) do
+        lowRoofPts[#lowRoofPts + 1] = { x = 0.0, y = y, z = (y >= 30 and y <= 110) and 1.5 or 0.0 }
+    end
+    mockQuestMappin.pos = { x = 0.0, y = 150.0, z = 0.0 }
+    mockMMCC.questPoints = lowRoofPts
+    local r22e = Route.sync(cfg, { x = 0.0, y = 2.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(r22e and #r22e.samples > 100 and r22e.samples[#r22e.samples].y >= 145.0,
+        string.format("22e low overhang must not truncate route (n=%d endY=%.1f)",
+            r22e and #r22e.samples or 0, (r22e and r22e.samples[#r22e.samples]) and r22e.samples[#r22e.samples].y or 0))
+    for _, s in ipairs(r22e.samples) do
+        if s.y >= 32.0 and s.y <= 108.0 then
+            assert(math.abs(s.z) < 0.05 and s.rawSnappedZ ~= nil,
+                string.format("22e low overhang sample at y=%.1f must stay on floor z=0.0, got z=%.2f", s.y, s.z))
+        end
+    end
+
+    mockSpatialQueries.SyncRaycastByCollisionGroup = origRay22
+    QueryFilter = origQF22
+    mockSpatialQueries.SyncRaycastByQueryFilter = origSyncQF22
+    print("[PASS] Underground pathing fixes (Static-first Terrain upgrade, unblocked below-drop, deck re-entry, low overhang, blocked lookback)")
 end
 
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")

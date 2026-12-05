@@ -19,6 +19,8 @@ local rayFromVec = nil
 local rayToVec = nil
 local rayDynFromVec = nil
 local occFromVec = nil
+local occFilterStatic = nil
+local occFilterTerrain = nil
 local occFilterGround = nil
 local occFilterStaticAll = nil
 local occFilterVehOnly = nil
@@ -69,7 +71,7 @@ local function buildOccFiltersInner()
     local fAll = QueryFilter.ZERO()
     fAll.mask1 = fGround.mask1 + fVD.mask1
     fAll.mask2 = fGround.mask2 + fVD.mask2
-    return fGround, fStatAll, fV, fVD, fStatVeh, fAll
+    return fS, fT, fGround, fStatAll, fV, fVD, fStatVeh, fAll
 end
 
 -- Lazily caches combined physicsQueryFilter bitmasks so occlusion collapses 3-5 groups into 1-2 PhysX rays.
@@ -83,8 +85,10 @@ local function ensureOccFilters(queries)
     if not QueryFilter or not QueryFilter.AddGroup or not QueryFilter.ZERO then
         return false
     end
-    local ok, fGround, fStatAll, fV, fVD, fStatVeh, fAll = pcall(buildOccFiltersInner)
-    if ok and fGround and fStatAll and fV and fVD and fStatVeh and fAll then
+    local ok, fS, fT, fGround, fStatAll, fV, fVD, fStatVeh, fAll = pcall(buildOccFiltersInner)
+    if ok and fS and fGround and fStatAll and fV and fVD and fStatVeh and fAll then
+        occFilterStatic = fS
+        occFilterTerrain = fT
         occFilterGround = fGround
         occFilterStaticAll = fStatAll
         occFilterVehOnly = fV
@@ -239,6 +243,9 @@ function World.clipSegment(view, a, b)
     end
 end
 
+-- Downward ground raycast (Static first, optional Terrain fallback on open-air miss).
+-- Returns (hitZ, startedInside, obstacleHit, fromTerrain) where obstacleHit is true only
+-- for startedInside or steep wall/pole normals (not benign lower floors below maxDrop).
 local occInBisect = false
 local occInNear = false
 
@@ -248,8 +255,7 @@ local function readTraceNormal3(trace)
     return 0.0, 0.0, 1.0
 end
 
--- Downward Static raycast; returns (hitZ, startedInside, hitAnyStatic).
-local function castDownwardGround(x, y, fromZ, toZ, minNormalZ, queries)
+local function castDownwardGround(x, y, fromZ, toZ, minNormalZ, queries, allowTerrain)
     if not rayFromVec then
         rayFromVec = Vector4.new(x, y, fromZ, 1.0)
         rayToVec = Vector4.new(x, y, toZ, 1.0)
@@ -260,60 +266,76 @@ local function castDownwardGround(x, y, fromZ, toZ, minNormalZ, queries)
     local dev = Perf.dev
     if Perf.enabled then Perf.curRayGround = Perf.curRayGround + 1 end
     local ok, hit, trace
-    if dev then dev.prof.rayGroundBegin() end
+    local fromTerrain = false
     if ensureOccFilters(queries) then
-        ok, hit, trace = pcall(callSyncRaycastFilter, queries, rayFromVec, rayToVec, occFilterGround, true, false)
+        if dev then dev.prof.rayGroundBegin() end
+        ok, hit, trace = pcall(callSyncRaycastFilter, queries, rayFromVec, rayToVec, occFilterStatic, true, false)
+        local staticHit = (ok and hit and trace and trace.position) ~= nil and (ok and hit and trace and trace.position) ~= false
+        if dev then dev.prof.rayGroundEnd(false, staticHit, false) end
+        if not (ok and hit and trace and trace.position) and (allowTerrain ~= false) and occFilterTerrain ~= nil then
+            if Perf.enabled then Perf.curRayGround = Perf.curRayGround + 1 end
+            if dev then dev.prof.rayGroundBegin() end
+            ok, hit, trace = pcall(callSyncRaycastFilter, queries, rayFromVec, rayToVec, occFilterTerrain, true, false)
+            local terrHit = (ok and hit and trace and trace.position) ~= nil and (ok and hit and trace and trace.position) ~= false
+            if dev then dev.prof.rayGroundEnd(true, terrHit, false) end
+            if ok and hit and trace and trace.position then
+                fromTerrain = true
+            end
+        end
     else
+        if dev then dev.prof.rayGroundBegin() end
         ok, hit, trace = pcall(callSyncRaycast, queries, rayFromVec, rayToVec, "Static", true, false)
+        if dev then dev.prof.rayGroundEnd(false, (ok and hit and trace and trace.position) and true or false, false) end
     end
-    if dev then dev.prof.rayGroundEnd(false, (ok and hit and trace and trace.position) and true or false, false) end
     if not (ok and hit and trace and trace.position) then
         if dev and dev.shouldCaptureGroundRays() then
             dev.recordGroundRay(x, y, fromZ, toZ, toZ, false, false, false, 0, 0, 1)
         end
-        return nil, false, false
+        return nil, false, false, false
     end
     local hz = trace.position.z
     if not hz or hz ~= hz then
-        return nil, false, false
+        return nil, false, false, false
     end
     -- Immediate hit at origin means fromZ started inside solid geometry.
     if hz >= (fromZ - 0.05) then
         if dev and dev.shouldCaptureGroundRays() then
-            dev.recordGroundRay(x, y, fromZ, toZ, hz, false, true, false, 0, 0, 1)
+            dev.recordGroundRay(x, y, fromZ, toZ, hz, false, true, fromTerrain, 0, 0, 1)
         end
-        return nil, true, true
+        return nil, true, true, fromTerrain
     end
     -- Reject steep walls, railings, and poles.
     local okN, nz = pcall(readTraceNormalZ, trace)
     if okN and type(nz) == "number" and nz == nz and nz < minNormalZ then
         if dev and dev.shouldCaptureGroundRays() then
             local okN3, nx3, ny3, nz3 = pcall(readTraceNormal3, trace)
-            dev.recordGroundRay(x, y, fromZ, toZ, hz, false, true, false, okN3 and nx3 or 0, okN3 and ny3 or 0, okN3 and nz3 or nz)
+            dev.recordGroundRay(x, y, fromZ, toZ, hz, false, true, fromTerrain, okN3 and nx3 or 0, okN3 and ny3 or 0, okN3 and nz3 or nz)
         end
-        return nil, false, true
+        return nil, false, true, fromTerrain
     end
     if dev and dev.shouldCaptureGroundRays() then
         local okN3, nx3, ny3, nz3 = pcall(readTraceNormal3, trace)
-        dev.recordGroundRay(x, y, fromZ, toZ, hz, true, false, false, okN3 and nx3 or 0, okN3 and ny3 or 0, okN3 and nz3 or 1)
+        dev.recordGroundRay(x, y, fromZ, toZ, hz, true, false, fromTerrain, okN3 and nx3 or 0, okN3 and ny3 or 0, okN3 and nz3 or 1)
     end
-    return hz, false, true
+    return hz, false, false, fromTerrain
 end
 
--- Two-stage neighbor-chained ground snap; returns (snappedZ, didHit, blocked).
+-- Two-stage neighbor-chained ground snap; returns (snappedZ, didHit, blocked, fromTerrain).
 -- Driving chains continuously from anchorZ without a rawZ drift cliff (decimated highway chords
--- can sit 6-10m off arched decks or sunken tunnel floors). Walking keeps a rawZ drift leash and
--- caps Stage B at rise so paths do not climb walls or boxes.
-function World.snapGroundPoint(x, y, refZ, anchorZ, maxRise, maxDrop, queries, maxDrift)
+-- can sit 6-10m off arched decks or sunken tunnel floors), with a bounded deck re-entry window
+-- when refZ sits 0.30..1.85m above seedZ (safely below >=3.0m tunnel ceilings/overpasses).
+-- Walking keeps a rawZ drift leash and caps Stage B at rise so paths do not climb walls or boxes.
+function World.snapGroundPoint(x, y, refZ, anchorZ, maxRise, maxDrop, queries, maxDrift, skipTerrain)
     queries = queries or Game.GetSpatialQueriesSystem()
     if not IsDefined(queries) then
-        return refZ, false, false
+        return refZ, false, false, false
     end
 
     local rise = maxRise or 1.25
     local drop = maxDrop or 1.80
     local driftLimit = maxDrift or 3.2
     local isWalking = (driftLimit <= 2.0)
+    local allowTerrain = (skipTerrain ~= true)
     -- Walking keeps chaining across coarse stair/landing GPS chords up to a full story (3.8m)
     -- instead of dropping anchorZ into mid-air at refZ; recovery below still switches floors if
     -- a real walkable surface exists near refZ.
@@ -321,47 +343,63 @@ function World.snapGroundPoint(x, y, refZ, anchorZ, maxRise, maxDrop, queries, m
     local hasAnchor = (anchorZ ~= nil) and ((not isWalking) or (math_abs(anchorZ - refZ) <= anchorBreak))
     local seedZ = hasAnchor and anchorZ or refZ
 
-    local fromA = seedZ + ((not isWalking and hasAnchor) and 1.15 or 1.35)
+    local baseFromA = seedZ + ((not isWalking and hasAnchor) and 1.15 or 1.35)
+    local fromA = baseFromA
+    local maxUp = seedZ + rise
+    if (not isWalking) and hasAnchor and refZ > (seedZ + 0.30) and refZ <= (seedZ + 1.85) then
+        local reentryFrom = math_min(seedZ + 2.10, refZ + 0.60)
+        if reentryFrom > fromA then fromA = reentryFrom end
+        local reentryUp = math_min(seedZ + 1.85, refZ + 0.40)
+        if reentryUp > maxUp then maxUp = reentryUp end
+    end
     local toA = seedZ - math_max(2.6, drop + 0.6)
-    local hzA, insideA, hitAnyA = castDownwardGround(x, y, fromA, toA, 0.50, queries)
-    if hzA and hzA <= (seedZ + rise) and hzA >= (seedZ - drop) then
+    local hzA, insideA, obstacleA, terrainA = castDownwardGround(x, y, fromA, toA, 0.50, queries, allowTerrain)
+    if fromA > baseFromA and not (hzA and hzA <= maxUp and hzA >= (seedZ - drop))
+        and (insideA or obstacleA or (hzA ~= nil and hzA > maxUp)) then
+        -- Raised deck re-entry probe hit a low overhang (e.g. 1.86..2.09m lip/beam) above maxUp;
+        -- retry from normal baseFromA so the actual road surface underneath still snaps cleanly.
+        hzA, insideA, obstacleA, terrainA = castDownwardGround(x, y, baseFromA, toA, 0.50, queries, allowTerrain)
+        maxUp = seedZ + rise
+    end
+    if hzA and hzA <= maxUp and hzA >= (seedZ - drop) then
         if isWalking and hasAnchor then
             local errA = math_abs(hzA - refZ)
             local recoverThresh = math_min(driftLimit * 0.65, 1.15)
             if errA > recoverThresh then
-                local hzRef = castDownwardGround(x, y, refZ + 1.15, refZ - 1.40, 0.55, queries)
-                local refReachable = hzRef and hzRef >= (seedZ - drop) and hzRef <= (seedZ + rise)
+                local hzRef, _, _, terrainRef = castDownwardGround(x, y, refZ + 1.15, refZ - 1.40, 0.55, queries, allowTerrain)
+                local refReachable = hzRef and hzRef >= (seedZ - drop) and hzRef <= maxUp
                 if hzRef and refReachable and (math_abs(hzRef - refZ) + 0.45) < errA then
-                    return hzRef, true, false
+                    return hzRef, true, false, terrainRef
                 end
             end
         end
-        return hzA, true, false
+        return hzA, true, false, terrainA
     end
 
     -- Stage B: hill-crest recovery when seedZ was buried >1.35m underground (insideA == true).
     -- Do not cast high into overhead bridge/overpass decks when Stage A missed in open air.
-    local hitAnyB = false
+    local blockedB = false
     if (not hzA) and insideA then
         local upSpan = isWalking and math_max(1.8, rise + 0.6) or (hasAnchor and math_max(2.4, rise + 0.6) or 3.6)
-        local hzB
-        hzB, _, hitAnyB = castDownwardGround(x, y, seedZ + upSpan, seedZ - 0.5, 0.58, queries)
-        local maxAllowed = (hasAnchor or isWalking) and (seedZ + rise) or (refZ + 3.2)
+        local hzB, _, obstacleB, terrainB = castDownwardGround(x, y, seedZ + upSpan, seedZ - 0.5, 0.58, queries, allowTerrain)
+        local maxAllowed = isWalking and (seedZ + rise) or (hasAnchor and maxUp or (refZ + 3.2))
         if hzB and hzB <= maxAllowed and hzB >= (seedZ - drop) then
-            return hzB, true, false
+            return hzB, true, false, terrainB
         end
+        blockedB = obstacleB or (hzB ~= nil and hzB > maxAllowed)
     end
 
     -- If walking missed around a drifted anchor (> driftLimit from refZ), probe refZ before giving up
     -- so a genuine multi-story step still snaps when an actual floor exists at refZ.
     if isWalking and hasAnchor and math_abs(anchorZ - refZ) > driftLimit then
-        local hzFallback = castDownwardGround(x, y, refZ + 1.15, refZ - 1.40, 0.55, queries)
+        local hzFallback, _, _, terrainFallback = castDownwardGround(x, y, refZ + 1.15, refZ - 1.40, 0.55, queries, allowTerrain)
         if hzFallback and hzFallback <= (refZ + rise) and hzFallback >= (refZ - drop) then
-            return hzFallback, true, false
+            return hzFallback, true, false, terrainFallback
         end
     end
 
-    return refZ, false, (hitAnyA or hitAnyB)
+    local blockedA = obstacleA or (hzA ~= nil and hzA > maxUp)
+    return refZ, false, (blockedA or blockedB), false
 end
 
 -- Distance past the player/vehicle exclusion sphere so Vehicle/Dynamic rays do not self-occlude.

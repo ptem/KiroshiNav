@@ -1112,6 +1112,14 @@ local function smoothSampleZRange(samples, lo, hi, isDriving)
     local passes = isDriving and 4 or 2
     local sinkTol = isDriving and 0.035 or 0.02
     local buf = smoothZBuf
+    -- Reset snapped samples in the active window to rawSnappedZ so incremental refreshUnsnapped
+    -- upgrades smooth cleanly without keeping old Terrain-boundary bends or double-smoothing.
+    for i = iLo, iHi do
+        local s = samples[i]
+        if not s.unsnapped and s.rawSnappedZ then
+            s.z = s.rawSnappedZ
+        end
+    end
     for _ = 1, passes do
         for i = iLo, iHi do
             local s = samples[i]
@@ -1316,20 +1324,21 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
             }
         else
             local didProbe = (cumS <= initialSnapMax) and (not snapStopped)
-            local snappedZ, didHit, blocked
+            local snappedZ, didHit, blocked, fromTerrain
             if didProbe then
-                snappedZ, didHit, blocked = World.snapGroundPoint(qx, qy, qz, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
+                snappedZ, didHit, blocked, fromTerrain = World.snapGroundPoint(qx, qy, qz, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
             else
-                snappedZ, didHit, blocked = qz, false, false
+                snappedZ, didHit, blocked, fromTerrain = qz, false, false, false
             end
             if didHit then
                 hadSnapped = true
                 missRun = 0
                 unstreamedRun = 0
-                -- Do not let a single-sample bridge expansion-joint crack drag the height chain down;
-                -- require two agreeing samples before accepting a sudden >0.65m drop.
+                -- Do not let a single-sample bridge expansion-joint crack or Terrain seam dip drag the
+                -- height chain down; require two agreeing samples before accepting a sudden drop.
                 local prevSampleZ = (i > 1 and samples[i - 1]) and samples[i - 1].rawSnappedZ or nil
-                if (not prevSnappedZ) or (snappedZ >= prevSnappedZ - 0.65)
+                local dropGuard = fromTerrain and 0.35 or 0.65
+                if (not prevSnappedZ) or (snappedZ >= prevSnappedZ - dropGuard)
                     or (prevSampleZ and math.abs(prevSampleZ - snappedZ) <= 0.55) then
                     prevSnappedZ = snappedZ
                 end
@@ -1351,6 +1360,11 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
                 end
             end
             local isUnsnapped = (not didHit) and (not blocked)
+            local needTerrainUpgrade = didHit and (fromTerrain == true) and (cumS > 45.0)
+            local terrainStage = nil
+            if needTerrainUpgrade then
+                terrainStage = (isDriving and cumS > 85.0) and 0 or 1
+            end
             samples[i] = {
                 x = qx,
                 y = qy,
@@ -1358,6 +1372,8 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
                 rawZ = qz,
                 rawSnappedZ = didHit and snappedZ or nil,
                 unsnapped = isUnsnapped,
+                terrainFallback = needTerrainUpgrade,
+                terrainCheckStage = terrainStage,
                 snapFailS = (didProbe and isUnsnapped) and cumS or nil,
                 arc = cumS,
                 s = cumS,
@@ -2226,16 +2242,64 @@ function Route.refreshUnsnapped(route, isDriving)
     local firstChanged, lastChanged = nil, nil
     local snappedCount = 0
     local blockedCount = 0
+    local terrainStage0MaxS = isDriving and 85.0 or 45.0
+    local terrainStage1MaxS = 45.0
 
     for i = 1, n do
         local s = samples[i]
         if s.s > maxSnapS then break end
-        if s.unsnapped and s.s >= -2.0 then
+        if s.terrainFallback and s.s >= -2.0 then
+            local stage = s.terrainCheckStage or 0
+            local checkLimit = (stage == 0) and terrainStage0MaxS or terrainStage1MaxS
+            if s.s <= checkLimit then
+                local anchorZ = nil
+                for back = 1, 3 do
+                    local pi = i - back
+                    if pi >= 1 and samples[pi].rawSnappedZ and (not samples[pi].terrainFallback) then
+                        anchorZ = samples[pi].rawSnappedZ
+                        break
+                    end
+                end
+                if not anchorZ then
+                    anchorZ = s.rawSnappedZ
+                end
+                queries = queries or Game.GetSpatialQueriesSystem()
+                if not IsDefined(queries) then break end
+                local hz, didHit = World.snapGroundPoint(s.x, s.y, s.rawZ or s.z, anchorZ, maxRise, maxDrop, queries, maxDrift, true)
+                budget = budget - 1
+                if didHit then
+                    s.z = hz
+                    s.rawSnappedZ = hz
+                    s.terrainFallback = false
+                    s.terrainCheckStage = nil
+                    snappedCount = snappedCount + 1
+                    if not firstChanged then firstChanged = i end
+                    lastChanged = i
+                elseif isDriving and stage == 0 then
+                    s.terrainCheckStage = 1
+                else
+                    s.terrainFallback = false
+                    s.terrainCheckStage = nil
+                end
+                if budget <= 0 then break end
+            end
+        elseif s.unsnapped and s.s >= -2.0 then
             local anchorZ = nil
-            for back = 1, 3 do
+            local unsnappedBack = 0
+            for back = 1, 10 do
                 local pi = i - back
-                if pi >= 1 and samples[pi].rawSnappedZ then
-                    anchorZ = samples[pi].rawSnappedZ
+                if pi < 1 then break end
+                local ps = samples[pi]
+                if ps.rawSnappedZ then
+                    anchorZ = ps.rawSnappedZ
+                    break
+                end
+                if ps.unsnapped then
+                    unsnappedBack = unsnappedBack + 1
+                    if isDriving and unsnappedBack >= 3 then
+                        break
+                    end
+                elseif (not isDriving) and back >= 3 then
                     break
                 end
             end
@@ -2248,13 +2312,20 @@ function Route.refreshUnsnapped(route, isDriving)
             if (not s.snapFailS) or (s.s <= s.snapFailS - retryApproach) then
                 queries = queries or Game.GetSpatialQueriesSystem()
                 if not IsDefined(queries) then break end
-                local hz, didHit, blocked = World.snapGroundPoint(s.x, s.y, s.rawZ or s.z, anchorZ, maxRise, maxDrop, queries, maxDrift)
+                local hz, didHit, blocked, fromTerrain = World.snapGroundPoint(s.x, s.y, s.rawZ or s.z, anchorZ, maxRise, maxDrop, queries, maxDrift)
                 budget = budget - 1
                 if didHit then
                     s.z = hz
                     s.rawSnappedZ = hz
                     s.unsnapped = false
                     s.snapFailS = nil
+                    if fromTerrain and s.s > terrainStage1MaxS then
+                        s.terrainFallback = true
+                        s.terrainCheckStage = (isDriving and s.s > terrainStage0MaxS) and 0 or 1
+                    else
+                        s.terrainFallback = false
+                        s.terrainCheckStage = nil
+                    end
                     snappedCount = snappedCount + 1
                     if not firstChanged then firstChanged = i end
                     lastChanged = i
@@ -2273,8 +2344,9 @@ function Route.refreshUnsnapped(route, isDriving)
     if snappedCount > 0 and firstChanged and lastChanged then
         local bLo = math.max(2, firstChanged - (isDriving and 2 or 8))
         local sLo = math.max(1, bLo - (isDriving and 3 or 1))
+        local sHi = math.min(n, lastChanged + (isDriving and 4 or 2))
         bridgeSeamGaps(samples, bLo, lastChanged, isDriving)
-        smoothSampleZRange(samples, sLo, lastChanged + 1, isDriving)
+        smoothSampleZRange(samples, sLo, sHi, isDriving)
         projectUnsnappedTail(samples, lastChanged)
         if route.maneuvers then
             for _, m in ipairs(route.maneuvers) do

@@ -1021,6 +1021,8 @@ local function collapseSwallowtails(pStart, n, ex, ey)
     if dev then dev.scopeBegin(dev.SLOT.beam_swallow) end
     local off = pStart - 1
     local i = 1
+    local checks = 0
+    local maxChecks = 240
     while i <= n - 1 do
         local tx = polyX[off + i + 1] - polyX[off + i]
         local ty = polyY[off + i + 1] - polyY[off + i]
@@ -1036,22 +1038,25 @@ local function collapseSwallowtails(pStart, n, ex, ey)
                     break
                 end
             end
-            local maxWin = 24
-            local loMin = (s - maxWin > 1) and (s - maxWin) or 1
-            local hiMax = (e + maxWin < n - 1) and (e + maxWin) or (n - 1)
             local bestA, bestB, mx, my = nil, nil, nil, nil
-            local bestDist = 1e9
-            for a = s - 1, loMin, -1 do
-                local da = (s - 1) - a
-                if da >= bestDist then break end
-                for b = e, hiMax do
-                    local dSum = da + (b - e)
-                    if dSum >= bestDist then break end
-                    local ix, iy = segIntersect2D(ex[a], ey[a], ex[a + 1], ey[a + 1], ex[b], ey[b], ex[b + 1], ey[b + 1])
-                    if ix then
-                        bestA, bestB, mx, my = a, b, ix, iy
-                        bestDist = dSum
-                        break
+            if checks < maxChecks then
+                local maxWin = 14
+                local loMin = (s - maxWin > 1) and (s - maxWin) or 1
+                local hiMax = (e + maxWin < n - 1) and (e + maxWin) or (n - 1)
+                local bestDist = 1e9
+                for a = s - 1, loMin, -1 do
+                    local da = (s - 1) - a
+                    if da >= bestDist or checks >= maxChecks then break end
+                    for b = e, hiMax do
+                        local dSum = da + (b - e)
+                        if dSum >= bestDist or checks >= maxChecks then break end
+                        checks = checks + 1
+                        local ix, iy = segIntersect2D(ex[a], ey[a], ex[a + 1], ey[a + 1], ex[b], ey[b], ex[b + 1], ey[b + 1])
+                        if ix then
+                            bestA, bestB, mx, my = a, b, ix, iy
+                            bestDist = dSum
+                            break
+                        end
                     end
                 end
             end
