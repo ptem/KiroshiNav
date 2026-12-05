@@ -2173,6 +2173,19 @@ local function runDrawBody()
         return
     end
 
+    local profile = state.isDriving and cfg.driving or cfg.walking
+    local ovMode = Dev and Dev.override.overlayMode or "normal"
+    local hasWork = Config.hasVisibleSteady(profile, state.isDriving)
+        or pulse.active
+        or (fadeRoute ~= nil and fadeRoute.samples ~= nil and #fadeRoute.samples >= 2)
+        or (state.activeManeuver ~= nil)
+        or (isUTurnEnabled() and state.uTurnAlpha > 0.02)
+    local reproRec = Dev and Dev.repro and Dev.repro.isRecording and Dev.repro.isRecording() or false
+    if (not hasWork) and (not reproRec) and ovMode ~= "empty_window" and ovMode ~= "window" then
+        if prof then Perf.endDraw(0.0, 0.0, 0.0, 0, 0, uiOpen) end
+        return
+    end
+
     local t0, viewMs, beamMs, calloutMs = 0.0, 0.0, 0.0, 0.0
     local drawBeam, drawCall = 0, 0
     if prof then t0 = Perf.nowSec() end
@@ -2186,8 +2199,11 @@ local function runDrawBody()
     if Dev then
         Dev.repro.attachView(view)
     end
+    if (not hasWork) and ovMode ~= "empty_window" and ovMode ~= "window" then
+        if prof then Perf.endDraw((Perf.nowSec() - t0) * 1000.0, 0.0, 0.0, 0, 0, uiOpen) end
+        return
+    end
 
-    local profile = state.isDriving and cfg.driving or cfg.walking
     local rgb = Route.colorForState(currentRoute.state, cfg)
     local isFlight = (currentRoute.isFlight == true)
     local zOff = computeRouteZOffset(isFlight, profile)
@@ -2195,7 +2211,6 @@ local function runDrawBody()
     local lumBoost = 1.0 + (cfg.autoExposure and (state.daylightFactor * (cfg.daylightBoost or 0.28)) or 0.0)
     local urgency = state.turnUrgency or 0.0
 
-    local ovMode = Dev and Dev.override.overlayMode or "normal"
     if ovMode == "empty_window" then
         if Dev then Dev.scopeBegin(Dev.SLOT.draw_win) end
         ImGui.SetNextWindowPos(0, 0, ImGuiCond.Always)
@@ -2205,29 +2220,7 @@ local function runDrawBody()
         end
         ImGui.End()
         if Dev then Dev.scopeEnd(Dev.SLOT.draw_win) end
-    elseif ovMode == "skip_empty_begin" then
-        local hasWork = Config.hasVisibleSteady(profile, state.isDriving)
-            or pulse.active
-            or (fadeRoute ~= nil and fadeRoute.samples ~= nil and #fadeRoute.samples >= 2)
-            or (state.activeManeuver ~= nil)
-            or (isUTurnEnabled() and state.uTurnAlpha > 0.02)
-        if hasWork then
-            if Dev then Dev.scopeBegin(Dev.SLOT.draw_win) end
-            ImGui.SetNextWindowPos(0, 0, ImGuiCond.Always)
-            ImGui.SetNextWindowSize(view.w, view.h, ImGuiCond.Always)
-            local openWin = ImGui.Begin("##KiroshiNavOverlay", true, getOverlayFlags())
-            local list = openWin and ImGui.GetWindowDrawList() or nil
-            if Dev then Dev.scopeEnd(Dev.SLOT.draw_win) end
-            if list then
-                viewMs, beamMs, calloutMs, drawBeam, drawCall = drawOverlayContent(
-                    list, view, profile, rgb, isFlight, zOff, visAlpha, lumBoost, urgency, prof, t0
-                )
-            end
-            if Dev then Dev.scopeBegin(Dev.SLOT.draw_win) end
-            ImGui.End()
-            if Dev then Dev.scopeEnd(Dev.SLOT.draw_win) end
-        end
-    elseif ovMode == "bg_drawlist" and ImGui.GetBackgroundDrawList then
+    elseif (ovMode == "normal" or ovMode == "bg_drawlist") and ImGui.GetBackgroundDrawList then
         if Dev then Dev.scopeBegin(Dev.SLOT.draw_win) end
         local list = ImGui.GetBackgroundDrawList()
         if Dev then Dev.scopeEnd(Dev.SLOT.draw_win) end
