@@ -11,6 +11,16 @@ db.sqlite3
 dist/
 *.zip
 
+# Local-only profiling / native SDK build artifacts & captures
+dev/kn_prof_dll/RED4ext.SDK/
+dev/kn_prof_dll/build/
+dev/snapshots/
+dev/repro_out/
+dev/captures/
+dev/calibration.json
+*.dll
+*.o
+
 # Python / editor / OS junk
 __pycache__/
 *.pyc
