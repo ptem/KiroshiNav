@@ -81,14 +81,14 @@ end
 
 function Dev.updateGeom(route, state, occMap, cfg)
     Dev.syncReproPause()
-    if not Geom.opts.enabled then return end
+    if (not Geom.opts.enabled) or Prof.ab.active then return end
     Prof.scopeBegin(Prof.SLOT.geom_dbg)
     geomCtx.route = route
     geomCtx.state = state
     geomCtx.occMap = occMap
     geomCtx.cfg = cfg
     geomCtx.abActive = Prof.ab.active
-    geomCtx.profMetrics = Prof.enabled and Prof.getLiveMetrics() or nil
+    geomCtx.profMetrics = (Prof.enabled and Geom.opts.showDebugPlots) and Prof.getLiveMetrics() or nil
     Geom.update(geomCtx)
     Prof.scopeEnd(Prof.SLOT.geom_dbg)
 end
