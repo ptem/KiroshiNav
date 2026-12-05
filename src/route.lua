@@ -1,6 +1,7 @@
 local Config = require("config")
 local World = require("world")
 local Races = require("races")
+local Perf = require("perf")
 
 local Route = {}
 
@@ -385,7 +386,15 @@ function Route.readRaw(cfg, skipFlightRev, questOnly)
     if not InWorldNavigation then
         return nil, "Missing dependency: In-World Navigation (in_world_navigation.dll)"
     end
+    local dev = Perf.dev
+    if dev then dev.scopeBegin(dev.SLOT.route_raw) end
     local ok, result = pcall(readRawInner, cfg, skipFlightRev, questOnly)
+    if dev then
+        dev.scopeEnd(dev.SLOT.route_raw)
+        if ok and result and result.points then
+            dev.prof.countRawPoints(#result.points)
+        end
+    end
     if not ok then
         return nil, result
     end
@@ -2134,7 +2143,13 @@ local function buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, s
         ctrlStep = isDriving and 3.5 or 1.5
         sampleStep = isDriving and 1.15 or 0.45
     end
+    local dev = Perf.dev
+    if dev then
+        dev.beginGroundRebuild()
+        dev.scopeBegin(dev.SLOT.route_spline)
+    end
     local samples, totalDist, reachedDest = buildSpline(simplified, ctrlStep, sampleStep, buildWindow, isDriving, queries, playerPos, snapMode, swimMode)
+    if dev then dev.scopeEnd(dev.SLOT.route_spline) end
     if #samples < 2 then
         return nil
     end
@@ -2618,6 +2633,9 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode, race
         end
     else
         raw, err = Route.readRaw(cfg, skipFlightRev, false)
+    end
+    if Perf.dev and Perf.dev.repro then
+        Perf.dev.repro.recordRawTick(raw)
     end
     if not raw then
         return nil, nil, false, err

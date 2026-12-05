@@ -464,6 +464,7 @@ end
 
 local function castStaticDist(queries, ax, ay, az, bx, by, bz)
     if Perf.enabled then Perf.curRayAudio = Perf.curRayAudio + 1 end
+    if Perf.dev then Perf.dev.prof.countAudioRay() end
     if not audioRayFrom then
         audioRayFrom = Vector4.new(ax, ay, az, 1.0)
         audioRayTo = Vector4.new(bx, by, bz, 1.0)

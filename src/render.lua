@@ -1017,6 +1017,8 @@ end
 -- Collapses parallel-curve swallowtail loops on offset strip edge (ex[1..n], ey[1..n]).
 local function collapseSwallowtails(pStart, n, ex, ey)
     if n < 3 then return end
+    local dev = Perf.dev
+    if dev then dev.scopeBegin(dev.SLOT.beam_swallow) end
     local off = pStart - 1
     local i = 1
     while i <= n - 1 do
@@ -1071,6 +1073,7 @@ local function collapseSwallowtails(pStart, n, ex, ey)
             i = i + 1
         end
     end
+    if dev then dev.scopeEnd(dev.SLOT.beam_swallow) end
 end
 
 -- Emits a mitered quad/triangle strip from stHw[1..n] (half-widths) and stA[1..n] (alphas).
@@ -1587,6 +1590,8 @@ function Render.drawSplineBeam(list, view, samples, opts)
     local wipeDir    = opts.wipeDir or 0
     local wipeFront  = opts.wipeFront or 0.0
     local wipeLo     = wipeFront - math_max(0.5, opts.wipeBand or 24.0)
+    local dev        = Perf.dev
+    if dev then dev.scopeBegin(dev.SLOT.beam_mask) end
 
     for i = 1, n do
         local s = samples[i]
@@ -1730,6 +1735,7 @@ function Render.drawSplineBeam(list, view, samples, opts)
         end
     end
 
+    if dev then dev.scopeEnd(dev.SLOT.beam_mask) end
     if not (anyCore or anyShell or anyRib) then return end
 
     -- Populate 1-sample boundary ribbon coordinates around every fade-in/out edge so
@@ -1785,14 +1791,20 @@ function Render.drawSplineBeam(list, view, samples, opts)
             nsD, nsRamp = pDShell, pRampShell
             nsWantPulse = wantShellPulse
         end
+        if dev then dev.scopeBegin(dev.SLOT.beam_proj) end
         local rc = projectLayerRuns(view, sCx, sCy, sCz, sShellA, sShellPb, hardOcc, occEdges, ghostMult, samples, n, refX, refY)
+        if dev then dev.scopeEnd(dev.SLOT.beam_proj) end
         if rc > 0 then
+            if dev then dev.scopeBegin(dev.SLOT.beam_dense) end
             shellPolyCount = buildDensePolysFromRuns(rc, occIntervals, smoothCount, occFade, ghostMult, shellHasNear, shellLo, shellHi)
+            if dev then dev.scopeEnd(dev.SLOT.beam_dense) end
             if shellPolyCount > 0 then
                 local shellMaxPx = isDriving and 26.0 or 14.0
                 local shellMinPx = isDriving and 2.4 or 1.8
                 local effShellSL = wantShellSteady and sShellL or pShellL
+                if dev then dev.setDrawLayer("shell"); dev.scopeBegin(dev.SLOT.beam_submit) end
                 drawShellPolys(list, shellPolyCount, rgbR, rgbG, rgbB, sShellW, pShellW, effShellSL, pShellL, refPx, shellMinPx, shellMaxPx)
+                if dev then dev.scopeEnd(dev.SLOT.beam_submit) end
             end
         end
     end
@@ -1810,16 +1822,24 @@ function Render.drawSplineBeam(list, view, samples, opts)
                 nsD, nsRamp = pDCore, pRampCore
                 nsWantPulse = wantCorePulse
             end
+            if dev then dev.scopeBegin(dev.SLOT.beam_proj) end
             local rc = projectLayerRuns(view, sCx, sCy, sCz, sCoreA, sCorePb, hardOcc, occEdges, ghostMult, samples, n, refX, refY)
-            corePolyCount = rc > 0
-                and buildDensePolysFromRuns(rc, occIntervals, smoothCount, occFade, ghostMult, coreHasNear, coreLo, coreHi)
-                or 0
+            if dev then dev.scopeEnd(dev.SLOT.beam_proj) end
+            if rc > 0 then
+                if dev then dev.scopeBegin(dev.SLOT.beam_dense) end
+                corePolyCount = buildDensePolysFromRuns(rc, occIntervals, smoothCount, occFade, ghostMult, coreHasNear, coreLo, coreHi)
+                if dev then dev.scopeEnd(dev.SLOT.beam_dense) end
+            else
+                corePolyCount = 0
+            end
         end
         if corePolyCount > 0 then
             local cLo = isDriving and 0.95 or 0.75
             local cHi = isDriving and 2.80 or 2.15
             local effCoreSL = wantCoreSteady and sCoreL or pCoreL
+            if dev then dev.setDrawLayer("core"); dev.scopeBegin(dev.SLOT.beam_submit) end
             drawCorePolys(list, corePolyCount, rgbR, rgbG, rgbB, sCoreW, pCoreW, effCoreSL, pCoreL, refPx, cLo, cHi)
+            if dev then dev.scopeEnd(dev.SLOT.beam_submit) end
         end
     end
 
@@ -1838,29 +1858,42 @@ function Render.drawSplineBeam(list, view, samples, opts)
                 nsWantPulse = wantRibbonPulse
             end
         end
+        if dev then dev.scopeBegin(dev.SLOT.beam_proj) end
         local rcL = morphRib
             and projectMorphingRibbonRuns(view, -1.0, sLx, sLy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult,
                 samples, n, refX, refY, zOffset, sRibR, pRibR, pDRib, pRampRib,
                 hasWorldPulse, hasRibNear, ribNearLo, ribNearHi, masterOp, isDriving, pBackFade)
             or projectLayerRuns(view, sLx, sLy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult, samples, n, refX, refY)
+        if dev then dev.scopeEnd(dev.SLOT.beam_proj) end
         if rcL > 0 then
+            if dev then dev.scopeBegin(dev.SLOT.beam_dense) end
             local pcL = buildDensePolysFromRuns(rcL, occIntervals, smoothCount, occFade, ghostMult, ribHasNear, ribLo, ribHi)
+            if dev then dev.scopeEnd(dev.SLOT.beam_dense) end
             if pcL > 0 then
+                if dev then dev.setDrawLayer("ribbon"); dev.scopeBegin(dev.SLOT.beam_submit) end
                 drawRibbonPolys(list, pcL, rgbR, rgbG, rgbB, sRibW, pRibW, effRibSL, pRibL, refPx, rLo, rHi)
+                if dev then dev.scopeEnd(dev.SLOT.beam_submit) end
             end
         end
+        if dev then dev.scopeBegin(dev.SLOT.beam_proj) end
         local rcR = morphRib
             and projectMorphingRibbonRuns(view, 1.0, sRx, sRy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult,
                 samples, n, refX, refY, zOffset, sRibR, pRibR, pDRib, pRampRib,
                 hasWorldPulse, hasRibNear, ribNearLo, ribNearHi, masterOp, isDriving, pBackFade)
             or projectLayerRuns(view, sRx, sRy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult, samples, n, refX, refY)
+        if dev then dev.scopeEnd(dev.SLOT.beam_proj) end
         if rcR > 0 then
+            if dev then dev.scopeBegin(dev.SLOT.beam_dense) end
             local pcR = buildDensePolysFromRuns(rcR, occIntervals, smoothCount, occFade, ghostMult, ribHasNear, ribLo, ribHi)
+            if dev then dev.scopeEnd(dev.SLOT.beam_dense) end
             if pcR > 0 then
+                if dev then dev.setDrawLayer("ribbon"); dev.scopeBegin(dev.SLOT.beam_submit) end
                 drawRibbonPolys(list, pcR, rgbR, rgbG, rgbB, sRibW, pRibW, effRibSL, pRibL, refPx, rLo, rHi)
+                if dev then dev.scopeEnd(dev.SLOT.beam_submit) end
             end
         end
     end
+    if dev then dev.setDrawLayer("other") end
     nsActive = false
 end
 

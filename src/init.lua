@@ -8,6 +8,12 @@ local Audio = require("audio")
 local Profiles = require("profiles")
 local UI = require("ui")
 local Perf = require("perf")
+local okDev, Dev = pcall(require, "kn_dev")
+if not (okDev and type(Dev) == "table") then
+    Dev = nil
+else
+    Perf.dev = Dev
+end
 
 local CONFIG_PATH = "config.json"
 local PROFILES_PATH = "profiles.json"
@@ -70,6 +76,7 @@ local loadingHoldTimer = 0.0
 local loadingLockActive = false
 local loadingLockTimer = 0.10
 local lastUpdateWallSec = 0.0
+local lastFrameDt = 0.016
 
 local state = {
     visible = false,
@@ -247,6 +254,7 @@ local function triggerPulse(reason, isManual, visualOnly)
         or math.max(0.12, sharedDecay, calloutDecay)
     local spd = math.max(2.0, prof.pulseSpeed or (state.isDriving and 125.0 or 30.0))
     local reach = prof.pulseReach or (state.isDriving and 210.0 or 58.0)
+    if Dev then Dev.repro.recordEvent(runtimeSec, "pulse", tostring(reason or "manual")) end
     if isFlight then
         -- Scale aerial pulses across the extended flight sightline and keep them outrunning high-speed flight.
         local fScale = Config.flightFarScale(cfg, curSpd)
@@ -768,9 +776,11 @@ local function checkOverlayHide()
 end
 
 local function updateContext(dt)
+    if Dev then Dev.scopeBegin(Dev.SLOT.ctx_sys) end
     initEnums()
     local player = Game.GetPlayer()
     if not IsDefined(player) then
+        if Dev then Dev.scopeEnd(Dev.SLOT.ctx_sys) end
         raceHudActive = false
         loadingLockActive = false
         loadingLockTimer = 0.10
@@ -785,21 +795,25 @@ local function updateContext(dt)
     state.playerPos = playerPosBuf
 
     if not cfg.enabled then
+        if Dev then Dev.scopeEnd(Dev.SLOT.ctx_sys) end
         Races.restoreVanillaChevrons()
         return setHidden("disabled", true)
     end
 
     local sysHard = checkSystemHardHide(player, dt)
+    if Dev then Dev.scopeEnd(Dev.SLOT.ctx_sys) end
     if sysHard then
         return setHidden(sysHard, true)
     end
 
+    if Dev then Dev.scopeBegin(Dev.SLOT.ctx_loco_psm) end
     local vehicle = player:GetMountedVehicle()
     local mounted = IsDefined(vehicle)
     local psm = player:GetPlayerStateMachineBlackboard()
     updateLocomotionState(vehicle, mounted, psm)
 
     local psmHard = checkPsmHardHide(psm, mounted)
+    if Dev then Dev.scopeEnd(Dev.SLOT.ctx_loco_psm) end
     if psmHard then
         return setHidden(psmHard, true)
     end
@@ -807,7 +821,9 @@ local function updateContext(dt)
     if cfg.hideWithoutRadarLens then
         if radarLensTimer >= 0.25 then
             radarLensTimer = 0.0
+            if Dev then Dev.scopeBegin(Dev.SLOT.ctx_ic_radar) end
             state.hasRadarLens = World.hasRadarLens(player)
+            if Dev then Dev.scopeEnd(Dev.SLOT.ctx_ic_radar) end
         end
         if not state.hasRadarLens then
             return setHidden("no_radar_lens", false)
@@ -816,7 +832,9 @@ local function updateContext(dt)
         state.hasRadarLens = true
     end
 
+    if Dev then Dev.scopeBegin(Dev.SLOT.ctx_overlay) end
     local overlayHide = checkOverlayHide()
+    if Dev then Dev.scopeEnd(Dev.SLOT.ctx_overlay) end
     if overlayHide then
         return setHidden(overlayHide, false)
     end
@@ -1085,10 +1103,39 @@ registerForEvent("onInit", function()
     end
     Audio.stopTrace(0.05, true)
     Audio.ensureTracerReady(true)
+    if Dev then
+        Dev.onInit({
+            cfg = cfg,
+            state = state,
+            triggerPulse = triggerPulse,
+            clearPulse = function()
+                pulse.waves = {}
+                pulse.active = false
+            end,
+            resetOcc = function()
+                occlusionMap = {}
+                resetOccSnapshot()
+                occDue = true
+                occTimer = 0.0
+            end,
+            forceRebuild = function()
+                currentRoute = nil
+                routeTimer = 0.15
+                resetOccSnapshot()
+                occDue = true
+            end,
+            hotFunctions = {
+                Render.drawSplineBeam,
+                World.computeRouteOcclusion,
+                World.refreshNearOcclusion,
+            },
+        })
+    end
     spdlog.info("[KiroshiNav] Initialized.")
 end)
 
 registerForEvent("onShutdown", function()
+    if Dev then Dev.onShutdown() end
     Races.restoreVanillaChevrons()
 end)
 
@@ -1122,14 +1169,35 @@ registerInput("kiroshi_nav_perf_record", "Record KiroshiNav Perf Trace (30s)", f
     end
 end)
 
+if Dev then
+    registerInput("kiroshi_nav_dev_repro_dump", "KiroshiNav Dev: Save Last 30s Repro", function(isDown)
+        if isDown then
+            Dev.repro.dump("")
+        end
+    end)
+end
+
 registerForEvent("onUpdate", function(dt)
     if not dt or dt <= 0 or dt > 0.5 then dt = 0.016 end
+    lastFrameDt = dt
+    if Dev then
+        Dev.prof.beginUpdate(dt)
+        if Dev.override.bypassAll then
+            Dev.prof.endUpdate(nil)
+            return
+        end
+        Dev.scopeBegin(Dev.SLOT.upd_total)
+    end
     local prof = Perf.enabled
     local t0, ctxMs, audioMs, progressMs, routeMs, occMs = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
-    local routeTick, routeRebuilt, occRan = false, false, false
+    local routeTick, routeRebuilt, occRan, occNearRan = false, false, false, false
     if prof then Perf.beginUpdate(dt) end
 
     runtimeSec = runtimeSec + dt
+    if Dev then
+        Dev.syncReproPause()
+        Dev.repro.setClock(runtimeSec, dt)
+    end
     radarLensTimer = radarLensTimer + dt
     loadingLockTimer = loadingLockTimer + dt
     lastUpdateWallSec = Perf.nowSec()
@@ -1149,12 +1217,32 @@ registerForEvent("onUpdate", function(dt)
 
     -- Always update AudioXL voices (including UI auditions).
     if prof then t0 = Perf.nowSec() end
+    if Dev then Dev.scopeBegin(Dev.SLOT.audio_upd) end
     Audio.update(dt, state.playerPos, cfg)
+    if Dev then Dev.scopeEnd(Dev.SLOT.audio_upd) end
     if prof then audioMs = audioMs + (Perf.nowSec() - t0) * 1000.0 end
 
     if prof then t0 = Perf.nowSec() end
+    if Dev then Dev.scopeBegin(Dev.SLOT.ctx_total) end
     local ctxOk = updateContext(dt)
+    if Dev then Dev.scopeEnd(Dev.SLOT.ctx_total) end
     if prof then ctxMs = (Perf.nowSec() - t0) * 1000.0 end
+
+    if Dev and Dev.override.idleCtxOnly then
+        perfFlags.isDriving = state.isDriving
+        perfFlags.visible = state.visible
+        perfFlags.pulseActive = pulse.active
+        perfFlags.pulseWaves = #pulse.waves
+        perfFlags.routeTick = false
+        perfFlags.routeRebuilt = false
+        perfFlags.occRan = false
+        perfFlags.occNearRan = false
+        perfFlags.samples = (currentRoute and currentRoute.samples) and #currentRoute.samples or 0
+        if prof then Perf.endUpdate(ctxMs, audioMs, progressMs, routeMs, occMs, perfFlags) end
+        Dev.scopeEnd(Dev.SLOT.upd_total)
+        Dev.prof.endUpdate(perfFlags)
+        return
+    end
 
     if not ctxOk then
         state.prevPlayerPos = nil
@@ -1209,7 +1297,10 @@ registerForEvent("onUpdate", function(dt)
         if state.visAlpha <= 0.005 then
             fadeRoute = nil
         end
-        if prof then
+        if Dev then
+            Dev.repro.recordFrame(runtimeSec, dt, state, pulse)
+        end
+        if prof or Dev then
             perfFlags.isDriving = state.isDriving
             perfFlags.visible = false
             perfFlags.pulseActive = pulse.active
@@ -1217,8 +1308,13 @@ registerForEvent("onUpdate", function(dt)
             perfFlags.routeTick = routeTick
             perfFlags.routeRebuilt = routeRebuilt
             perfFlags.occRan = false
+            perfFlags.occNearRan = false
             perfFlags.samples = (currentRoute and currentRoute.samples) and #currentRoute.samples or 0
-            Perf.endUpdate(ctxMs, audioMs, progressMs, routeMs, occMs, perfFlags)
+            if prof then Perf.endUpdate(ctxMs, audioMs, progressMs, routeMs, occMs, perfFlags) end
+            if Dev then
+                Dev.scopeEnd(Dev.SLOT.upd_total)
+                Dev.prof.endUpdate(perfFlags)
+            end
         end
         return
     end
@@ -1335,7 +1431,9 @@ registerForEvent("onUpdate", function(dt)
 
     if currentRoute then
         if prof then t0 = Perf.nowSec() end
+        if Dev then Dev.scopeBegin(Dev.SLOT.route_prog) end
         Route.updatePlayerProgress(currentRoute, state.playerPos)
+        if Dev then Dev.scopeEnd(Dev.SLOT.route_prog) end
         if prof then progressMs = progressMs + (Perf.nowSec() - t0) * 1000.0 end
     end
     if fadeRoute then
@@ -1355,7 +1453,9 @@ registerForEvent("onUpdate", function(dt)
         if prof then t0 = Perf.nowSec() end
         local prevRoute = currentRoute
         local swimMode = state.isDiving and "diving" or (state.isSwimming and "surface" or nil)
+        if Dev then Dev.scopeBegin(Dev.SLOT.route_sync) end
         local synced, changeEvent, rebuilt, err = Route.sync(cfg, state.playerPos, state.isDriving, currentRoute, state.forward2D, swimMode, fillRaceCtx(elapsed))
+        if Dev then Dev.scopeEnd(Dev.SLOT.route_sync) end
         lastError = err
         currentRoute = synced
         if not synced then
@@ -1369,6 +1469,7 @@ registerForEvent("onUpdate", function(dt)
             resetOccSnapshot()
             occDue = true
             occTimer = 0.0
+            if Dev then Dev.repro.recordRouteSnapshot(runtimeSec, synced, changeEvent or "rebuild") end
             if prevRoute and changeEvent ~= "new_route" then
                 remapPulseWaves(prevRoute, synced)
             end
@@ -1397,7 +1498,12 @@ registerForEvent("onUpdate", function(dt)
         end
         if synced then
             if not rebuilt then
-                Route.refreshUnsnapped(synced, state.isDriving)
+                if Dev then Dev.scopeBegin(Dev.SLOT.route_refresh) end
+                local refreshed = Route.refreshUnsnapped(synced, state.isDriving)
+                if Dev then
+                    Dev.scopeEnd(Dev.SLOT.route_refresh)
+                    if refreshed then Dev.repro.recordRouteSnapshot(runtimeSec, synced, "refresh_unsnapped") end
+                end
             end
             if changeEvent == "new_route" then
                 state.lastRouteChangeAt = runtimeSec
@@ -1420,13 +1526,17 @@ registerForEvent("onUpdate", function(dt)
     end
 
     if state.inRace or Races.getHiddenChevronTrackId() then
+        if Dev then Dev.scopeBegin(Dev.SLOT.races) end
         syncRaceChevrons()
+        if Dev then Dev.scopeEnd(Dev.SLOT.races) end
     end
 
     if prof then t0 = Perf.nowSec() end
+    if Dev then Dev.scopeBegin(Dev.SLOT.route_prog) end
     local overspeedH = computeOverspeedHorizon(state.horizon)
     state.activeManeuver, state.chainedManeuver = selectUpcomingManeuver(currentRoute, state.horizon, overspeedH)
     state.turnUrgency = computeTurnUrgency(state.activeManeuver)
+    if Dev then Dev.scopeEnd(Dev.SLOT.route_prog) end
     if prof then progressMs = progressMs + (Perf.nowSec() - t0) * 1000.0 end
 
     -- Mount pulse: waits for climb-in (and ignition if hideWhenVehicleOff) plus a 0.15s delay unless rolling.
@@ -1505,6 +1615,7 @@ registerForEvent("onUpdate", function(dt)
     -- Pass dest maneuver separately so a close final corner does not block arrival audio.
     if state.visible and currentRoute and not state.wrongWay then
         if prof then t0 = Perf.nowSec() end
+        if Dev then Dev.scopeBegin(Dev.SLOT.audio_upd) end
         audioCtx.maneuver = state.activeManeuver
         audioCtx.destManeuver = currentRoute.maneuvers and currentRoute.maneuvers[#currentRoute.maneuvers] or nil
         audioCtx.routeSamples = currentRoute.samples
@@ -1516,6 +1627,7 @@ registerForEvent("onUpdate", function(dt)
         audioCtx.pulseReach = nil
         audioCtx.urgency = state.turnUrgency
         Audio.checkManeuver(audioCtx)
+        if Dev then Dev.scopeEnd(Dev.SLOT.audio_upd) end
         if prof then audioMs = audioMs + (Perf.nowSec() - t0) * 1000.0 end
     end
 
@@ -1647,7 +1759,9 @@ registerForEvent("onUpdate", function(dt)
                 occDue = false
                 occNearTimer = 0.0
                 if prof then t0 = Perf.nowSec() end
+                if Dev then Dev.scopeBegin(Dev.SLOT.view_upd) end
                 local view = World.captureView(occViewBuf)
+                if Dev then Dev.scopeEnd(Dev.SLOT.view_upd) end
                 local canSkipStatic = (not occDynamic)
                     and (not pulse.active)
                     and currentRoute == occLastRoute
@@ -1664,17 +1778,25 @@ registerForEvent("onUpdate", function(dt)
                     local camFastPan = (occLastRoute ~= currentRoute) or (occLastTargets ~= occTargets) or (not view) or (not view.forward)
                         or ((view.forward.x * occLastFwdX + view.forward.y * occLastFwdY + view.forward.z * occLastFwdZ) < 0.9985)
                     occRan = true
+                    if Dev then Dev.scopeBegin(Dev.SLOT.occ_full) end
                     occlusionMap = World.computeRouteOcclusion(view, currentRoute, state, pulse, cfg)
+                    if Dev then
+                        Dev.scopeEnd(Dev.SLOT.occ_full)
+                        Dev.repro.commitOccPass(runtimeSec, false, occlusionMap)
+                    end
                     recordOccSnapshot(view, currentRoute, pulse.active, curManS, cfg.occlusionMode, occTargets)
                     occNextStep = camFastPan and fastOccStep or cruiseOccStep
                 end
                 if prof then occMs = (Perf.nowSec() - t0) * 1000.0 end
             elseif state.isDriving and occDynamic
+                and (not (Dev and Dev.override.disableNearRefresh))
                 and occNearTimer >= 0.0150
                 and (pulse.active or Config.hasVisibleSteady(profCur, true)) then
                 occNearTimer = 0.0
                 if prof then t0 = Perf.nowSec() end
+                if Dev then Dev.scopeBegin(Dev.SLOT.view_upd) end
                 local view = World.captureView(occViewBuf)
+                if Dev then Dev.scopeEnd(Dev.SLOT.view_upd) end
                 local parkedStill = (state.speed or 0.0) < 0.15
                     and (not pulse.active)
                     and currentRoute == occLastRoute
@@ -1690,14 +1812,25 @@ registerForEvent("onUpdate", function(dt)
                         occDue = true
                         occTimer = 0.0
                     end
+                    occNearRan = true
+                    if Dev then Dev.scopeBegin(Dev.SLOT.occ_near) end
                     occlusionMap = World.refreshNearOcclusion(view, currentRoute, state, cfg, pulse)
+                    if Dev then
+                        Dev.scopeEnd(Dev.SLOT.occ_near)
+                        Dev.repro.commitOccPass(runtimeSec, true, occlusionMap)
+                    end
                 end
                 if prof then occMs = (Perf.nowSec() - t0) * 1000.0 end
             end
         end
     end
 
-    if prof then
+    if Dev then
+        Dev.updateGeom(currentRoute, state, occlusionMap, cfg)
+        Dev.repro.recordFrame(runtimeSec, dt, state, pulse)
+    end
+
+    if prof or Dev then
         perfFlags.isDriving = state.isDriving
         perfFlags.visible = state.visible
         perfFlags.pulseActive = pulse.active
@@ -1705,8 +1838,13 @@ registerForEvent("onUpdate", function(dt)
         perfFlags.routeTick = routeTick
         perfFlags.routeRebuilt = routeRebuilt
         perfFlags.occRan = occRan
+        perfFlags.occNearRan = occNearRan
         perfFlags.samples = (currentRoute and currentRoute.samples) and #currentRoute.samples or 0
-        Perf.endUpdate(ctxMs, audioMs, progressMs, routeMs, occMs, perfFlags)
+        if prof then Perf.endUpdate(ctxMs, audioMs, progressMs, routeMs, occMs, perfFlags) end
+        if Dev then
+            Dev.scopeEnd(Dev.SLOT.upd_total)
+            Dev.prof.endUpdate(perfFlags)
+        end
     end
 end)
 
@@ -1781,14 +1919,230 @@ local function drawRouteBeam(list, view, route, rgb, occMap, profile, steadyMask
     beamDrawOpts.wipeBand = wipeBand or 24.0
     local tStart = prof and Perf.nowSec() or 0.0
     if prof then Perf.curDrawOps = 0 end
+    if Dev and Dev.hide2dBeam() then return 0.0, 0 end
+    if Dev then Dev.scopeBegin(Dev.SLOT.beam_total) end
     Render.drawSplineBeam(list, view, route.samples, beamDrawOpts)
+    if Dev then Dev.scopeEnd(Dev.SLOT.beam_total) end
     if prof then
         return (Perf.nowSec() - tStart) * 1000.0, Perf.curDrawOps
     end
     return 0.0, 0
 end
 
-registerForEvent("onDraw", function()
+local function drawOverlayContent(list, view, profile, rgb, isFlight, zOff, visAlpha, lumBoost, urgency, prof, t0)
+    local viewMs, beamMs, calloutMs = 0.0, 0.0, 0.0
+    local drawBeam, drawCall = 0, 0
+
+    local m = state.activeManeuver
+    local steadyVisible = Config.hasVisibleSteady(profile, state.isDriving)
+    local wipeActive = (fadeRoute ~= nil and fadeRoute.samples ~= nil and #fadeRoute.samples >= 2)
+    local wipeFront, wipeBand, fadeOutCap = 0.0, 24.0, 0.0
+    local calloutWipe = 1.0
+    if wipeActive then
+        local fu = math.max(0.0, math.min(1.0, fadeElapsed / math.max(0.05, fadeDuration)))
+        local u = fu * fu * (3.0 - 2.0 * fu)
+        local curFar = Config.maxFarFade(profile, state.isDriving) * computeFarScale(isFlight)
+        local oldFar = Config.maxFarFade(profile, state.isDriving) * computeFarScale(fadeRoute.isFlight == true)
+        local maxReach = math.max(curFar, oldFar, (pulse.active and pulse.reach) or (profile.pulseReach or 0.0), state.horizon or 0.0)
+        local maxS = math.max(fadeRoute.samples[#fadeRoute.samples].s or 0.0, currentRoute.samples[#currentRoute.samples].s or 0.0)
+        local sweepReach = math.max(18.0, math.min(maxReach, maxS))
+        if isFlight or fadeRoute.isFlight then
+            wipeBand = math.max(45.0, math.min(240.0, sweepReach * 0.22))
+        elseif state.isDriving then
+            wipeBand = math.max(16.0, math.min(36.0, sweepReach * 0.22))
+        else
+            wipeBand = math.max(5.0, math.min(14.0, sweepReach * 0.25))
+        end
+        local startS = -4.0
+        local endS = sweepReach + wipeBand
+        wipeFront = startS + (endS - startS) * u
+        local tailT = math.max(0.0, math.min(1.0, (fu - 0.82) / 0.18))
+        fadeOutCap = 1.0 - tailT * tailT * (3.0 - 2.0 * tailT)
+        if m and not hasMatchingManeuver(fadeRoute, m, state.isDriving) then
+            calloutWipe = 1.0 - Render.smoothstep(wipeFront - wipeBand, wipeFront, m.s or 0.0)
+        end
+    end
+
+    if prof then viewMs = (Perf.nowSec() - t0) * 1000.0 end
+
+    -- Route recalc / new waypoint spatial smoothstep wipe: outgoing beam dissolves ahead of front.
+    local overspeedH = computeOverspeedHorizon(state.horizon)
+    local effH = math.max(state.horizon, overspeedH)
+    if wipeActive and fadeOutCap > 0.005 then
+        local fSteadyMask = nil
+        if steadyVisible then
+            if profile.steadyScope == "turns" then
+                local fm = selectUpcomingManeuver(fadeRoute, state.horizon, overspeedH)
+                if fm then
+                    local fWeight = computeManeuverDistWeight(fm, effH, state.isDriving, 0.0)
+                    fSteadyMask = makeTurnSteadyMask(fm, profile, fWeight)
+                end
+            else
+                fSteadyMask = Render.makeLayerSteadyMasks(profile, fadeRoute.totalDist, state.isDriving, computeFarScale(fadeRoute.isFlight == true))
+            end
+        end
+        local fPulseMask = pulse.active and Render.makeLayerPulseMasks(pulse.waves, profile, 0.5, fadeRoute, state.isDriving) or nil
+        local fOccMap = nil
+        if cfg.occlusionMode ~= "off" and fadeOccArcCount > 0 then
+            local fArc = fadeRoute.playerArc or 0.0
+            for k = 1, fadeOccArcCount do
+                local arcIv = fadeOccArcPool[k]
+                local dst = fadeOccDrawPool[k]
+                if not dst then
+                    dst = { 0.0, 0.0 }
+                    fadeOccDrawPool[k] = dst
+                end
+                dst[1] = arcIv[1] - fArc
+                dst[2] = arcIv[2] - fArc
+                fadeOccIntervals[k] = dst
+            end
+            for k = fadeOccArcCount + 1, #fadeOccIntervals do
+                fadeOccIntervals[k] = nil
+            end
+            fOccMap = fadeOccMap
+        end
+        local ms, ops = drawRouteBeam(
+            list, view, fadeRoute, Route.colorForState(fadeRoute.state, cfg),
+            fOccMap, profile, fSteadyMask, fPulseMask, visAlpha * fadeOutCap, lumBoost, prof,
+            -1, wipeFront, wipeBand
+        )
+        beamMs = beamMs + ms
+        drawBeam = drawBeam + ops
+    end
+
+    local steadyMaskFn = nil
+    local turnAlpha = 0.0
+
+    if m then
+        local distWeight = computeManeuverDistWeight(m, effH, state.isDriving, urgency)
+        turnAlpha = cfg.opacity * visAlpha * calloutWipe * distWeight
+        if not state.isDriving then
+            turnAlpha = turnAlpha * 0.80
+        end
+        if steadyVisible and profile.steadyScope == "turns" then
+            steadyMaskFn = makeTurnSteadyMask(m, profile, distWeight)
+        end
+    end
+
+    if steadyVisible and profile.steadyScope ~= "turns" then
+        steadyMaskFn = Render.makeLayerSteadyMasks(profile, currentRoute.totalDist, state.isDriving, computeFarScale(isFlight))
+    end
+
+    local pulseMaskFn = pulse.active and Render.makeLayerPulseMasks(pulse.waves, profile, 0.5, currentRoute, state.isDriving) or nil
+    local curMs, curOps = drawRouteBeam(
+        list, view, currentRoute, rgb, occlusionMap, profile, steadyMaskFn, pulseMaskFn, visAlpha, lumBoost, prof,
+        wipeActive and 1 or 0, wipeFront, wipeBand
+    )
+    beamMs = beamMs + curMs
+    drawBeam = drawBeam + curOps
+
+    if prof then Perf.curDrawOps = 0; t0 = Perf.nowSec() end
+    if m then
+        local calloutPulse = (pulseMaskFn and pulseMaskFn.callout) and (pulseMaskFn.callout(m) or 0.0) or 0.0
+        calloutDrawOpts.rgb = rgb
+        calloutDrawOpts.isDriving = state.isDriving
+        calloutDrawOpts.isFlight = isFlight
+        calloutDrawOpts.playerPos = state.playerPos
+        calloutDrawOpts.cfg = cfg
+        calloutDrawOpts.pulseBoost = calloutPulse
+        calloutDrawOpts.samples = currentRoute.samples
+        calloutDrawOpts.occMap = occlusionMap
+        calloutDrawOpts.timeSec = runtimeSec
+        calloutDrawOpts.lumBoost = lumBoost
+
+        if m.kind == "turn" then
+            if profile.showCallout then
+                local m2 = state.chainedManeuver
+                calloutDrawOpts.chainedNext = m2
+                if m2 and m2.kind == "turn" then
+                    local w2 = computeManeuverDistWeight(m2, effH, state.isDriving, 0.0)
+                    local wipe2 = (not wipeActive or hasMatchingManeuver(fadeRoute, m2, state.isDriving))
+                        and 1.0
+                        or (1.0 - Render.smoothstep(wipeFront - wipeBand, wipeFront, m2.s or 0.0))
+                    local a2 = cfg.opacity * visAlpha * wipe2 * w2
+                    if not state.isDriving then a2 = a2 * 0.80 end
+                    calloutDrawOpts.chainedAlpha = a2
+                else
+                    calloutDrawOpts.chainedAlpha = nil
+                end
+                calloutDrawOpts.alpha = turnAlpha
+                calloutDrawOpts.urgency = urgency
+                if Dev then Dev.scopeBegin(Dev.SLOT.callouts_total) end
+                Callouts.drawTurnCallout(list, view, m, calloutDrawOpts)
+                if Dev then Dev.scopeEnd(Dev.SLOT.callouts_total) end
+            end
+        elseif m.kind == "dest" then
+            local destThresh = state.isDriving and 80.0 or 25.0
+            if (not currentRoute.isMovingTarget) and m.s <= destThresh then
+                local ringR = profile.destinationRadius or 0.0
+                local rOcc = ringOccMult(m.idx)
+                if ringR > 0.01 and rOcc > 0.01 then
+                    ringDrawOpts.radius = ringR
+                    ringDrawOpts.zOffset = zOff
+                    ringDrawOpts.rgb = rgb
+                    ringDrawOpts.alpha = turnAlpha * rOcc
+                    ringDrawOpts.timeSec = runtimeSec
+                    if Dev then Dev.setDrawLayer("ring"); Dev.scopeBegin(Dev.SLOT.dest_ring) end
+                    Callouts.drawDestinationRing(list, view, m.pos, ringDrawOpts)
+                    if Dev then Dev.scopeEnd(Dev.SLOT.dest_ring); Dev.setDrawLayer("other") end
+                end
+                if profile.showDestinationCallout ~= false then
+                    calloutDrawOpts.chainedNext = nil
+                    calloutDrawOpts.chainedAlpha = nil
+                    calloutDrawOpts.alpha = turnAlpha * 0.85
+                    calloutDrawOpts.urgency = 0.0
+                    if Dev then Dev.scopeBegin(Dev.SLOT.callouts_total) end
+                    Callouts.drawTurnCallout(list, view, m, calloutDrawOpts)
+                    if Dev then Dev.scopeEnd(Dev.SLOT.callouts_total) end
+                end
+            end
+        elseif m.kind == "portal" then
+            local portalThresh = state.isDriving and 70.0 or 28.0
+            if m.s <= portalThresh then
+                local ringR = profile.destinationRadius or 0.0
+                local rOcc = ringOccMult(m.idx)
+                if ringR > 0.01 and rOcc > 0.01 then
+                    ringDrawOpts.radius = ringR * 0.92
+                    ringDrawOpts.zOffset = zOff
+                    ringDrawOpts.rgb = rgb
+                    ringDrawOpts.alpha = turnAlpha * rOcc
+                    ringDrawOpts.timeSec = runtimeSec
+                    if Dev then Dev.setDrawLayer("ring"); Dev.scopeBegin(Dev.SLOT.dest_ring) end
+                    Callouts.drawPortalThreshold(list, view, m, ringDrawOpts)
+                    if Dev then Dev.scopeEnd(Dev.SLOT.dest_ring); Dev.setDrawLayer("other") end
+                end
+                if profile.showCallout then
+                    calloutDrawOpts.chainedNext = nil
+                    calloutDrawOpts.chainedAlpha = nil
+                    calloutDrawOpts.alpha = turnAlpha * 0.85
+                    calloutDrawOpts.urgency = 0.0
+                    if Dev then Dev.scopeBegin(Dev.SLOT.callouts_total) end
+                    Callouts.drawTurnCallout(list, view, m, calloutDrawOpts)
+                    if Dev then Dev.scopeEnd(Dev.SLOT.callouts_total) end
+                end
+            end
+        end
+    end
+
+    if isUTurnEnabled() and state.uTurnAlpha > 0.02 and (not (Dev and Dev.override.calloutMode == "off")) then
+        uTurnDrawOpts.rgb = rgb
+        uTurnDrawOpts.alpha = state.uTurnAlpha * cfg.opacity * visAlpha
+        uTurnDrawOpts.pulseBoost = pulse.active
+        uTurnDrawOpts.timeSec = runtimeSec
+        uTurnDrawOpts.lumBoost = lumBoost
+        uTurnDrawOpts.cfg = cfg
+        if Dev then Dev.setDrawLayer("call_uturn"); Dev.scopeBegin(Dev.SLOT.call_uturn) end
+        Callouts.drawUTurnIndicator(list, view, uTurnDrawOpts)
+        if Dev then Dev.scopeEnd(Dev.SLOT.call_uturn); Dev.setDrawLayer("other") end
+    end
+    if prof then
+        calloutMs = (Perf.nowSec() - t0) * 1000.0
+        drawCall = Perf.curDrawOps
+    end
+    return viewMs, beamMs, calloutMs, drawBeam, drawCall
+end
+
+local function runDrawBody()
     local prof = Perf.enabled
     local uiOpen = overlayOpen and cfg.showWindow
     if prof then Perf.beginDraw() end
@@ -1805,7 +2159,9 @@ registerForEvent("onDraw", function()
         uiDrawCtx.configPath = CONFIG_PATH
         uiDrawCtx.profilesPath = PROFILES_PATH
         uiDrawCtx.triggerPulse = triggerPulse
+        if Dev then Dev.scopeBegin(Dev.SLOT.draw_ui) end
         UI.draw(uiDrawCtx)
+        if Dev then Dev.scopeEnd(Dev.SLOT.draw_ui) end
     end
     if prof then Perf.markOverlayStart(uiOpen) end
 
@@ -1820,10 +2176,15 @@ registerForEvent("onDraw", function()
     local t0, viewMs, beamMs, calloutMs = 0.0, 0.0, 0.0, 0.0
     local drawBeam, drawCall = 0, 0
     if prof then t0 = Perf.nowSec() end
+    if Dev then Dev.scopeBegin(Dev.SLOT.view_draw) end
     local view = World.captureView(drawViewBuf)
+    if Dev then Dev.scopeEnd(Dev.SLOT.view_draw) end
     if not view then
         if prof then Perf.endDraw((Perf.nowSec() - t0) * 1000.0, 0.0, 0.0, 0, 0, uiOpen) end
         return
+    end
+    if Dev then
+        Dev.repro.attachView(view)
     end
 
     local profile = state.isDriving and cfg.driving or cfg.walking
@@ -1834,208 +2195,79 @@ registerForEvent("onDraw", function()
     local lumBoost = 1.0 + (cfg.autoExposure and (state.daylightFactor * (cfg.daylightBoost or 0.28)) or 0.0)
     local urgency = state.turnUrgency or 0.0
 
-    ImGui.SetNextWindowPos(0, 0, ImGuiCond.Always)
-    ImGui.SetNextWindowSize(view.w, view.h, ImGuiCond.Always)
-    if ImGui.Begin("##KiroshiNavOverlay", true, getOverlayFlags()) then
-        local list = ImGui.GetWindowDrawList()
-
-        local m = state.activeManeuver
-        local steadyVisible = Config.hasVisibleSteady(profile, state.isDriving)
-        local wipeActive = (fadeRoute ~= nil and fadeRoute.samples ~= nil and #fadeRoute.samples >= 2)
-        local wipeFront, wipeBand, fadeOutCap = 0.0, 24.0, 0.0
-        local calloutWipe = 1.0
-        if wipeActive then
-            local fu = math.max(0.0, math.min(1.0, fadeElapsed / math.max(0.05, fadeDuration)))
-            local u = fu * fu * (3.0 - 2.0 * fu)
-            local curFar = Config.maxFarFade(profile, state.isDriving) * computeFarScale(isFlight)
-            local oldFar = Config.maxFarFade(profile, state.isDriving) * computeFarScale(fadeRoute.isFlight == true)
-            local maxReach = math.max(curFar, oldFar, (pulse.active and pulse.reach) or (profile.pulseReach or 0.0), state.horizon or 0.0)
-            local maxS = math.max(fadeRoute.samples[#fadeRoute.samples].s or 0.0, currentRoute.samples[#currentRoute.samples].s or 0.0)
-            local sweepReach = math.max(18.0, math.min(maxReach, maxS))
-            if isFlight or fadeRoute.isFlight then
-                wipeBand = math.max(45.0, math.min(240.0, sweepReach * 0.22))
-            elseif state.isDriving then
-                wipeBand = math.max(16.0, math.min(36.0, sweepReach * 0.22))
-            else
-                wipeBand = math.max(5.0, math.min(14.0, sweepReach * 0.25))
-            end
-            local startS = -4.0
-            local endS = sweepReach + wipeBand
-            wipeFront = startS + (endS - startS) * u
-            local tailT = math.max(0.0, math.min(1.0, (fu - 0.82) / 0.18))
-            fadeOutCap = 1.0 - tailT * tailT * (3.0 - 2.0 * tailT)
-            if m and not hasMatchingManeuver(fadeRoute, m, state.isDriving) then
-                calloutWipe = 1.0 - Render.smoothstep(wipeFront - wipeBand, wipeFront, m.s or 0.0)
-            end
+    local ovMode = Dev and Dev.override.overlayMode or "normal"
+    if ovMode == "empty_window" then
+        if Dev then Dev.scopeBegin(Dev.SLOT.draw_win) end
+        ImGui.SetNextWindowPos(0, 0, ImGuiCond.Always)
+        ImGui.SetNextWindowSize(view.w, view.h, ImGuiCond.Always)
+        if ImGui.Begin("##KiroshiNavOverlay", true, getOverlayFlags()) then
+            local _ = ImGui.GetWindowDrawList()
         end
-
-        if prof then viewMs = (Perf.nowSec() - t0) * 1000.0 end
-
-        -- Route recalc / new waypoint spatial smoothstep wipe: outgoing beam dissolves ahead of front.
-        local overspeedH = computeOverspeedHorizon(state.horizon)
-        local effH = math.max(state.horizon, overspeedH)
-        if wipeActive and fadeOutCap > 0.005 then
-            local fSteadyMask = nil
-            if steadyVisible then
-                if profile.steadyScope == "turns" then
-                    local fm = selectUpcomingManeuver(fadeRoute, state.horizon, overspeedH)
-                    if fm then
-                        local fWeight = computeManeuverDistWeight(fm, effH, state.isDriving, 0.0)
-                        fSteadyMask = makeTurnSteadyMask(fm, profile, fWeight)
-                    end
-                else
-                    fSteadyMask = Render.makeLayerSteadyMasks(profile, fadeRoute.totalDist, state.isDriving, computeFarScale(fadeRoute.isFlight == true))
-                end
+        ImGui.End()
+        if Dev then Dev.scopeEnd(Dev.SLOT.draw_win) end
+    elseif ovMode == "skip_empty_begin" then
+        local hasWork = Config.hasVisibleSteady(profile, state.isDriving)
+            or pulse.active
+            or (fadeRoute ~= nil and fadeRoute.samples ~= nil and #fadeRoute.samples >= 2)
+            or (state.activeManeuver ~= nil)
+            or (isUTurnEnabled() and state.uTurnAlpha > 0.02)
+        if hasWork then
+            if Dev then Dev.scopeBegin(Dev.SLOT.draw_win) end
+            ImGui.SetNextWindowPos(0, 0, ImGuiCond.Always)
+            ImGui.SetNextWindowSize(view.w, view.h, ImGuiCond.Always)
+            local openWin = ImGui.Begin("##KiroshiNavOverlay", true, getOverlayFlags())
+            local list = openWin and ImGui.GetWindowDrawList() or nil
+            if Dev then Dev.scopeEnd(Dev.SLOT.draw_win) end
+            if list then
+                viewMs, beamMs, calloutMs, drawBeam, drawCall = drawOverlayContent(
+                    list, view, profile, rgb, isFlight, zOff, visAlpha, lumBoost, urgency, prof, t0
+                )
             end
-            local fPulseMask = pulse.active and Render.makeLayerPulseMasks(pulse.waves, profile, 0.5, fadeRoute, state.isDriving) or nil
-            local fOccMap = nil
-            if cfg.occlusionMode ~= "off" and fadeOccArcCount > 0 then
-                local fArc = fadeRoute.playerArc or 0.0
-                for k = 1, fadeOccArcCount do
-                    local arcIv = fadeOccArcPool[k]
-                    local dst = fadeOccDrawPool[k]
-                    if not dst then
-                        dst = { 0.0, 0.0 }
-                        fadeOccDrawPool[k] = dst
-                    end
-                    dst[1] = arcIv[1] - fArc
-                    dst[2] = arcIv[2] - fArc
-                    fadeOccIntervals[k] = dst
-                end
-                for k = fadeOccArcCount + 1, #fadeOccIntervals do
-                    fadeOccIntervals[k] = nil
-                end
-                fOccMap = fadeOccMap
-            end
-            local ms, ops = drawRouteBeam(
-                list, view, fadeRoute, Route.colorForState(fadeRoute.state, cfg),
-                fOccMap, profile, fSteadyMask, fPulseMask, visAlpha * fadeOutCap, lumBoost, prof,
-                -1, wipeFront, wipeBand
+            if Dev then Dev.scopeBegin(Dev.SLOT.draw_win) end
+            ImGui.End()
+            if Dev then Dev.scopeEnd(Dev.SLOT.draw_win) end
+        end
+    elseif ovMode == "bg_drawlist" and ImGui.GetBackgroundDrawList then
+        if Dev then Dev.scopeBegin(Dev.SLOT.draw_win) end
+        local list = ImGui.GetBackgroundDrawList()
+        if Dev then Dev.scopeEnd(Dev.SLOT.draw_win) end
+        if list then
+            viewMs, beamMs, calloutMs, drawBeam, drawCall = drawOverlayContent(
+                list, view, profile, rgb, isFlight, zOff, visAlpha, lumBoost, urgency, prof, t0
             )
-            beamMs = beamMs + ms
-            drawBeam = drawBeam + ops
         end
-
-        local steadyMaskFn = nil
-        local turnAlpha = 0.0
-
-        if m then
-            local distWeight = computeManeuverDistWeight(m, effH, state.isDriving, urgency)
-            turnAlpha = cfg.opacity * visAlpha * calloutWipe * distWeight
-            if not state.isDriving then
-                turnAlpha = turnAlpha * 0.80
-            end
-            if steadyVisible and profile.steadyScope == "turns" then
-                steadyMaskFn = makeTurnSteadyMask(m, profile, distWeight)
-            end
+    else
+        if Dev then Dev.scopeBegin(Dev.SLOT.draw_win) end
+        ImGui.SetNextWindowPos(0, 0, ImGuiCond.Always)
+        ImGui.SetNextWindowSize(view.w, view.h, ImGuiCond.Always)
+        local openWin = ImGui.Begin("##KiroshiNavOverlay", true, getOverlayFlags())
+        local list = openWin and ImGui.GetWindowDrawList() or nil
+        if Dev then Dev.scopeEnd(Dev.SLOT.draw_win) end
+        if list then
+            viewMs, beamMs, calloutMs, drawBeam, drawCall = drawOverlayContent(
+                list, view, profile, rgb, isFlight, zOff, visAlpha, lumBoost, urgency, prof, t0
+            )
         end
-
-        if steadyVisible and profile.steadyScope ~= "turns" then
-            steadyMaskFn = Render.makeLayerSteadyMasks(profile, currentRoute.totalDist, state.isDriving, computeFarScale(isFlight))
-        end
-
-        local pulseMaskFn = pulse.active and Render.makeLayerPulseMasks(pulse.waves, profile, 0.5, currentRoute, state.isDriving) or nil
-        local curMs, curOps = drawRouteBeam(
-            list, view, currentRoute, rgb, occlusionMap, profile, steadyMaskFn, pulseMaskFn, visAlpha, lumBoost, prof,
-            wipeActive and 1 or 0, wipeFront, wipeBand
-        )
-        beamMs = beamMs + curMs
-        drawBeam = drawBeam + curOps
-
-        if prof then Perf.curDrawOps = 0; t0 = Perf.nowSec() end
-        if m then
-            local calloutPulse = (pulseMaskFn and pulseMaskFn.callout) and (pulseMaskFn.callout(m) or 0.0) or 0.0
-            calloutDrawOpts.rgb = rgb
-            calloutDrawOpts.isDriving = state.isDriving
-            calloutDrawOpts.isFlight = isFlight
-            calloutDrawOpts.playerPos = state.playerPos
-            calloutDrawOpts.cfg = cfg
-            calloutDrawOpts.pulseBoost = calloutPulse
-            calloutDrawOpts.samples = currentRoute.samples
-            calloutDrawOpts.occMap = occlusionMap
-            calloutDrawOpts.timeSec = runtimeSec
-            calloutDrawOpts.lumBoost = lumBoost
-
-            if m.kind == "turn" then
-                if profile.showCallout then
-                    local m2 = state.chainedManeuver
-                    calloutDrawOpts.chainedNext = m2
-                    if m2 and m2.kind == "turn" then
-                        local w2 = computeManeuverDistWeight(m2, effH, state.isDriving, 0.0)
-                        local wipe2 = (not wipeActive or hasMatchingManeuver(fadeRoute, m2, state.isDriving))
-                            and 1.0
-                            or (1.0 - Render.smoothstep(wipeFront - wipeBand, wipeFront, m2.s or 0.0))
-                        local a2 = cfg.opacity * visAlpha * wipe2 * w2
-                        if not state.isDriving then a2 = a2 * 0.80 end
-                        calloutDrawOpts.chainedAlpha = a2
-                    else
-                        calloutDrawOpts.chainedAlpha = nil
-                    end
-                    calloutDrawOpts.alpha = turnAlpha
-                    calloutDrawOpts.urgency = urgency
-                    Callouts.drawTurnCallout(list, view, m, calloutDrawOpts)
-                end
-            elseif m.kind == "dest" then
-                local destThresh = state.isDriving and 80.0 or 25.0
-                if (not currentRoute.isMovingTarget) and m.s <= destThresh then
-                    local ringR = profile.destinationRadius or 0.0
-                    local rOcc = ringOccMult(m.idx)
-                    if ringR > 0.01 and rOcc > 0.01 then
-                        ringDrawOpts.radius = ringR
-                        ringDrawOpts.zOffset = zOff
-                        ringDrawOpts.rgb = rgb
-                        ringDrawOpts.alpha = turnAlpha * rOcc
-                        ringDrawOpts.timeSec = runtimeSec
-                        Callouts.drawDestinationRing(list, view, m.pos, ringDrawOpts)
-                    end
-                    if profile.showDestinationCallout ~= false then
-                        calloutDrawOpts.chainedNext = nil
-                        calloutDrawOpts.chainedAlpha = nil
-                        calloutDrawOpts.alpha = turnAlpha * 0.85
-                        calloutDrawOpts.urgency = 0.0
-                        Callouts.drawTurnCallout(list, view, m, calloutDrawOpts)
-                    end
-                end
-            elseif m.kind == "portal" then
-                local portalThresh = state.isDriving and 70.0 or 28.0
-                if m.s <= portalThresh then
-                    local ringR = profile.destinationRadius or 0.0
-                    local rOcc = ringOccMult(m.idx)
-                    if ringR > 0.01 and rOcc > 0.01 then
-                        ringDrawOpts.radius = ringR * 0.92
-                        ringDrawOpts.zOffset = zOff
-                        ringDrawOpts.rgb = rgb
-                        ringDrawOpts.alpha = turnAlpha * rOcc
-                        ringDrawOpts.timeSec = runtimeSec
-                        Callouts.drawPortalThreshold(list, view, m, ringDrawOpts)
-                    end
-                    if profile.showCallout then
-                        calloutDrawOpts.chainedNext = nil
-                        calloutDrawOpts.chainedAlpha = nil
-                        calloutDrawOpts.alpha = turnAlpha * 0.85
-                        calloutDrawOpts.urgency = 0.0
-                        Callouts.drawTurnCallout(list, view, m, calloutDrawOpts)
-                    end
-                end
-            end
-        end
-
-        if isUTurnEnabled() and state.uTurnAlpha > 0.02 then
-            uTurnDrawOpts.rgb = rgb
-            uTurnDrawOpts.alpha = state.uTurnAlpha * cfg.opacity * visAlpha
-            uTurnDrawOpts.pulseBoost = pulse.active
-            uTurnDrawOpts.timeSec = runtimeSec
-            uTurnDrawOpts.lumBoost = lumBoost
-            uTurnDrawOpts.cfg = cfg
-            Callouts.drawUTurnIndicator(list, view, uTurnDrawOpts)
-        end
-        if prof then
-            calloutMs = (Perf.nowSec() - t0) * 1000.0
-            drawCall = Perf.curDrawOps
-        end
+        if Dev then Dev.scopeBegin(Dev.SLOT.draw_win) end
+        ImGui.End()
+        if Dev then Dev.scopeEnd(Dev.SLOT.draw_win) end
     end
-    ImGui.End()
     if prof then Perf.endDraw(viewMs, beamMs, calloutMs, drawBeam, drawCall, uiOpen) end
+end
+
+registerForEvent("onDraw", function()
+    if Dev then
+        Dev.prof.beginDraw()
+        if not (Dev.override.bypassAll or Dev.override.skipDraw) then
+            Dev.scopeBegin(Dev.SLOT.draw_total)
+            runDrawBody()
+            Dev.scopeEnd(Dev.SLOT.draw_total)
+        end
+        Dev.prof.endDraw()
+        Dev.drawUi(overlayOpen)
+        return
+    end
+    runDrawBody()
 end)
 
 return { perf = Perf }

@@ -239,6 +239,15 @@ function World.clipSegment(view, a, b)
     end
 end
 
+local occInBisect = false
+local occInNear = false
+
+local function readTraceNormal3(trace)
+    local n = trace and trace.normal
+    if n then return n.x, n.y, n.z end
+    return 0.0, 0.0, 1.0
+end
+
 -- Downward Static raycast; returns (hitZ, startedInside, hitAnyStatic).
 local function castDownwardGround(x, y, fromZ, toZ, minNormalZ, queries)
     if not rayFromVec then
@@ -248,14 +257,20 @@ local function castDownwardGround(x, y, fromZ, toZ, minNormalZ, queries)
         setVec4(rayFromVec, x, y, fromZ)
         setVec4(rayToVec, x, y, toZ)
     end
+    local dev = Perf.dev
     if Perf.enabled then Perf.curRayGround = Perf.curRayGround + 1 end
     local ok, hit, trace
+    if dev then dev.prof.rayGroundBegin() end
     if ensureOccFilters(queries) then
         ok, hit, trace = pcall(callSyncRaycastFilter, queries, rayFromVec, rayToVec, occFilterGround, true, false)
     else
         ok, hit, trace = pcall(callSyncRaycast, queries, rayFromVec, rayToVec, "Static", true, false)
     end
+    if dev then dev.prof.rayGroundEnd(false, (ok and hit and trace and trace.position) and true or false, false) end
     if not (ok and hit and trace and trace.position) then
+        if dev and dev.shouldCaptureGroundRays() then
+            dev.recordGroundRay(x, y, fromZ, toZ, toZ, false, false, false, 0, 0, 1)
+        end
         return nil, false, false
     end
     local hz = trace.position.z
@@ -264,12 +279,23 @@ local function castDownwardGround(x, y, fromZ, toZ, minNormalZ, queries)
     end
     -- Immediate hit at origin means fromZ started inside solid geometry.
     if hz >= (fromZ - 0.05) then
+        if dev and dev.shouldCaptureGroundRays() then
+            dev.recordGroundRay(x, y, fromZ, toZ, hz, false, true, false, 0, 0, 1)
+        end
         return nil, true, true
     end
     -- Reject steep walls, railings, and poles.
     local okN, nz = pcall(readTraceNormalZ, trace)
     if okN and type(nz) == "number" and nz == nz and nz < minNormalZ then
+        if dev and dev.shouldCaptureGroundRays() then
+            local okN3, nx3, ny3, nz3 = pcall(readTraceNormal3, trace)
+            dev.recordGroundRay(x, y, fromZ, toZ, hz, false, true, false, okN3 and nx3 or 0, okN3 and ny3 or 0, okN3 and nz3 or nz)
+        end
         return nil, false, true
+    end
+    if dev and dev.shouldCaptureGroundRays() then
+        local okN3, nx3, ny3, nz3 = pcall(readTraceNormal3, trace)
+        dev.recordGroundRay(x, y, fromZ, toZ, hz, true, false, false, okN3 and nx3 or 0, okN3 and ny3 or 0, okN3 and nz3 or 1)
     end
     return hz, false, true
 end
@@ -383,6 +409,8 @@ local function isOccludedXYZ(camOrigin, tx, ty, tz, queries, dynOpts, fromStatic
         fromStatic = rayFromVec
     end
 
+    local dev = Perf.dev
+    local capOcc = dev and dev.shouldCaptureOccRays()
     if dynOpts and dynOpts.enabled and dist <= dynOpts.maxDist then
         local invD = 1.0 / dist
         local ux, uy, uz = dx * invD, dy * invD, dz * invD
@@ -392,30 +420,49 @@ local function isOccludedXYZ(camOrigin, tx, ty, tz, queries, dynOpts, fromStatic
             -- No self-exclusion offset needed (e.g. 3rd-person driving): test static + vehicles (+ props) in 1 ray.
             if Perf.enabled then Perf.curRayOccS = Perf.curRayOccS + 1 end
             local fCombined = includeProps and occFilterAll or occFilterStaticVeh
-            local okA, hitA = pcall(callSyncRaycastFilter, queries, fromStatic, rayToVec, fCombined, false, false)
-            return okA and hitA == true
+            if dev then dev.prof.rayOccBegin() end
+            local okA, hitA, trA = pcall(callSyncRaycastFilter, queries, fromStatic, rayToVec, fCombined, false, false)
+            local isHitA = (okA and hitA == true)
+            if dev then
+                dev.prof.rayOccEnd("combined", isHitA, occInBisect, occInNear)
+                if capOcc then
+                    local tp = isHitA and trA and trA.position or nil
+                    dev.recordOccRay(cx, cy, cz, toX, toY, toZ, isHitA, "combined", occInBisect, occInNear, tp and tp.x, tp and tp.y, tp and tp.z)
+                end
+            end
+            return isHitA
         end
 
         if Perf.enabled then Perf.curRayOccS = Perf.curRayOccS + 1 end
-        local okS, hitS
+        local okS, hitS, trS
+        if dev then dev.prof.rayOccBegin() end
         if useQF then
             local fStatic = includeProps and occFilterStaticAll or occFilterGround
-            okS, hitS = pcall(callSyncRaycastFilter, queries, fromStatic, rayToVec, fStatic, true, false)
+            okS, hitS, trS = pcall(callSyncRaycastFilter, queries, fromStatic, rayToVec, fStatic, true, false)
         else
-            okS, hitS = pcall(callSyncRaycast, queries, fromStatic, rayToVec, "Static", true, false)
+            okS, hitS, trS = pcall(callSyncRaycast, queries, fromStatic, rayToVec, "Static", true, false)
         end
-        if okS and hitS == true then
+        local isHitS = (okS and hitS == true)
+        if dev then
+            dev.prof.rayOccEnd("static", isHitS, occInBisect, occInNear)
+            if capOcc then
+                local tp = isHitS and trS and trS.position or nil
+                dev.recordOccRay(cx, cy, cz, toX, toY, toZ, isHitS, "static", occInBisect, occInNear, tp and tp.x, tp and tp.y, tp and tp.z)
+            end
+        end
+        if isHitS then
             return true
         end
 
         if tStart < (endDist - 0.15) then
             local fromDyn
+            local dfx, dfy, dfz = cx, cy, cz
             if tStart > 0.01 then
-                local fx, fy, fz = cx + ux * tStart, cy + uy * tStart, cz + uz * tStart
+                dfx, dfy, dfz = cx + ux * tStart, cy + uy * tStart, cz + uz * tStart
                 if not rayDynFromVec then
-                    rayDynFromVec = Vector4.new(fx, fy, fz, 1.0)
+                    rayDynFromVec = Vector4.new(dfx, dfy, dfz, 1.0)
                 else
-                    setVec4(rayDynFromVec, fx, fy, fz)
+                    setVec4(rayDynFromVec, dfx, dfy, dfz)
                 end
                 fromDyn = rayDynFromVec
             else
@@ -425,20 +472,47 @@ local function isOccludedXYZ(camOrigin, tx, ty, tz, queries, dynOpts, fromStatic
                 -- Self-exclusion active (1st-person / walking): test Vehicle (+ Dynamic|Destructible) in 1 dynamicOnly ray.
                 if Perf.enabled then Perf.curRayOccV = Perf.curRayOccV + 1 end
                 local fDyn = includeProps and occFilterVehDyn or occFilterVehOnly
-                local okVD, hitVD = pcall(callSyncRaycastFilter, queries, fromDyn, rayToVec, fDyn, false, true)
-                if okVD and hitVD == true then
+                if dev then dev.prof.rayOccBegin() end
+                local okVD, hitVD, trVD = pcall(callSyncRaycastFilter, queries, fromDyn, rayToVec, fDyn, false, true)
+                local isHitVD = (okVD and hitVD == true)
+                if dev then
+                    dev.prof.rayOccEnd("vehicle", isHitVD, occInBisect, occInNear)
+                    if capOcc then
+                        local tp = isHitVD and trVD and trVD.position or nil
+                        dev.recordOccRay(dfx, dfy, dfz, toX, toY, toZ, isHitVD, "vehicle", occInBisect, occInNear, tp and tp.x, tp and tp.y, tp and tp.z)
+                    end
+                end
+                if isHitVD then
                     return true
                 end
             else
                 if Perf.enabled then Perf.curRayOccV = Perf.curRayOccV + 1 end
-                local okV, hitV = pcall(callSyncRaycast, queries, fromDyn, rayToVec, "Vehicle", false, true)
-                if okV and hitV == true then
+                if dev then dev.prof.rayOccBegin() end
+                local okV, hitV, trV = pcall(callSyncRaycast, queries, fromDyn, rayToVec, "Vehicle", false, true)
+                local isHitV = (okV and hitV == true)
+                if dev then
+                    dev.prof.rayOccEnd("vehicle", isHitV, occInBisect, occInNear)
+                    if capOcc then
+                        local tp = isHitV and trV and trV.position or nil
+                        dev.recordOccRay(dfx, dfy, dfz, toX, toY, toZ, isHitV, "vehicle", occInBisect, occInNear, tp and tp.x, tp and tp.y, tp and tp.z)
+                    end
+                end
+                if isHitV then
                     return true
                 end
                 if includeProps then
                     if Perf.enabled then Perf.curRayOccD = Perf.curRayOccD + 1 end
-                    local okD, hitD = pcall(callSyncRaycast, queries, fromDyn, rayToVec, "Dynamic", false, true)
-                    if okD and hitD == true then
+                    if dev then dev.prof.rayOccBegin() end
+                    local okD, hitD, trD = pcall(callSyncRaycast, queries, fromDyn, rayToVec, "Dynamic", false, true)
+                    local isHitD = (okD and hitD == true)
+                    if dev then
+                        dev.prof.rayOccEnd("dynamic", isHitD, occInBisect, occInNear)
+                        if capOcc then
+                            local tp = isHitD and trD and trD.position or nil
+                            dev.recordOccRay(dfx, dfy, dfz, toX, toY, toZ, isHitD, "dynamic", occInBisect, occInNear, tp and tp.x, tp and tp.y, tp and tp.z)
+                        end
+                    end
+                    if isHitD then
                         return true
                     end
                 end
@@ -448,13 +522,22 @@ local function isOccludedXYZ(camOrigin, tx, ty, tz, queries, dynOpts, fromStatic
     end
 
     if Perf.enabled then Perf.curRayOccS = Perf.curRayOccS + 1 end
-    local okS, hitS
+    local okS, hitS, trS
+    if dev then dev.prof.rayOccBegin() end
     if useQF then
-        okS, hitS = pcall(callSyncRaycastFilter, queries, fromStatic, rayToVec, occFilterGround, true, false)
+        okS, hitS, trS = pcall(callSyncRaycastFilter, queries, fromStatic, rayToVec, occFilterGround, true, false)
     else
-        okS, hitS = pcall(callSyncRaycast, queries, fromStatic, rayToVec, "Static", true, false)
+        okS, hitS, trS = pcall(callSyncRaycast, queries, fromStatic, rayToVec, "Static", true, false)
     end
-    return okS and hitS == true
+    local isHitS = (okS and hitS == true)
+    if dev then
+        dev.prof.rayOccEnd("static", isHitS, occInBisect, occInNear)
+        if capOcc then
+            local tp = isHitS and trS and trS.position or nil
+            dev.recordOccRay(cx, cy, cz, toX, toY, toZ, isHitS, "static", occInBisect, occInNear, tp and tp.x, tp and tp.y, tp and tp.z)
+        end
+    end
+    return isHitS
 end
 
 function World.hasClearLOS(a, b, queries)
@@ -474,6 +557,7 @@ function World.hasClearLOS(a, b, queries)
         setVec4(rayToVec, b.x, b.y, b.z)
     end
     if Perf.enabled then Perf.curRayLos = Perf.curRayLos + 1 end
+    if Perf.dev then Perf.dev.prof.countLosRay() end
     local ok, hit
     if ensureOccFilters(queries) then
         ok, hit = pcall(callSyncRaycastFilter, queries, rayFromVec, rayToVec, occFilterGround, true, false)
@@ -654,6 +738,7 @@ local function refineOccEdge(viewOrigin, samples, idxA, occA, lift, queries, dyn
     local ax, ay, az = a.x, a.y, a.z + lift
     local dx, dy, dz = b.x - a.x, b.y - a.y, b.z - a.z
     local lo, hi = 0.0, 1.0
+    occInBisect = true
     for _ = 1, steps do
         local mid = (lo + hi) * 0.5
         local occMid = isOccludedXYZ(viewOrigin, ax + dx * mid, ay + dy * mid, az + dz * mid, queries, dynOpts, fromStatic, useQF)
@@ -663,6 +748,7 @@ local function refineOccEdge(viewOrigin, samples, idxA, occA, lift, queries, dyn
             hi = mid
         end
     end
+    occInBisect = false
     occEdgesBuf[idxA] = (lo + hi) * 0.5
 end
 
@@ -764,6 +850,7 @@ end
 -- bisected edge fractions, and dilated arc intervals.
 function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     clearOccBuffers()
+    if Perf.dev then Perf.dev.beginOccPass() end
     occFarArcCount = 0
     occFarRoute = nil
     if cfg.occlusionMode == "off" or not view or not route or not route.samples then
@@ -1086,6 +1173,7 @@ function World.refreshNearOcclusion(view, route, state, cfg, pulse)
     if (not dynOpts) or (dynOpts.selfRadius and dynOpts.selfRadius > 0.0) then
         return occMapBuf
     end
+    occInNear = true
 
     local isFlight = (route.isFlight == true)
     local prof = cfg.driving
@@ -1200,6 +1288,7 @@ function World.refreshNearOcclusion(view, route, state, cfg, pulse)
         end
     end
 
+    occInNear = false
     local mergedCount = mergeOccIntervals(ivCount)
     occMapBuf.edges = occEdgesBuf
     occMapBuf.intervals = mergedCount > 0 and occMergedBuf or nil
@@ -1274,6 +1363,7 @@ local function callIsReplacer(player)
 end
 
 local function callReadIcRadarSetting()
+    if Perf.dev then Perf.dev.prof.countIcNewObject() end
     local ic = NewObject("ImmersiveCyberware.Settings.ICSettings")
     if ic and type(ic.radar) == "boolean" then
         return ic.radar

@@ -10,6 +10,7 @@ local MAX_REC_FRAMES = 6000
 local SUMMARY_INTERVAL_SEC = 0.25
 
 Perf.enabled = false
+Perf.dev = nil
 Perf.curDrawOps = 0
 Perf.curRayGround = 0
 Perf.curRayOccS = 0

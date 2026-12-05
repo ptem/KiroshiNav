@@ -304,12 +304,19 @@ local function abgrKeepRgb(rgb, alpha01)
     return a * 0x1000000 + b * 0x10000 + g * 0x100 + r
 end
 
+local fillPolygonSolid
+
 -- Anti-aliased 1px scanline fill for concave polygons (e.g. ground chevrons) with zero internal
 -- triangulation seams and smooth sub-pixel edge ramps via AddRectFilledMultiColor.
 local function fillPolygonAA(list, sPts, rgb, baseAlpha)
+    local dev = Perf.dev
+    if dev and dev.override.calloutMode == "ground_solid" then
+        return fillPolygonSolid(list, sPts, rgb, baseAlpha, 0.0)
+    end
     local m = #sPts
     if m < 3 or baseAlpha <= 0.004 then return end
     if math.floor(clamp(baseAlpha, 0.0, 1.0) * 255.0 + 0.5) <= 0 then return end
+    if dev then dev.scopeBegin(dev.SLOT.call_fill) end
 
     local minY, maxY = 1e9, -1e9
     local eCount = 0
@@ -339,7 +346,10 @@ local function fillPolygonAA(list, sPts, rgb, baseAlpha)
         j = i
     end
     local spanY = maxY - minY
-    if eCount < 2 or spanY < 0.75 then return end
+    if eCount < 2 or spanY < 0.75 then
+        if dev then dev.scopeEnd(dev.SLOT.call_fill) end
+        return
+    end
 
     local step = spanY > 180.0 and (spanY / 180.0) or (spanY < 2.0 and (spanY * 0.5) or 1.0)
     local colSolid = abgrKeepRgb(rgb, baseAlpha)
@@ -445,13 +455,16 @@ local function fillPolygonAA(list, sPts, rgb, baseAlpha)
     if track and emitted > 0 then
         Perf.curDrawOps = Perf.curDrawOps + emitted
     end
+    if dev then dev.scopeEnd(dev.SLOT.call_fill) end
 end
 
 -- Scanline-fills concave or convex 2D polygons with 2.6px overlapping row spans (step 2.0px)
 -- to avoid ImGui's 0.5px AA edge inset and internal triangulation seams.
-local function fillPolygonSolid(list, sPts, rgb, baseAlpha, gradTopBoost)
+fillPolygonSolid = function(list, sPts, rgb, baseAlpha, gradTopBoost)
     local m = #sPts
     if m < 3 or baseAlpha <= 0.005 then return end
+    local dev = Perf.dev
+    if dev then dev.scopeBegin(dev.SLOT.call_fill) end
 
     local minY, maxY = 1e9, -1e9
     for i = 1, m do
@@ -460,7 +473,10 @@ local function fillPolygonSolid(list, sPts, rgb, baseAlpha, gradTopBoost)
         if y > maxY then maxY = y end
     end
     local spanY = maxY - minY
-    if spanY < 1.5 then return end
+    if spanY < 1.5 then
+        if dev then dev.scopeEnd(dev.SLOT.call_fill) end
+        return
+    end
 
     local boost = gradTopBoost or 0.0
     local xs = fillXsScratch
@@ -516,6 +532,7 @@ local function fillPolygonSolid(list, sPts, rgb, baseAlpha, gradTopBoost)
     if track and emitted > 0 then
         Perf.curDrawOps = Perf.curDrawOps + emitted
     end
+    if dev then dev.scopeEnd(dev.SLOT.call_fill) end
 end
 
 local function signedArea2D(sPts)
@@ -534,6 +551,8 @@ end
 local function strokeClosedPolyMitered(list, sPts, col, width, outwardOnly, maxEdges)
     local m = #sPts
     if m < 3 or col == 0 or width <= 0.1 then return end
+    local dev = Perf.dev
+    if dev then dev.scopeBegin(dev.SLOT.call_stroke) end
 
     local outW = outwardOnly and width or (width * 0.5)
     local inW  = outwardOnly and 0.0   or (width * 0.5)
@@ -595,6 +614,7 @@ local function strokeClosedPolyMitered(list, sPts, col, width, outwardOnly, maxE
             miterOutX[j], miterOutY[j], miterInX[j], miterInY[j], col)
     end
     if Perf.enabled then Perf.curDrawOps = Perf.curDrawOps + emitCount end
+    if dev then dev.scopeEnd(dev.SLOT.call_stroke) end
 end
 
 local function strokeClosedNeon(list, sPts, rgb, coreRgb, effAlpha, coreW, bloomScale)
@@ -1086,14 +1106,25 @@ local function drawFloatingIconCallout(list, view, maneuver, rgb, effAlpha, opts
         local bxOff = (maneuver.dir == "right" and -1.0 or 1.0) * bevelPx
         local byOff = bevelPx * 0.85
 
+        local dev = Perf.dev
         if maneuver.kind == "dest" then
-            minX, maxX, maxY = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, buildDiamondPoly(0.62), rgb, coreRgb, effAlpha)
+            if dev then dev.scopeBegin(dev.SLOT.call_arrow) end
+            local poly = buildDiamondPoly(0.62)
+            if dev then dev.scopeEnd(dev.SLOT.call_arrow) end
+            minX, maxX, maxY = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, poly, rgb, coreRgb, effAlpha)
         elseif maneuver.kind == "portal" then
-            local l1, r1, b1 = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, buildPortalChevronPoly(-0.22, 1.08), rgb, coreRgb, effAlpha * 0.72)
-            local l2, r2, b2 = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, buildPortalChevronPoly( 0.24, 1.08), rgb, coreRgb, effAlpha)
+            if dev then dev.scopeBegin(dev.SLOT.call_arrow) end
+            local p1 = buildPortalChevronPoly(-0.22, 1.08)
+            local p2 = buildPortalChevronPoly( 0.24, 1.08)
+            if dev then dev.scopeEnd(dev.SLOT.call_arrow) end
+            local l1, r1, b1 = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, p1, rgb, coreRgb, effAlpha * 0.72)
+            local l2, r2, b2 = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, p2, rgb, coreRgb, effAlpha)
             minX, maxX, maxY = math.min(l1, l2), math.max(r1, r2), math.max(b1, b2)
         else
-            minX, maxX, maxY = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, buildBlockArrowPoly(maneuver), rgb, coreRgb, effAlpha)
+            if dev then dev.scopeBegin(dev.SLOT.call_arrow) end
+            local poly = buildBlockArrowPoly(maneuver)
+            if dev then dev.scopeEnd(dev.SLOT.call_arrow) end
+            minX, maxX, maxY = drawFloatingHoloPoly(list, sx, sy, halfPx, bxOff, byOff, poly, rgb, coreRgb, effAlpha)
         end
     end
 
@@ -1155,17 +1186,27 @@ function Callouts.drawTurnCallout(list, view, maneuver, opts)
         effAlpha = clamp(effAlpha * (1.0 + overdrive * 0.18), 0.0, 1.0)
     end
 
-    if profile.calloutStyle == "icon" then
+    local dev = Perf.dev
+    local cMode = dev and dev.override.calloutMode or "normal"
+    if cMode == "off" then return end
+    local wantIcon = (cMode == "float_icon")
+        or (cMode == "normal" and profile.calloutStyle == "icon")
+
+    if wantIcon then
         if urg > 0.05 and timeSec then
             local cadenceHz = 2.6 + 5.2 * urg
             local wave = 0.5 + 0.5 * math.sin(timeSec * cadenceHz * math.pi * 2.0)
             effAlpha = clamp(effAlpha * (0.76 + 0.32 * wave), 0.0, 1.0)
         end
         if effAlpha <= 0.01 then return end
+        if dev then dev.setDrawLayer("call_flt") end
         drawFloatingIconCallout(list, view, maneuver, drawRgb, effAlpha, opts)
+        if dev then dev.setDrawLayer("other") end
     else
         if effAlpha <= 0.01 then return end
+        if dev then dev.setDrawLayer("call_gnd") end
         drawGroundChevronCallout(list, view, maneuver, drawRgb, effAlpha, opts)
+        if dev then dev.setDrawLayer("other") end
     end
 end
 
