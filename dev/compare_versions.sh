@@ -104,17 +104,19 @@ for _, id in ipairs(order) do
     end
 end
 print("")
-print(string.format("%-24s | %13s %7s | %13s %7s | %15s",
-    "SCENARIO", "luaGC (A->B)", "dLuaGC", "estGC (A->B)", "dEstGC", "aborts (A->B)"))
-print(string.rep("-", 94))
+print(string.format("%-24s | %13s %7s | %13s %7s | %15s | %15s",
+    "SCENARIO", "luaGC (A->B)", "dLuaGC", "estGC (A->B)", "dEstGC", "srcAbrt (A->B)", "mockAbrt (A->B)"))
+print(string.rep("-", 112))
 for _, id in ipairs(order) do
     local a, b = A[id], B[id]
     if a and b then
-        print(string.format("%-24s | %5.2f->%-6.2f %7s | %5.2f->%-6.2f %7s | %6d->%-7d",
+        local sa, sb = a.src_aborts or a.aborts, b.src_aborts or b.aborts
+        local ma, mb = a.mock_aborts or 0, b.mock_aborts or 0
+        print(string.format("%-24s | %5.2f->%-6.2f %7s | %5.2f->%-6.2f %7s | %6d->%-7d | %6d->%-7d",
             id,
             a.lua_gc_kb, b.lua_gc_kb, pct(a.lua_gc_kb, b.lua_gc_kb),
             a.est_gc_kb, b.est_gc_kb, pct(a.est_gc_kb, b.est_gc_kb),
-            a.aborts, b.aborts))
+            sa, sb, ma, mb))
     end
 end
 EOF

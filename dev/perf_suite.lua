@@ -123,38 +123,59 @@ local okJitVmdef, jitVmdef = pcall(require, "jit.vmdef")
 if not okJitVmdef then jitVmdef = nil end
 
 local jitAborts = 0
+local jitSrcAborts = 0
+local jitMockAborts = 0
 local jitTraces = 0
-local jitAbortSites = {}
+local jitSrcAbortSites = {}
+local jitMockAbortSites = {}
 local jitSiteCache = setmetatable({}, { __mode = "k" })
+local jitLastStartLabel = "?"
 
 local function resetJitCounters()
     jitAborts = 0
+    jitSrcAborts = 0
+    jitMockAborts = 0
     jitTraces = 0
-    jitAbortSites = {}
+    jitSrcAbortSites = {}
+    jitMockAbortSites = {}
+    jitLastStartLabel = "?"
+end
+
+local function resolveJitSite(func, pc)
+    if not func then return "?", false end
+    local byPc = jitSiteCache[func]
+    if not byPc then
+        byPc = {}
+        jitSiteCache[func] = byPc
+    end
+    local entry = byPc[pc]
+    if not entry then
+        local label = "?"
+        local isMock = false
+        if jitUtil and jitUtil.funcinfo then
+            local info = jitUtil.funcinfo(func, pc)
+            if info then
+                local s = tostring(info.source or "?"):gsub("^@", "")
+                local base = s:match("([^/\\]+)$") or s
+                isMock = (base == "perf_suite.lua")
+                label = base .. ":" .. tostring(info.currentline or info.linedefined or 0)
+            end
+        end
+        entry = { label, isMock }
+        byPc[pc] = entry
+    end
+    return entry[1], entry[2]
 end
 
 local function onJitTrace(what, tr, func, pc, otr, oex)
-    if what == "stop" then
+    if what == "start" then
+        local startLabel = resolveJitSite(func, pc)
+        jitLastStartLabel = startLabel
+    elseif what == "stop" then
         jitTraces = jitTraces + 1
     elseif what == "abort" then
         jitAborts = jitAborts + 1
-        local byPc = func and jitSiteCache[func] or nil
-        if func and not byPc then
-            byPc = {}
-            jitSiteCache[func] = byPc
-        end
-        local src = byPc and byPc[pc] or nil
-        if not src then
-            src = "?"
-            if jitUtil and jitUtil.funcinfo and func then
-                local info = jitUtil.funcinfo(func, pc)
-                if info then
-                    local s = tostring(info.source or "?"):gsub("^@", "")
-                    src = (s:match("([^/\\]+)$") or s) .. ":" .. tostring(info.currentline or info.linedefined or 0)
-                end
-            end
-            if byPc then byPc[pc] = src end
-        end
+        local src, isMock = resolveJitSite(func, pc)
         local reason = tostring(otr)
         if jitVmdef and jitVmdef.traceerr and jitVmdef.traceerr[otr] then
             reason = tostring(jitVmdef.traceerr[otr])
@@ -164,8 +185,17 @@ local function onJitTrace(what, tr, func, pc, otr, oex)
         elseif oex ~= nil then
             reason = reason .. ":" .. tostring(oex)
         end
-        local k = src .. " [" .. reason .. "]"
-        jitAbortSites[k] = (jitAbortSites[k] or 0) + 1
+        if isMock then
+            jitMockAborts = jitMockAborts + 1
+            local site = (jitLastStartLabel ~= "?" and jitLastStartLabel ~= src)
+                and (jitLastStartLabel .. "->" .. src) or src
+            local k = site .. " [" .. reason .. "]"
+            jitMockAbortSites[k] = (jitMockAbortSites[k] or 0) + 1
+        else
+            jitSrcAborts = jitSrcAborts + 1
+            local k = src .. " [" .. reason .. "]"
+            jitSrcAbortSites[k] = (jitSrcAbortSites[k] or 0) + 1
+        end
     end
 end
 
@@ -342,18 +372,14 @@ local mockBBSystem = {
     end,
 }
 
-local function evalRay(from, to, hasStatic, hasVeh, hasDyn, staticOnly, dynamicOnly)
-    local dx = to.x - from.x
-    local dy = to.y - from.y
-    local dz = to.z - from.z
+local function evalRay(from, to, isGnd, hasStatic, hasVeh, staticOnly, dynamicOnly)
     -- Downward ground snap ray (vertical dx=dy=0, dz<0)
-    if dx == 0.0 and dy == 0.0 and dz < 0.0 then
-        local gz = math.sin(from.y * 0.025) * 1.6
-        rayHitPos.x, rayHitPos.y, rayHitPos.z = from.x, from.y, gz
+    if isGnd then
+        rayHitPos.x, rayHitPos.y, rayHitPos.z = from.x, from.y, math.sin(from.y * 0.025) * 1.6
         rayHitNorm.x, rayHitNorm.y, rayHitNorm.z = 0, 0, 1
         return true, rayHitRes
     end
-    -- Simulated 3PP own-car-hull occlusion on near segments (2..8m ahead)
+    -- Simulated 3PP own-car-hull occlusion on near segments (2..7.5m ahead)
     if sim.carHullOcc and (not sim.isFirstPerson) and hasVeh and (not staticOnly) then
         local relY = to.y - sim.playerY
         if relY >= 2.0 and relY <= 7.5 then
@@ -377,14 +403,8 @@ end
 local mockQueries = {
     SyncRaycastByQueryFilter = function(_, from, to, filter, staticOnly, dynamicOnly)
         M.sol_total = M.sol_total + 1
-        local dx = to.x - from.x
-        local dy = to.y - from.y
-        local dz = to.z - from.z
-        local m2 = filter and filter.mask2 or 0
-        local hasS = bit.band(m2, 4 + 128) ~= 0
-        local hasV = bit.band(m2, 16) ~= 0
-        local hasD = bit.band(m2, 8 + 64) ~= 0
-        if dx == 0.0 and dy == 0.0 and dz < 0.0 then
+        local isGnd = (to.x == from.x and to.y == from.y and to.z < from.z)
+        if isGnd then
             M.ray_gnd = M.ray_gnd + 1
         elseif dynamicOnly then
             M.ray_qf_dyn = M.ray_qf_dyn + 1
@@ -393,15 +413,16 @@ local mockQueries = {
         else
             M.ray_qf_comb = M.ray_qf_comb + 1
         end
-        return evalRay(from, to, hasS, hasV, hasD, staticOnly, dynamicOnly)
+        local m2 = filter and filter.mask2 or 0
+        local hasS = bit.band(m2, 132) ~= 0
+        local hasV = bit.band(m2, 16) ~= 0
+        return evalRay(from, to, isGnd, hasS, hasV, staticOnly, dynamicOnly)
     end,
     SyncRaycastByCollisionGroup = function(_, from, to, group, staticOnly, dynamicOnly)
         M.sol_total = M.sol_total + 1
-        local dx = to.x - from.x
-        local dy = to.y - from.y
-        local dz = to.z - from.z
+        local isGnd = (to.x == from.x and to.y == from.y and to.z < from.z)
         local gs = tostring(group)
-        if dx == 0.0 and dy == 0.0 and dz < 0.0 then
+        if isGnd then
             M.ray_gnd = M.ray_gnd + 1
         elseif gs == "Static" then
             M.ray_cg_static = M.ray_cg_static + 1
@@ -410,7 +431,7 @@ local mockQueries = {
         else
             M.ray_cg_dyn = M.ray_cg_dyn + 1
         end
-        return evalRay(from, to, gs == "Static", gs == "Vehicle", gs == "Dynamic", staticOnly, dynamicOnly)
+        return evalRay(from, to, isGnd, gs == "Static", gs == "Vehicle", staticOnly, dynamicOnly)
     end,
 }
 
@@ -928,7 +949,17 @@ local function runSimScenario(id, opts)
             events.onDraw()
         end
         setJitAttach(false)
-        jitAborts = math.floor((jitAborts * 100.0 / math.max(1, diagFrames)) + 0.5)
+        assert(jitAborts == jitSrcAborts + jitMockAborts, "JIT abort split mismatch")
+        local scale100 = 100.0 / math.max(1, diagFrames)
+        jitSrcAborts = math.floor(jitSrcAborts * scale100 + 0.5)
+        jitMockAborts = math.floor(jitMockAborts * scale100 + 0.5)
+        jitAborts = jitSrcAborts + jitMockAborts
+        for k, v in pairs(jitSrcAbortSites) do
+            jitSrcAbortSites[k] = math.floor(v * scale100 + 0.5)
+        end
+        for k, v in pairs(jitMockAbortSites) do
+            jitMockAbortSites[k] = math.floor(v * scale100 + 0.5)
+        end
     end
 
     -- Pass 3 (Pure deterministic Lua allocation + interpreter CPU time: disable AND flush JIT so
@@ -964,10 +995,13 @@ local function runSimScenario(id, opts)
     local estMidMs = (luaUs * MODEL_MID.luaScale + raysF * MODEL_MID.rayUs + solF * MODEL_MID.solUs + opsF * MODEL_MID.opUs) * 0.001
     local estTotGcKb = luaGcKb + (solF * MODEL_9850.solGcB + raysF * MODEL_9850.rayGcB) / 1024.0
 
-    local topAbort = "-"
-    local topCnt = 0
-    for k, v in pairs(jitAbortSites) do
-        if v > topCnt then topCnt, topAbort = v, k end
+    local topSrcAbort, topSrcCnt = "-", 0
+    for k, v in pairs(jitSrcAbortSites) do
+        if v > topSrcCnt then topSrcCnt, topSrcAbort = v, k end
+    end
+    local topMockAbort, topMockCnt = "-", 0
+    for k, v in pairs(jitMockAbortSites) do
+        if v > topMockCnt then topMockCnt, topMockAbort = v, k end
     end
 
     local row = {
@@ -991,7 +1025,12 @@ local function runSimScenario(id, opts)
         ic_new = icNewF,
         gps_pts = gpsPtsF,
         aborts = jitAborts,
-        top_abort = topAbort,
+        src_aborts = jitSrcAborts,
+        mock_aborts = jitMockAborts,
+        top_src_abort = topSrcAbort,
+        top_src_cnt = topSrcCnt,
+        top_mock_abort = topMockAbort,
+        top_mock_cnt = topMockCnt,
         est_9850_us = est9850Us,
         est_mid_ms = estMidMs,
     }
@@ -1069,40 +1108,46 @@ print(string.format("KiroshiNav Out-of-Game Perf Suite | label=%s | src=%s | clo
     LABEL, SRC_DIR, clockLabel, (jit and jit.status and (jit.status() and "ON" or "OFF") or "?"), calibSource))
 print("==============================================================================================================================")
 print(string.format(
-    "%-24s %7s %7s %7s %6s %5s %5s %6s %6s %7s %7s %6s",
-    "SCENARIO", "lua_us", "luaGC", "estGC", "ops", "rays", "occR", "sol2", "abrt", "9850us", "mid_ms", "60f%"
+    "%-24s %7s %7s %7s %6s %5s %5s %6s %5s %5s %7s %7s %6s",
+    "SCENARIO", "lua_us", "luaGC", "estGC", "ops", "rays", "occR", "sol2", "sAbrt", "mAbrt", "9850us", "mid_ms", "60f%"
 ))
-print(string.rep("-", 126))
+print(string.rep("-", 132))
 for _, r in ipairs(results) do
     print(string.format(
-        "%-24s %7.1f %6.2fK %6.2fK %6.0f %5.1f %5.1f %6.1f %6d %7.0f %7.2f %5.1f%%",
+        "%-24s %7.1f %6.2fK %6.2fK %6.0f %5.1f %5.1f %6.1f %5d %5d %7.0f %7.2f %5.1f%%",
         r.id, r.lua_us, r.lua_gc_kb, r.est_gc_kb, r.ops, r.rays, r.occ_rays,
-        r.sol, r.aborts, r.est_9850_us, r.est_mid_ms, (r.est_mid_ms / 16.667) * 100.0
+        r.sol, r.src_aborts, r.mock_aborts, r.est_9850_us, r.est_mid_ms, (r.est_mid_ms / 16.667) * 100.0
     ))
 end
 
 print("")
-print("DrawOp Primitive Breakdown (mean/frame):")
+print("DrawOp Primitive Breakdown (mean/frame) & JIT Aborts per 100f (src vs mock):")
 print(string.format("%-24s %6s %6s %6s %6s %6s %6s | %s",
-    "SCENARIO", "quad", "line", "tri", "rect", "rectMC", "text", "top JIT abort"))
-print(string.rep("-", 116))
+    "SCENARIO", "quad", "line", "tri", "rect", "rectMC", "text", "top src abort  [| top mock abort]"))
+print(string.rep("-", 132))
 for _, r in ipairs(results) do
     if r.ops > 0 or r.aborts > 0 then
-        print(string.format("%-24s %6.0f %6.0f %6.0f %6.0f %6.0f %6.0f | %dx %s",
+        local srcStr = (r.src_aborts > 0)
+            and string.format("src=%d (%dx %s)", r.src_aborts, r.top_src_cnt, r.top_src_abort)
+            or "src=0"
+        if r.mock_aborts > 0 then
+            srcStr = srcStr .. string.format(" | mock=%d (%dx %s)", r.mock_aborts, r.top_mock_cnt, r.top_mock_abort)
+        end
+        print(string.format("%-24s %6.0f %6.0f %6.0f %6.0f %6.0f %6.0f | %s",
             r.id, r.ops_quad, r.ops_line, r.ops_tri, r.ops_rect, r.ops_rmc, r.ops_txt,
-            r.aborts, r.top_abort))
+            srcStr))
     end
 end
 
 if TSV_OUT then
     local f = assert(io.open(TSV_OUT, "w"))
-    f:write("id\tlua_us\tlua_gc_kb\test_gc_kb\tops\tops_quad\tops_line\tops_tri\tops_rect\tops_rmc\tops_txt\trays\tocc_rays\tgnd_rays\tsol\tic_new\tgps_pts\taborts\test_9850_us\test_mid_ms\n")
+    f:write("id\tlua_us\tlua_gc_kb\test_gc_kb\tops\tops_quad\tops_line\tops_tri\tops_rect\tops_rmc\tops_txt\trays\tocc_rays\tgnd_rays\tsol\tic_new\tgps_pts\taborts\tsrc_aborts\tmock_aborts\test_9850_us\test_mid_ms\n")
     for _, r in ipairs(results) do
         f:write(string.format(
-            "%s\t%.3f\t%.4f\t%.4f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.3f\t%.3f\t%.3f\t%.2f\t%.4f\t%.2f\t%d\t%.2f\t%.4f\n",
+            "%s\t%.3f\t%.4f\t%.4f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.3f\t%.3f\t%.3f\t%.2f\t%.4f\t%.2f\t%d\t%d\t%d\t%.2f\t%.4f\n",
             r.id, r.lua_us, r.lua_gc_kb, r.est_gc_kb,
             r.ops, r.ops_quad, r.ops_line, r.ops_tri, r.ops_rect, r.ops_rmc, r.ops_txt,
-            r.rays, r.occ_rays, r.gnd_rays, r.sol, r.ic_new, r.gps_pts, r.aborts,
+            r.rays, r.occ_rays, r.gnd_rays, r.sol, r.ic_new, r.gps_pts, r.aborts, r.src_aborts, r.mock_aborts,
             r.est_9850_us, r.est_mid_ms
         ))
     end
