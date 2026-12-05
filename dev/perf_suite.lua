@@ -246,10 +246,14 @@ _G.Transform = {
         }
     end,
 }
+local bit = require("bit")
+local qfMaskMap = { Static = 4, Dynamic = 8, Vehicle = 16, Destructible = 64, Terrain = 128 }
 _G.QueryFilter = {
-    AddGroup = function(f, grp)
-        f.groups = f.groups or {}
-        f.groups[tostring(grp)] = true
+    ZERO = function()
+        return { mask1 = 0, mask2 = 0 }
+    end,
+    AddGroup = function(grp)
+        return { mask1 = 0, mask2 = qfMaskMap[tostring(grp)] or 0 }
     end,
 }
 _G.NewObject = function(cls)
@@ -376,10 +380,10 @@ local mockQueries = {
         local dx = to.x - from.x
         local dy = to.y - from.y
         local dz = to.z - from.z
-        local g = filter and filter.groups or {}
-        local hasS = g.Static or g.Terrain or false
-        local hasV = g.Vehicle or false
-        local hasD = g.Dynamic or g.Destructible or false
+        local m2 = filter and filter.mask2 or 0
+        local hasS = bit.band(m2, 4 + 128) ~= 0
+        local hasV = bit.band(m2, 16) ~= 0
+        local hasD = bit.band(m2, 8 + 64) ~= 0
         if dx == 0.0 and dy == 0.0 and dz < 0.0 then
             M.ray_gnd = M.ray_gnd + 1
         elseif dynamicOnly then

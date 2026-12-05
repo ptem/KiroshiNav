@@ -32,10 +32,10 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 extract_ref() {
     local ref="$1"
     local dst="$2"
+    mkdir -p "${dst}"
     if [[ "${ref}" == "worktree" ]]; then
         ln -s "${REPO_ROOT}/src" "${dst}/src"
     else
-        mkdir -p "${dst}"
         git -C "${REPO_ROOT}" archive "${ref}" src | tar -x -C "${dst}"
     fi
 }
