@@ -74,9 +74,74 @@ local raceHudActive = false
 local raceMaxCheckpoints = 0
 local loadingHoldTimer = 0.0
 local loadingLockActive = false
-local loadingLockTimer = 0.10
+local loadingLockTimer = 0.25
 local lastUpdateWallSec = 0.0
 local lastFrameDt = 0.016
+
+-- Short-TTL cache for engine singletons/blackboards (0.50s TTL, wiped on session transitions)
+-- and timestamp-throttled slow environment gates to avoid redundant per-frame sol2 handle allocations.
+local sysCacheAt = -99.0
+local sysCache = {
+    reqHandler = nil,
+    bbSys = nil,
+    bbUiSystem = nil,
+    bbAutodrive = nil,
+    bbQuickSlots = nil,
+    bbComDevice = nil,
+    photoSys = nil,
+    racingSys = nil,
+    hudMgr = nil,
+    psm = nil,
+}
+local slowCtx = {
+    photoAt = -99.0,      photoActive = false,
+    braindanceAt = -99.0, braindanceActive = false,
+    metroAt = -99.0,      onMetro = false,
+    driverAt = -99.0,     isDriver = true,
+    raceAt = -99.0,       raceActive = false,
+    combatAt = -99.0,     inCombat = false,
+    indoorsAt = -99.0,    indoors = false,
+    fwdAt = -99.0,
+}
+
+local function clearSysHandles()
+    sysCache.reqHandler = nil
+    sysCache.bbSys = nil
+    sysCache.bbUiSystem = nil
+    sysCache.bbAutodrive = nil
+    sysCache.bbQuickSlots = nil
+    sysCache.bbComDevice = nil
+    sysCache.photoSys = nil
+    sysCache.racingSys = nil
+    sysCache.hudMgr = nil
+    sysCache.psm = nil
+    sysCacheAt = runtimeSec
+end
+
+local function primeSlowCtx()
+    slowCtx.photoAt = -99.0
+    slowCtx.braindanceAt = -99.0
+    slowCtx.metroAt = -99.0
+    slowCtx.driverAt = -99.0
+    slowCtx.raceAt = -99.0
+    slowCtx.combatAt = -99.0
+    slowCtx.indoorsAt = -99.0
+    slowCtx.fwdAt = -99.0
+end
+
+local function resetSysCache()
+    clearSysHandles()
+    sysCacheAt = -99.0
+    slowCtx.photoActive = false
+    slowCtx.braindanceActive = false
+    slowCtx.onMetro = false
+    slowCtx.isDriver = true
+    slowCtx.raceActive = false
+    slowCtx.inCombat = false
+    slowCtx.indoors = false
+    primeSlowCtx()
+    World.resetSessionCaches()
+end
 
 local state = {
     visible = false,
@@ -308,31 +373,33 @@ local function triggerPulse(reason, isManual, visualOnly)
     return true
 end
 
+local function initEnumsInner()
+    defs = Game.GetAllBlackboardDefs()
+    enumCache.visionDefault = EnumInt(gamePSMVision.Default)
+    enumCache.upperAim = EnumInt(gamePSMUpperBodyStates.Aim)
+    if gamePSMVehicle and gamePSMVehicle.Transition then
+        enumCache.vehicleTransition = EnumInt(gamePSMVehicle.Transition)
+    end
+    if vehicleEState and vehicleEState.On then
+        enumCache.vehicleStateOn = EnumInt(vehicleEState.On)
+    end
+    if gamePSMSwimming then
+        if gamePSMSwimming.Surface then
+            enumCache.swimSurface = EnumInt(gamePSMSwimming.Surface)
+        end
+        if gamePSMSwimming.Diving then
+            enumCache.swimDiving = EnumInt(gamePSMSwimming.Diving)
+        end
+    end
+    if gameSaveLockReason and gameSaveLockReason.LoadingScreen then
+        enumCache.lockLoadingScreen = EnumInt(gameSaveLockReason.LoadingScreen)
+    end
+    enumCache.ready = true
+end
+
 local function initEnums()
     if enumCache.ready then return end
-    local ok = pcall(function()
-        defs = Game.GetAllBlackboardDefs()
-        enumCache.visionDefault = EnumInt(gamePSMVision.Default)
-        enumCache.upperAim = EnumInt(gamePSMUpperBodyStates.Aim)
-        if gamePSMVehicle and gamePSMVehicle.Transition then
-            enumCache.vehicleTransition = EnumInt(gamePSMVehicle.Transition)
-        end
-        if vehicleEState and vehicleEState.On then
-            enumCache.vehicleStateOn = EnumInt(vehicleEState.On)
-        end
-        if gamePSMSwimming then
-            if gamePSMSwimming.Surface then
-                enumCache.swimSurface = EnumInt(gamePSMSwimming.Surface)
-            end
-            if gamePSMSwimming.Diving then
-                enumCache.swimDiving = EnumInt(gamePSMSwimming.Diving)
-            end
-        end
-        if gameSaveLockReason and gameSaveLockReason.LoadingScreen then
-            enumCache.lockLoadingScreen = EnumInt(gameSaveLockReason.LoadingScreen)
-        end
-        enumCache.ready = true
-    end)
+    local ok = pcall(initEnumsInner)
     if not ok then
         enumCache.visionDefault = 0
         enumCache.upperAim = 6
@@ -340,6 +407,82 @@ local function initEnums()
     if enumCache.swimSurface == nil then enumCache.swimSurface = 1 end
     if enumCache.swimDiving == nil then enumCache.swimDiving = 2 end
     if enumCache.lockLoadingScreen == nil then enumCache.lockLoadingScreen = 7 end
+end
+
+local function getBlackboardSystemCached()
+    if sysCache.bbSys == nil then
+        local bbSys = Game.GetBlackboardSystem()
+        if IsDefined(bbSys) then
+            sysCache.bbSys = bbSys
+        end
+    end
+    return sysCache.bbSys
+end
+
+local function getBbCached(field, def)
+    if not def then return nil end
+    local bb = sysCache[field]
+    if bb == nil then
+        local bbSys = getBlackboardSystemCached()
+        if bbSys then
+            local fetched = bbSys:Get(def)
+            if IsDefined(fetched) then
+                sysCache[field] = fetched
+                bb = fetched
+            end
+        end
+    end
+    return bb
+end
+
+local function getReqHandlerCached()
+    if sysCache.reqHandler == nil then
+        local h = Game.GetSystemRequestsHandler and Game.GetSystemRequestsHandler() or nil
+        if IsDefined(h) then
+            sysCache.reqHandler = h
+        end
+    end
+    return sysCache.reqHandler
+end
+
+local function getPhotoSysCached()
+    if sysCache.photoSys == nil then
+        local p = Game.GetPhotoModeSystem and Game.GetPhotoModeSystem() or nil
+        if IsDefined(p) then
+            sysCache.photoSys = p
+        end
+    end
+    return sysCache.photoSys
+end
+
+local function getRacingSysCached()
+    if sysCache.racingSys == nil then
+        local r = Game.GetRacingSystem and Game.GetRacingSystem() or nil
+        if IsDefined(r) then
+            sysCache.racingSys = r
+        end
+    end
+    return sysCache.racingSys
+end
+
+local function getHudMgrCached(player)
+    if sysCache.hudMgr == nil then
+        local h = player.GetHudManager and player:GetHudManager() or nil
+        if IsDefined(h) then
+            sysCache.hudMgr = h
+        end
+    end
+    return sysCache.hudMgr
+end
+
+local function getPsmCached(player)
+    if sysCache.psm == nil then
+        local p = player.GetPlayerStateMachineBlackboard and player:GetPlayerStateMachineBlackboard() or nil
+        if IsDefined(p) then
+            sysCache.psm = p
+        end
+    end
+    return sysCache.psm
 end
 
 -- Static pcall helpers (avoids per-frame closure allocations in updateContext).
@@ -375,8 +518,23 @@ local function callIsDriver(player)
 end
 
 local function callIsPreGame()
-    local handler = Game.GetSystemRequestsHandler and Game.GetSystemRequestsHandler() or nil
-    return IsDefined(handler) and handler.IsPreGame ~= nil and handler:IsPreGame() == true
+    local handler = getReqHandlerCached()
+    return handler ~= nil and handler.IsPreGame ~= nil and handler:IsPreGame() == true
+end
+
+local function callIsPhotoMode()
+    local photo = getPhotoSysCached()
+    return photo ~= nil and photo:IsPhotoModeActive() == true
+end
+
+local function callIsBraindance(player)
+    local hud = getHudMgrCached(player)
+    return hud ~= nil and hud:IsBraindanceActive() == true
+end
+
+local function callIsInMenu()
+    local ui = defs and defs.UI_System and getBbCached("bbUiSystem", defs.UI_System) or nil
+    return ui ~= nil and ui:GetBool(defs.UI_System.IsInMenu) == true
 end
 
 -- Match only gameSaveLockReason.LoadingScreen (7, inkLoadingLayer active).
@@ -417,8 +575,8 @@ end
 local function callIsAutodrive()
     local ad = defs and defs.UI_AutodriveData
     if not ad then return false end
-    local bb = Game.GetBlackboardSystem():Get(ad)
-    if not IsDefined(bb) then return false end
+    local bb = getBbCached("bbAutodrive", ad)
+    if not bb then return false end
     if ad.AutoDriveEnabled and bb:GetBool(ad.AutoDriveEnabled) then return true end
     if ad.FreeRoamEnabled and bb:GetBool(ad.FreeRoamEnabled) then return true end
     if ad.AutoDriveDelamain and bb:GetBool(ad.AutoDriveDelamain) then return true end
@@ -428,29 +586,29 @@ end
 local function callIsCinematicCamera()
     local ad = defs and defs.UI_AutodriveData
     if not (ad and ad.CinematicCameraActive) then return false end
-    local bb = Game.GetBlackboardSystem():Get(ad)
-    return IsDefined(bb) and bb:GetBool(ad.CinematicCameraActive) == true
+    local bb = getBbCached("bbAutodrive", ad)
+    return bb ~= nil and bb:GetBool(ad.CinematicCameraActive) == true
 end
 
 local function callIsRadialWheelOpen()
     local qs = defs and defs.UI_QuickSlotsData
     if not (qs and qs.UIRadialContextRequest) then return false end
-    local bb = Game.GetBlackboardSystem():Get(qs)
-    return IsDefined(bb) and bb:GetBool(qs.UIRadialContextRequest) == true
+    local bb = getBbCached("bbQuickSlots", qs)
+    return bb ~= nil and bb:GetBool(qs.UIRadialContextRequest) == true
 end
 
 local function callIsPhoneOverlayOpen()
     local cd = defs and defs.UI_ComDevice
     if not cd then return false end
-    local bb = Game.GetBlackboardSystem():Get(cd)
-    if not IsDefined(bb) then return false end
+    local bb = getBbCached("bbComDevice", cd)
+    if not bb then return false end
     if cd.ContactsActive and bb:GetBool(cd.ContactsActive) then return true end
     if cd.SmsMessengerActive and bb:GetBool(cd.SmsMessengerActive) then return true end
     return false
 end
 
 local function callIsRemoteVehicleControlled(psm, keys)
-    if not (IsDefined(psm) and keys and keys.EntityIDVehicleRemoteControlled and psm.GetEntityID) then
+    if not (psm and keys and keys.EntityIDVehicleRemoteControlled and psm.GetEntityID) then
         return false
     end
     local eid = psm:GetEntityID(keys.EntityIDVehicleRemoteControlled)
@@ -462,8 +620,8 @@ local function callIsRemoteVehicleControlled(psm, keys)
 end
 
 local function callIsRaceInProgress()
-    local rs = Game.GetRacingSystem and Game.GetRacingSystem() or nil
-    return IsDefined(rs) and rs:IsRaceInProgress() == true
+    local rs = getRacingSysCached()
+    return rs ~= nil and rs:IsRaceInProgress() == true
 end
 
 local function isRaceEndMode(mode)
@@ -498,7 +656,7 @@ local function callVehForward(vehicle)
 end
 
 local function callCamForward()
-    return Game.GetCameraSystem():GetActiveCameraForward()
+    return World.getCameraForward()
 end
 
 -- Probes VehicleObject / VehiclePS / Vehicle blackboard for ignition power; defaults to true if unavailable.
@@ -590,6 +748,7 @@ local function recordOccSnapshot(view, route, pulseActive, manS, mode, targets)
 end
 
 local function clearRouteForSessionTransition()
+    resetSysCache()
     if currentRoute ~= nil then
         Audio.stopTrace(0.05, false)
         currentRoute = nil
@@ -604,42 +763,48 @@ local function clearRouteForSessionTransition()
 end
 
 local function latchLoadingHold(duration)
+    resetSysCache()
     if duration > loadingHoldTimer then
         loadingHoldTimer = duration
     end
-    loadingLockTimer = 0.10
+    loadingLockTimer = 0.25
     state.visAlpha = 0.0
     state.uTurnAlpha = 0.0
 end
 
 local function checkSystemHardHide(player, dt)
     local okPre, preGame = pcall(callIsPreGame)
-    if okPre and preGame then
+    if not okPre then
+        sysCache.reqHandler = nil
+    elseif preGame then
         loadingHoldTimer = 0.0
         loadingLockActive = false
-        loadingLockTimer = 0.10
+        loadingLockTimer = 0.25
         clearRouteForSessionTransition()
         return "loading"
     end
 
     local okAtt, attached = pcall(callIsPlayerAttached, player)
     if okAtt and attached == false then
-        loadingLockTimer = 0.10
+        loadingLockTimer = 0.25
         clearRouteForSessionTransition()
         return "loading"
     end
 
     if defs and defs.UI_System then
-        local ui = Game.GetBlackboardSystem():Get(defs.UI_System)
-        if IsDefined(ui) and ui:GetBool(defs.UI_System.IsInMenu) then
+        local okMenu, inMenu = pcall(callIsInMenu)
+        if not okMenu then
+            sysCache.bbUiSystem = nil
+            sysCache.bbSys = nil
+        elseif inMenu then
             radarLensTimer = 0.25
             return "menu"
         end
     end
 
     -- GameInstance::IsSavingLocked scans every IGameSystem; throttle during normal gameplay
-    -- (0.10 s) and poll fast (0.05 s) while hidden or after loading-observer transitions.
-    local lockPollInterval = (loadingLockActive or loadingHoldTimer > 0.0) and 0.05 or 0.10
+    -- (0.25 s) and poll fast (0.05 s) while hidden or after loading-observer transitions.
+    local lockPollInterval = (loadingLockActive or loadingHoldTimer > 0.0) and 0.05 or 0.25
     if loadingLockTimer >= lockPollInterval then
         loadingLockTimer = 0.0
         local okLock, loadLock = pcall(callHasLoadingSaveLock)
@@ -658,13 +823,31 @@ local function checkSystemHardHide(player, dt)
         return "loading"
     end
 
-    local photo = Game.GetPhotoModeSystem()
-    if IsDefined(photo) and photo:IsPhotoModeActive() then
+    if (runtimeSec - slowCtx.photoAt) >= 0.06 or state.reason == "photo_mode" then
+        slowCtx.photoAt = runtimeSec
+        local okPh, phAct = pcall(callIsPhotoMode)
+        if not okPh then
+            sysCache.photoSys = nil
+            slowCtx.photoActive = false
+        else
+            slowCtx.photoActive = (phAct == true)
+        end
+    end
+    if slowCtx.photoActive then
         return "photo_mode"
     end
 
-    local hud = player:GetHudManager()
-    if IsDefined(hud) and hud:IsBraindanceActive() then
+    if (runtimeSec - slowCtx.braindanceAt) >= 0.15 or state.reason == "braindance" then
+        slowCtx.braindanceAt = runtimeSec
+        local okBd, bdAct = pcall(callIsBraindance, player)
+        if not okBd then
+            sysCache.hudMgr = nil
+            slowCtx.braindanceActive = false
+        else
+            slowCtx.braindanceActive = (bdAct == true)
+        end
+    end
+    if slowCtx.braindanceActive then
         return "braindance"
     end
     return nil
@@ -678,6 +861,7 @@ local function updateLocomotionState(vehicle, mounted, psm)
         state.prevIsDriving = mounted
         state.vehiclePoweredOn = mounted and isVehiclePoweredOn(vehicle) or false
         state.prevVehiclePoweredOn = state.vehiclePoweredOn
+        primeSlowCtx()
     elseif mounted and not state.prevIsDriving then
         state.mountWaitTimer = 0.0
         state.mountSeatedTimer = 0.0
@@ -687,6 +871,7 @@ local function updateLocomotionState(vehicle, mounted, psm)
         -- Prime near threshold without firing immediately: GetMountedVehicle() goes non-nil
         -- ~1 frame before gamePSMVehicle.Transition sets "mounting" (which primes 0.15).
         routeTimer = 0.10
+        primeSlowCtx()
     elseif not mounted and state.prevIsDriving then
         clearRaceState(true)
         state.mountPulsePending = false
@@ -695,6 +880,7 @@ local function updateLocomotionState(vehicle, mounted, psm)
         state.vehiclePoweredOn = false
         state.prevVehiclePoweredOn = false
         routeTimer = 0.15
+        primeSlowCtx()
     end
     state.prevIsDriving = mounted
     state.isDriving = mounted
@@ -705,7 +891,7 @@ local function updateLocomotionState(vehicle, mounted, psm)
     state.isSwimming = false
     state.isDiving = false
 
-    if IsDefined(psm) and defs and defs.PlayerStateMachine then
+    if psm and defs and defs.PlayerStateMachine then
         local keys = defs.PlayerStateMachine
         if mounted and enumCache.vehicleTransition ~= nil and keys.Vehicle then
             if psm:GetInt(keys.Vehicle) == enumCache.vehicleTransition then
@@ -730,11 +916,14 @@ end
 local function checkPsmHardHide(psm, mounted)
     if mounted and defs and defs.UI_AutodriveData then
         local okCin, cinActive = pcall(callIsCinematicCamera)
-        if okCin and cinActive then
+        if not okCin then
+            sysCache.bbAutodrive = nil
+            sysCache.bbSys = nil
+        elseif cinActive then
             return "cinematic_cam"
         end
     end
-    if not (IsDefined(psm) and defs and defs.PlayerStateMachine) then
+    if not (psm and defs and defs.PlayerStateMachine) then
         return nil
     end
     local keys = defs.PlayerStateMachine
@@ -762,13 +951,19 @@ end
 local function checkOverlayHide()
     if defs and defs.UI_QuickSlotsData then
         local okRad, radOpen = pcall(callIsRadialWheelOpen)
-        if okRad and radOpen then
+        if not okRad then
+            sysCache.bbQuickSlots = nil
+            sysCache.bbSys = nil
+        elseif radOpen then
             return "radial_wheel"
         end
     end
     if defs and defs.UI_ComDevice then
         local okPh, phOpen = pcall(callIsPhoneOverlayOpen)
-        if okPh and phOpen then
+        if not okPh then
+            sysCache.bbComDevice = nil
+            sysCache.bbSys = nil
+        elseif phOpen then
             return "phone"
         end
     end
@@ -777,13 +972,17 @@ end
 
 local function updateContext(dt)
     if Dev then Dev.scopeBegin(Dev.SLOT.ctx_sys) end
+    World.tickCaches(dt)
     initEnums()
+    if (runtimeSec - sysCacheAt) >= 0.50 then
+        clearSysHandles()
+    end
     local player = Game.GetPlayer()
     if not IsDefined(player) then
         if Dev then Dev.scopeEnd(Dev.SLOT.ctx_sys) end
         raceHudActive = false
         loadingLockActive = false
-        loadingLockTimer = 0.10
+        loadingLockTimer = 0.25
         state.isSwimming = false
         state.isDiving = false
         clearRouteForSessionTransition()
@@ -809,7 +1008,7 @@ local function updateContext(dt)
     if Dev then Dev.scopeBegin(Dev.SLOT.ctx_loco_psm) end
     local vehicle = player:GetMountedVehicle()
     local mounted = IsDefined(vehicle)
-    local psm = player:GetPlayerStateMachineBlackboard()
+    local psm = getPsmCached(player)
     updateLocomotionState(vehicle, mounted, psm)
 
     local psmHard = checkPsmHardHide(psm, mounted)
@@ -840,7 +1039,7 @@ local function updateContext(dt)
     end
 
     local scannerActive = false
-    if IsDefined(psm) and defs and defs.PlayerStateMachine then
+    if psm and defs and defs.PlayerStateMachine then
         local keys = defs.PlayerStateMachine
         local visionVal = psm:GetInt(keys.Vision)
         scannerActive = visionVal ~= enumCache.visionDefault
@@ -869,10 +1068,19 @@ local function updateContext(dt)
     if mounted then
         inRace = raceHudActive
         if not inRace then
-            local okRace, rActive = pcall(callIsRaceInProgress)
-            if okRace and rActive then
-                inRace = true
+            if (runtimeSec - slowCtx.raceAt) >= 0.15 or state.inRace then
+                slowCtx.raceAt = runtimeSec
+                local okRace, rActive = pcall(callIsRaceInProgress)
+                if not okRace then
+                    sysCache.racingSys = nil
+                    slowCtx.raceActive = false
+                else
+                    slowCtx.raceActive = (rActive == true)
+                end
             end
+            inRace = slowCtx.raceActive
+        else
+            slowCtx.raceActive = true
         end
         if inRace ~= state.inRace then
             state.inRace = inRace
@@ -886,32 +1094,53 @@ local function updateContext(dt)
             Races.reset()
         end
     elseif state.inRace or Races.getActiveTrack() or Races.getHiddenChevronTrackId() then
+        slowCtx.raceActive = false
         clearRaceState(false)
     end
 
     local ignoreCombatForRace = mounted and inRace and (cfg.raceMode == "track") and (cfg.raceIgnoreCombat == true)
-    if cfg.hideInCombat and (not ignoreCombatForRace) and player:IsInCombat() then
-        return setHidden("combat", false)
+    if cfg.hideInCombat and (not ignoreCombatForRace) then
+        if (runtimeSec - slowCtx.combatAt) >= 0.10 or state.reason == "combat" then
+            slowCtx.combatAt = runtimeSec
+            slowCtx.inCombat = (player:IsInCombat() == true)
+        end
+        if slowCtx.inCombat then
+            return setHidden("combat", false)
+        end
     end
 
     if cfg.hideOnMetro then
-        local okMetro, onMetro = pcall(callHasMetroTag, player)
-        if okMetro and onMetro then
+        if (runtimeSec - slowCtx.metroAt) >= 0.15 or state.reason == "metro" then
+            slowCtx.metroAt = runtimeSec
+            local okMetro, onMetro = pcall(callHasMetroTag, player)
+            slowCtx.onMetro = (okMetro and onMetro == true)
+        end
+        if slowCtx.onMetro then
             return setHidden("metro", false)
         end
     end
 
+    local needFreshFwd = ((runtimeSec - slowCtx.fwdAt) >= 0.05) or ((routeTimer + dt) >= 0.15)
     if mounted then
         if cfg.hideAsPassenger then
-            local okDrv, isDriver = pcall(callIsDriver, player)
-            if okDrv and not isDriver then
+            if (runtimeSec - slowCtx.driverAt) >= 0.25 or state.inVehicleTransition or state.reason == "passenger" then
+                slowCtx.driverAt = runtimeSec
+                local okDrv, isDriver = pcall(callIsDriver, player)
+                if okDrv then
+                    slowCtx.isDriver = (isDriver == true)
+                end
+            end
+            if not slowCtx.isDriver then
                 return setHidden("passenger", false)
             end
         end
 
         if cfg.hideInAutodrive and defs and defs.UI_AutodriveData then
             local okAd, isAd = pcall(callIsAutodrive)
-            if okAd and isAd then
+            if not okAd then
+                sysCache.bbAutodrive = nil
+                sysCache.bbSys = nil
+            elseif isAd then
                 return setHidden("autodrive", false)
             end
         end
@@ -922,9 +1151,12 @@ local function updateContext(dt)
 
         local okSpd, spd = pcall(callVehSpeed, vehicle)
         state.speed = (okSpd and spd) or 0.0
-        local okFwd, vf = pcall(callVehForward, vehicle)
-        if okFwd and vf then
-            state.forward2D.x, state.forward2D.y = vf.x, vf.y
+        if needFreshFwd then
+            slowCtx.fwdAt = runtimeSec
+            local okFwd, vf = pcall(callVehForward, vehicle)
+            if okFwd and vf then
+                state.forward2D.x, state.forward2D.y = vf.x, vf.y
+            end
         end
         if not cfg.driving.enabled then
             return setHidden("driving_disabled", false)
@@ -950,12 +1182,21 @@ local function updateContext(dt)
         end
     else
         state.speed = 0.0
-        if cfg.hideIndoors and World.isPlayerIndoors(player) then
-            return setHidden("indoors", false)
+        if cfg.hideIndoors then
+            if (runtimeSec - slowCtx.indoorsAt) >= 0.15 or state.reason == "indoors" then
+                slowCtx.indoorsAt = runtimeSec
+                slowCtx.indoors = (World.isPlayerIndoors(player) == true)
+            end
+            if slowCtx.indoors then
+                return setHidden("indoors", false)
+            end
         end
-        local okCam, cf = pcall(callCamForward)
-        if okCam and cf then
-            state.forward2D.x, state.forward2D.y = cf.x, cf.y
+        if needFreshFwd then
+            slowCtx.fwdAt = runtimeSec
+            local okCam, cf = pcall(callCamForward)
+            if okCam and cf then
+                state.forward2D.x, state.forward2D.y = cf.x, cf.y
+            end
         end
         if not cfg.walking.enabled then
             return setHidden("walking_disabled", false)
@@ -1054,11 +1295,12 @@ registerForEvent("onInit", function()
     cfg = Config.load(CONFIG_PATH)
     profileStore = Profiles.loadStore(PROFILES_PATH)
     clearRaceState(true)
+    resetSysCache()
     resetOccSnapshot()
     routeTimer = 0.15
     loadingHoldTimer = 0.0
     loadingLockActive = false
-    loadingLockTimer = 0.10
+    loadingLockTimer = 0.25
     lastUpdateWallSec = 0.0
     if Observe then
         pcall(Observe, "hudCarRaceController", "OnForwardVehicleRaceUIEvent", function(_, evt)
@@ -1082,22 +1324,25 @@ registerForEvent("onInit", function()
                 if progress < 1.0 then
                     latchLoadingHold(0.50)
                 else
+                    resetSysCache()
                     loadingHoldTimer = 0.0
-                    loadingLockTimer = 0.10
+                    loadingLockTimer = 0.25
                 end
             end
         end)
         pcall(Observe, "LoadingScreenProgressBarController", "OnUninitialize", function()
+            resetSysCache()
             loadingHoldTimer = 0.0
-            loadingLockTimer = 0.10
+            loadingLockTimer = 0.25
         end)
         pcall(Observe, "FastTravelSystem", "SetFastTravelStarted", function()
             latchLoadingHold(2.00)
         end)
         pcall(Observe, "FastTravelSystem", "OnLoadingScreenFinished", function(_, finished)
             if finished == true then
+                resetSysCache()
                 loadingHoldTimer = 0.0
-                loadingLockTimer = 0.10
+                loadingLockTimer = 0.25
             end
         end)
     end
@@ -1135,17 +1380,20 @@ registerForEvent("onInit", function()
 end)
 
 registerForEvent("onShutdown", function()
+    resetSysCache()
     if Dev then Dev.onShutdown() end
     Races.restoreVanillaChevrons()
 end)
 
 registerForEvent("onOverlayOpen", function()
     overlayOpen = true
+    World.invalidateDisplayCache()
 end)
 
 registerForEvent("onOverlayClose", function()
     overlayOpen = false
     radarLensTimer = 0.25
+    World.invalidateDisplayCache()
     UI.onOverlayClose()
     Config.save(CONFIG_PATH, cfg)
 end)

@@ -302,27 +302,83 @@ local function readRawInner(cfg, skipFlightRev, questOnly)
     end
 
     if not isFlight then
-        local poiPts = hasPoiPin and mmcc.poiPoints or nil
-        local questPts = hasQuestPin and mmcc.questPoints or nil
-        local hasPoiPath = poiPts ~= nil and #poiPts >= 2
-        local hasQuestPath = questPts ~= nil and #questPts >= 2
-        if cfg.prioritizePoi and (hasPoiPath or (hasPoiPin and not hasQuestPath)) then
-            chosenPts = poiPts
-            kind = "poi"
-            mappin = poiMappin
-            fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
-        elseif hasQuestPath or (hasQuestPin and not hasPoiPath) then
-            chosenPts = questPts
-            kind = "quest"
-            mappin = questMappin
-            fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
-        elseif hasPoiPath or hasPoiPin then
-            chosenPts = poiPts
-            kind = "poi"
-            mappin = poiMappin
-            fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
+        -- Marshal only the prioritized array<Vector4> first to avoid copying both questPoints and poiPoints.
+        local poiPts, questPts = nil, nil
+        local hasPoiPath, hasQuestPath = false, false
+        if cfg.prioritizePoi then
+            if hasPoiPin then
+                poiPts = mmcc.poiPoints
+                hasPoiPath = (poiPts ~= nil and #poiPts >= 2)
+            end
+            if hasPoiPath then
+                chosenPts = poiPts
+                kind = "poi"
+                mappin = poiMappin
+                fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
+            elseif hasQuestPin then
+                questPts = mmcc.questPoints
+                hasQuestPath = (questPts ~= nil and #questPts >= 2)
+                if hasQuestPath then
+                    chosenPts = questPts
+                    kind = "quest"
+                    mappin = questMappin
+                    fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
+                elseif hasPoiPin then
+                    chosenPts = poiPts
+                    kind = "poi"
+                    mappin = poiMappin
+                    fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
+                else
+                    chosenPts = questPts
+                    kind = "quest"
+                    mappin = questMappin
+                    fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
+                end
+            elseif hasPoiPin then
+                chosenPts = poiPts
+                kind = "poi"
+                mappin = poiMappin
+                fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
+            else
+                return nil
+            end
         else
-            return nil
+            if hasQuestPin then
+                questPts = mmcc.questPoints
+                hasQuestPath = (questPts ~= nil and #questPts >= 2)
+            end
+            if hasQuestPath then
+                chosenPts = questPts
+                kind = "quest"
+                mappin = questMappin
+                fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
+            elseif hasPoiPin then
+                poiPts = mmcc.poiPoints
+                hasPoiPath = (poiPts ~= nil and #poiPts >= 2)
+                if hasPoiPath then
+                    chosenPts = poiPts
+                    kind = "poi"
+                    mappin = poiMappin
+                    fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
+                elseif hasQuestPin then
+                    chosenPts = questPts
+                    kind = "quest"
+                    mappin = questMappin
+                    fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
+                else
+                    chosenPts = poiPts
+                    kind = "poi"
+                    mappin = poiMappin
+                    fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
+                end
+            elseif hasQuestPin then
+                chosenPts = questPts
+                kind = "quest"
+                mappin = questMappin
+                fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
+            else
+                return nil
+            end
         end
     end
 
@@ -1948,6 +2004,40 @@ local function sampleRawAheadOfPlayer(rawPts, playerPos, aheadDist, outBuf)
     return dst
 end
 
+local function findBestProgressSample(samples, lo, hi, px0, py0, pz0, zWeight)
+    local bestIdx = lo
+    local bestT = 0.0
+    local bestScoreSq = math.huge
+    local bestHorizSq = math.huge
+    local bestAbsDz = 0.0
+    for i = lo, hi do
+        local a, b = samples[i], samples[i + 1]
+        local vx, vy, vz = b.x - a.x, b.y - a.y, b.z - a.z
+        local lenSq = vx * vx + vy * vy + vz * vz
+        local t = 0.0
+        if lenSq > 1e-4 then
+            t = ((px0 - a.x) * vx + (py0 - a.y) * vy + (pz0 - a.z) * vz) / lenSq
+            if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
+        end
+        local px = a.x + vx * t
+        local py = a.y + vy * t
+        local pz = a.z + vz * t
+        local dx = px0 - px
+        local dy = py0 - py
+        local dz = pz0 - pz
+        local hSq = dx * dx + dy * dy
+        local scoreSq = hSq + (dz * dz) * zWeight
+        if scoreSq < bestScoreSq then
+            bestScoreSq = scoreSq
+            bestHorizSq = hSq
+            bestAbsDz = math.abs(dz)
+            bestIdx = i
+            bestT = t
+        end
+    end
+    return bestIdx, bestT, bestScoreSq, bestHorizSq, bestAbsDz
+end
+
 -- Updates scalar progress (s = arc - playerArc) on the frozen spline using Z-weighted matching.
 function Route.updatePlayerProgress(route, playerPos)
     if not route or not route.samples or #route.samples < 2 or not playerPos then
@@ -1963,46 +2053,13 @@ function Route.updatePlayerProgress(route, playerPos)
         searchHi = math.min(n - 1, route.lastPlayerIdx + 28)
     end
 
-    local function findBest(lo, hi)
-        local bestIdx = lo
-        local bestT = 0.0
-        local bestScoreSq = math.huge
-        local bestHorizSq = math.huge
-        local bestAbsDz = 0.0
-        for i = lo, hi do
-            local a, b = samples[i], samples[i + 1]
-            local vx, vy, vz = b.x - a.x, b.y - a.y, b.z - a.z
-            local lenSq = vx * vx + vy * vy + vz * vz
-            local t = 0.0
-            if lenSq > 1e-4 then
-                t = ((playerPos.x - a.x) * vx + (playerPos.y - a.y) * vy + (playerPos.z - a.z) * vz) / lenSq
-                if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
-            end
-            local px = a.x + vx * t
-            local py = a.y + vy * t
-            local pz = a.z + vz * t
-            local dx = playerPos.x - px
-            local dy = playerPos.y - py
-            local dz = playerPos.z - pz
-            local hSq = dx * dx + dy * dy
-            -- 3x vertical penalty separates adjacent decks on road/foot; use 1:1:1 Euclidean in 3D flight.
-            local zWeight = (route.snapMode == "flight" or route.snapMode == "swim" or route.isFlight) and 1.0 or 9.0
-            local scoreSq = hSq + (dz * dz) * zWeight
-            if scoreSq < bestScoreSq then
-                bestScoreSq = scoreSq
-                bestHorizSq = hSq
-                bestAbsDz = math.abs(dz)
-                bestIdx = i
-                bestT = t
-            end
-        end
-        return bestIdx, bestT, bestScoreSq, bestHorizSq, bestAbsDz
-    end
-
-    local bestIdx, bestT, bestScoreSq, bestHorizSq, bestAbsDz = findBest(searchLo, searchHi)
+    -- 3x vertical penalty separates adjacent decks on road/foot; use 1:1:1 Euclidean in 3D flight.
+    local zWeight = (route.snapMode == "flight" or route.snapMode == "swim" or route.isFlight) and 1.0 or 9.0
+    local px0, py0, pz0 = playerPos.x, playerPos.y, playerPos.z
+    local bestIdx, bestT, bestScoreSq, bestHorizSq, bestAbsDz = findBestProgressSample(samples, searchLo, searchHi, px0, py0, pz0, zWeight)
     -- Widen to full spline once if local search missed (e.g. jump or elevator).
     if bestScoreSq > 16.0 * 16.0 and (searchLo > 1 or searchHi < n - 1) then
-        bestIdx, bestT, bestScoreSq, bestHorizSq, bestAbsDz = findBest(1, n - 1)
+        bestIdx, bestT, bestScoreSq, bestHorizSq, bestAbsDz = findBestProgressSample(samples, 1, n - 1, px0, py0, pz0, zWeight)
     end
 
     route.lastPlayerIdx = bestIdx

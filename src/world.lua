@@ -132,31 +132,163 @@ local function setV3(dst, src)
     return dst
 end
 
+-- Short-TTL caches for engine singletons and display geometry (wiped on session transitions).
+local cachedCamSys = nil
+local cachedCamSysAge = 99.0
+local cachedSpatialQueries = nil
+local cachedSpatialAge = 99.0
+local cachedResW, cachedResH, cachedAspect = 0, 0, 0.0
+local cachedResAge = 99.0
+local cachedFov = -1.0
+local cachedTanHalfFov = 0.83909963
+local quatBasisVerified = nil -- nil=untested, true=matches GetActiveCamera*, false=fallback
+
+function World.resetSessionCaches()
+    cachedCamSys = nil
+    cachedCamSysAge = 99.0
+    cachedSpatialQueries = nil
+    cachedSpatialAge = 99.0
+    cachedResAge = 99.0
+    quatBasisVerified = nil
+end
+
+function World.invalidateDisplayCache()
+    cachedResAge = 99.0
+end
+
+function World.tickCaches(dt)
+    if not dt or dt <= 0.0 then return end
+    cachedCamSysAge = cachedCamSysAge + dt
+    cachedSpatialAge = cachedSpatialAge + dt
+    cachedResAge = cachedResAge + dt
+end
+
+local function getCameraSystemCached()
+    if cachedCamSys == nil or cachedCamSysAge >= 0.50 then
+        local cs = Game.GetCameraSystem()
+        if not IsDefined(cs) then
+            cachedCamSys = nil
+            return nil
+        end
+        cachedCamSys = cs
+        cachedCamSysAge = 0.0
+    end
+    return cachedCamSys
+end
+
+local function getSpatialQueriesCached()
+    if cachedSpatialQueries == nil or cachedSpatialAge >= 0.50 then
+        local q = Game.GetSpatialQueriesSystem()
+        if not IsDefined(q) then
+            cachedSpatialQueries = nil
+            return nil
+        end
+        cachedSpatialQueries = q
+        cachedSpatialAge = 0.0
+    end
+    return cachedSpatialQueries
+end
+
+-- REDengine Quaternion::AxisX/Y/Z basis extraction (Right=+X, Forward=+Y, Up=+Z).
+local function extractQuatBasis(q)
+    if q == nil then return nil end
+    local qi, qj, qk, qr = q.i, q.j, q.k, q.r
+    if qi == nil or qj == nil or qk == nil or qr == nil then return nil end
+    local mag2 = qi * qi + qj * qj + qk * qk + qr * qr
+    if mag2 <= 1e-6 then return nil end
+    if math_abs(mag2 - 1.0) > 1e-4 then
+        local inv = 1.0 / math_sqrt(mag2)
+        qi, qj, qk, qr = qi * inv, qj * inv, qk * inv, qr * inv
+    end
+    local twoI, twoJ, twoK = qi + qi, qj + qj, qk + qk
+    local ii, jj, kk = qi * twoI, qj * twoJ, qk * twoK
+    local ij, ik, jk = qi * twoJ, qi * twoK, qj * twoK
+    local ri, rj, rk = qr * twoI, qr * twoJ, qr * twoK
+    return 1.0 - (jj + kk), ij + rk, ik - rj,
+           ij - rk, 1.0 - (ii + kk), jk + ri,
+           ik + rj, jk - ri, 1.0 - (ii + jj)
+end
+
 local function captureViewInner(out)
-    local cs = Game.GetCameraSystem()
-    if not IsDefined(cs) then return nil end
+    local cs = getCameraSystemCached()
+    if not cs then return nil end
     if not camTransform then camTransform = Transform.new() end
-    if not cs:GetActiveCameraWorldTransform(camTransform) then return nil end
-    local w, h = GetDisplayResolution()
-    if not w or w <= 0 or not h or h <= 0 then return nil end
+    if not cs:GetActiveCameraWorldTransform(camTransform) then
+        cachedCamSys = nil
+        return nil
+    end
+
+    if cachedResW <= 0 or cachedResH <= 0 or cachedResAge >= 1.0 then
+        local w, h = GetDisplayResolution()
+        if not w or w <= 0 or not h or h <= 0 then return nil end
+        local aspect = cs:GetAspectRatio()
+        if not aspect or aspect <= 0 then aspect = w / h end
+        cachedResW, cachedResH, cachedAspect = w, h, aspect
+        cachedResAge = 0.0
+    end
+    local w, h, aspect = cachedResW, cachedResH, cachedAspect
+
     local fov = cs:GetActiveCameraFOV()
     if not fov or fov <= 1 then return nil end
-    local aspect = cs:GetAspectRatio()
-    if not aspect or aspect <= 0 then aspect = w / h end
+    if fov ~= cachedFov then
+        cachedFov = fov
+        cachedTanHalfFov = math_tan(math_rad(fov) * 0.5)
+    end
+    local tanHalfFov = cachedTanHalfFov
 
-    local pos = camTransform:GetPosition()
-    local r = cs:GetActiveCameraRight()
-    local u = cs:GetActiveCameraUp()
-    local f = cs:GetActiveCameraForward()
+    local pos = nil
+    local rx, ry, rz, fx, fy, fz, ux, uy, uz
+    if quatBasisVerified == true then
+        pos = camTransform.position
+        rx, ry, rz, fx, fy, fz, ux, uy, uz = extractQuatBasis(camTransform.orientation)
+    elseif quatBasisVerified == nil then
+        rx, ry, rz, fx, fy, fz, ux, uy, uz = extractQuatBasis(camTransform.orientation)
+        if rx ~= nil then
+            -- Self-verify Transform.position and orientation basis once per session against engine getters.
+            local posRef = camTransform:GetPosition()
+            local posField = camTransform.position
+            local rRef = cs:GetActiveCameraRight()
+            local uRef = cs:GetActiveCameraUp()
+            local fRef = cs:GetActiveCameraForward()
+            local posOk = (posField ~= nil and posRef ~= nil)
+                and (math_abs(posField.x - posRef.x) < 1e-3)
+                and (math_abs(posField.y - posRef.y) < 1e-3)
+                and (math_abs(posField.z - posRef.z) < 1e-3)
+            local dotR = rx * rRef.x + ry * rRef.y + rz * rRef.z
+            local dotF = fx * fRef.x + fy * fRef.y + fz * fRef.z
+            local dotU = ux * uRef.x + uy * uRef.y + uz * uRef.z
+            if posOk and dotR > 0.999 and dotF > 0.999 and dotU > 0.999 then
+                quatBasisVerified = true
+                pos = posField
+            else
+                quatBasisVerified = false
+                pos = posRef
+                rx, ry, rz = rRef.x, rRef.y, rRef.z
+                ux, uy, uz = uRef.x, uRef.y, uRef.z
+                fx, fy, fz = fRef.x, fRef.y, fRef.z
+            end
+        end
+    end
+    if pos == nil then
+        pos = camTransform:GetPosition()
+    end
+    if rx == nil then
+        local r = cs:GetActiveCameraRight()
+        local u = cs:GetActiveCameraUp()
+        local f = cs:GetActiveCameraForward()
+        rx, ry, rz = r.x, r.y, r.z
+        ux, uy, uz = u.x, u.y, u.z
+        fx, fy, fz = f.x, f.y, f.z
+    end
 
     if out then
         setV3(out.origin, pos)
-        setV3(out.right, r)
-        setV3(out.up, u)
-        setV3(out.forward, f)
+        out.right.x, out.right.y, out.right.z = rx, ry, rz
+        out.up.x, out.up.y, out.up.z = ux, uy, uz
+        out.forward.x, out.forward.y, out.forward.z = fx, fy, fz
         out.fov = fov
         out.aspect = aspect
-        out.tanHalfFov = math_tan(math_rad(fov) * 0.5)
+        out.tanHalfFov = tanHalfFov
         out.w = w
         out.h = h
         return out
@@ -164,12 +296,12 @@ local function captureViewInner(out)
 
     return {
         origin = { x = pos.x, y = pos.y, z = pos.z },
-        right = { x = r.x, y = r.y, z = r.z },
-        up = { x = u.x, y = u.y, z = u.z },
-        forward = { x = f.x, y = f.y, z = f.z },
+        right = { x = rx, y = ry, z = rz },
+        up = { x = ux, y = uy, z = uz },
+        forward = { x = fx, y = fy, z = fz },
         fov = fov,
         aspect = aspect,
-        tanHalfFov = math_tan(math_rad(fov) * 0.5),
+        tanHalfFov = tanHalfFov,
         w = w,
         h = h,
     }
@@ -191,8 +323,32 @@ end
 
 function World.captureView(out)
     local ok, view = pcall(captureViewInner, out)
-    if not ok then return nil end
-    return view
+    if ok then return view end
+    if cachedCamSys ~= nil then
+        cachedCamSys = nil
+        cachedCamSysAge = 99.0
+        local ok2, view2 = pcall(captureViewInner, out)
+        if ok2 then return view2 end
+    end
+    return nil
+end
+
+local function camForwardInner()
+    local cs = getCameraSystemCached()
+    if not cs then return nil end
+    return cs:GetActiveCameraForward()
+end
+
+function World.getCameraForward()
+    local ok, f = pcall(camForwardInner)
+    if ok then return f end
+    if cachedCamSys ~= nil then
+        cachedCamSys = nil
+        cachedCamSysAge = 99.0
+        local ok2, f2 = pcall(camForwardInner)
+        if ok2 then return f2 end
+    end
+    return nil
 end
 
 function World.project(view, p)
@@ -984,8 +1140,8 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     if cfg.occlusionMode == "off" or not view or not route or not route.samples then
         return occMapBuf
     end
-    local queries = Game.GetSpatialQueriesSystem()
-    if not IsDefined(queries) then
+    local queries = getSpatialQueriesCached()
+    if not queries then
         return occMapBuf
     end
 
@@ -1246,8 +1402,8 @@ function World.refreshNearOcclusion(view, route, state, cfg, pulse)
     local samples = route.samples
     local n = #samples
     if n < 2 then return occMapBuf end
-    local queries = Game.GetSpatialQueriesSystem()
-    if not IsDefined(queries) then return occMapBuf end
+    local queries = getSpatialQueriesCached()
+    if not queries then return occMapBuf end
 
     local camOrigin = view.origin
     local dynOpts = prepareOccDynOpts(camOrigin, state, cfg, NEAR_OCC_S)
