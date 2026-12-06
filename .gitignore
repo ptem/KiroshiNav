@@ -17,7 +17,7 @@ dev/kn_prof_dll/build/
 dev/snapshots/
 dev/repro_out/
 dev/captures/
-dev/calibration.json
+dev/calibration*.json
 *.dll
 *.o
 
