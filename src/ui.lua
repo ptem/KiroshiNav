@@ -342,6 +342,7 @@ local function drawProfileBar(ctx, scope, tagId)
                 ui.descBuf = ""
                 ui.err = nil
                 ui.status = "Saved '" .. entry.name .. "'."
+                if ctx.onConfigChanged then ctx.onConfigChanged() end
             else
                 ui.err = errMsg or "Failed to save profile."
             end
@@ -358,6 +359,7 @@ local function drawProfileBar(ctx, scope, tagId)
         if ImGui.Button("Yes, Overwrite##prof_upd_yes_" .. tagId) then
             if Profiles.overwriteCustom(scope, customTarget.id, cfg, profileStore, ctx.profilesPath) then
                 ui.status = "Updated '" .. customTarget.name .. "'."
+                if ctx.onConfigChanged then ctx.onConfigChanged() end
             end
             ui.confirmAction = nil
         end
@@ -372,6 +374,7 @@ local function drawProfileBar(ctx, scope, tagId)
             if Profiles.deleteCustom(scope, customTarget.id, profileStore, ctx.profilesPath) then
                 ui.selId = nil
                 ui.status = "Deleted '" .. removedName .. "'."
+                if ctx.onConfigChanged then ctx.onConfigChanged() end
             end
             ui.confirmAction = nil
         end
@@ -2327,6 +2330,7 @@ function UI.draw(ctx)
 
         if changed then
             Config.save(ctx.configPath, cfg)
+            if ctx.onConfigChanged then ctx.onConfigChanged() end
         end
     end
     ImGui.End()

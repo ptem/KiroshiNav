@@ -32,9 +32,13 @@ find_luajit() {
 LUAJIT="$(find_luajit)"
 
 echo "================================================================================"
-echo "[1/5] Unit & geometry test suite (tests/verify_route.lua)"
+echo "[1/5] Unit & geometry test suite (verify_profiles, verify_route, verify_native_ui)"
 echo "================================================================================"
+TMP_TEST_DIR="$(mktemp -d)"
+(cd "${TMP_TEST_DIR}" && "${LUAJIT}" "${REPO_ROOT}/tests/verify_profiles.lua" "${REPO_ROOT}/src")
+rm -rf "${TMP_TEST_DIR}"
 "${LUAJIT}" tests/verify_route.lua
+"${LUAJIT}" tests/verify_native_ui.lua
 
 echo ""
 echo "================================================================================"

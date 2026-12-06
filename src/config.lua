@@ -291,6 +291,16 @@ Config.DEFAULTS = {
             release = 0.280,
         },
     },
+
+    input = {
+        pulseKey = "IK_None",
+        pulseMode = "tap", -- "tap" | "hold" | "chord"
+        pulseModifier = "IK_None",
+        toggleKey = "IK_None",
+        toggleMode = "hold", -- "tap" | "hold" | "chord"
+        toggleModifier = "IK_None",
+        holdDuration = 0.35,
+    },
 }
 
 function Config.deepCopy(src)
@@ -439,6 +449,31 @@ function Config.load(path)
         end
         if cfg.occlusionTargets ~= "all" and cfg.occlusionTargets ~= "vehicles" and cfg.occlusionTargets ~= "static" then
             cfg.occlusionTargets = Config.DEFAULTS.occlusionTargets
+        end
+        if cfg.input then
+            local validModes = { tap = true, hold = true, chord = true }
+            if not validModes[cfg.input.pulseMode] then
+                cfg.input.pulseMode = Config.DEFAULTS.input.pulseMode
+            end
+            if not validModes[cfg.input.toggleMode] then
+                cfg.input.toggleMode = Config.DEFAULTS.input.toggleMode
+            end
+            if type(cfg.input.pulseKey) ~= "string" or cfg.input.pulseKey == "" then
+                cfg.input.pulseKey = "IK_None"
+            end
+            if type(cfg.input.pulseModifier) ~= "string" or cfg.input.pulseModifier == "" then
+                cfg.input.pulseModifier = "IK_None"
+            end
+            if type(cfg.input.toggleKey) ~= "string" or cfg.input.toggleKey == "" then
+                cfg.input.toggleKey = "IK_None"
+            end
+            if type(cfg.input.toggleModifier) ~= "string" or cfg.input.toggleModifier == "" then
+                cfg.input.toggleModifier = "IK_None"
+            end
+            local hd = tonumber(cfg.input.holdDuration)
+            if not hd or hd < 0.15 or hd > 1.50 then
+                cfg.input.holdDuration = Config.DEFAULTS.input.holdDuration
+            end
         end
     else
         spdlog.warning("[KiroshiNav] Failed to parse config.json; using defaults.")

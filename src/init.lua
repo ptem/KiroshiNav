@@ -8,6 +8,8 @@ local Audio = require("audio")
 local Profiles = require("profiles")
 local UI = require("ui")
 local Perf = require("perf")
+local Input = require("input")
+local NativeSettings = require("native_settings")
 local okDev, Dev = pcall(require, "kn_dev")
 if not (okDev and type(Dev) == "table") then
     Dev = nil
@@ -1418,11 +1420,59 @@ local function isUTurnEnabled()
     return cfg.showUTurnWalking == true
 end
 
+local function isInputMenuBlocked()
+    if overlayOpen or loadingLockActive or loadingHoldTimer > 0.0 then
+        return true
+    end
+    local r = state.reason
+    if r == "no_player" or r == "menu" or r == "loading" or r == "photo_mode" or r == "braindance" or r == "init" then
+        return true
+    end
+    if r == "disabled" then
+        if defs and defs.UI_System then
+            local okMenu, inMenu = pcall(callIsInMenu)
+            if okMenu and inMenu then return true end
+        end
+        local okPh, phAct = pcall(callIsPhotoMode)
+        if okPh and phAct then return true end
+    end
+    return false
+end
+
+local function canAcceptGameplayInput(actionName)
+    if isInputMenuBlocked() then
+        return false
+    end
+    if actionName == "pulse" and (not cfg.enabled) then
+        return false
+    end
+    return true
+end
+
+local function syncNativeSettings()
+    NativeSettings.syncFromConfig(cfg, profileStore)
+end
+
+local function toggleEnabledState()
+    cfg.enabled = not cfg.enabled
+    syncRaceChevrons()
+    Config.save(CONFIG_PATH, cfg)
+    syncNativeSettings()
+    return cfg.enabled == true
+end
+
+local function onNativeSettingsMutated()
+    syncRaceChevrons()
+    occDue = true
+    Config.save(CONFIG_PATH, cfg)
+end
+
 local function resetAllDefaults()
     cfg = Config.reset()
     syncRaceChevrons()
     Audio.stopTrace(0.05, true)
     Config.save(CONFIG_PATH, cfg)
+    syncNativeSettings()
     return cfg
 end
 
@@ -1483,6 +1533,23 @@ registerForEvent("onInit", function()
     end
     Audio.stopTrace(0.05, true)
     Audio.ensureTracerReady(true)
+    local codewareInputOk = Input.init({
+        getCfg = function() return cfg end,
+        canFire = canAcceptGameplayInput,
+        onPulse = function()
+            triggerPulse("hotkey", true)
+        end,
+        onToggle = toggleEnabledState,
+    })
+    NativeSettings.init({
+        getCfg = function() return cfg end,
+        getProfileStore = function() return profileStore end,
+        codewareAvailable = codewareInputOk,
+        onMutated = onNativeSettingsMutated,
+        onTabClosed = function()
+            Config.save(CONFIG_PATH, cfg)
+        end,
+    })
     if Dev then
         Dev.onInit({
             cfg = cfg,
@@ -1515,6 +1582,8 @@ registerForEvent("onInit", function()
 end)
 
 registerForEvent("onShutdown", function()
+    Input.shutdown()
+    NativeSettings.shutdown()
     resetSysCache()
     if Dev then Dev.onShutdown() end
     Races.restoreVanillaChevrons()
@@ -1542,8 +1611,7 @@ end)
 
 registerInput("kiroshi_nav_toggle", "Toggle KiroshiNav On/Off", function(isDown)
     if isDown then
-        cfg.enabled = not cfg.enabled
-        Config.save(CONFIG_PATH, cfg)
+        toggleEnabledState()
     end
 end)
 
@@ -1611,6 +1679,10 @@ registerForEvent("onUpdate", function(dt)
     local ctxOk = updateContext(dt)
     if Dev then Dev.scopeEnd(Dev.SLOT.ctx_total) end
     if prof then ctxMs = (Perf.nowSec() - t0) * 1000.0 end
+
+    if Input.isAvailable() then
+        Input.update(dt, cfg)
+    end
 
     if Dev and Dev.override.idleCtxOnly then
         perfFlags.isDriving = state.isDriving
@@ -2558,6 +2630,7 @@ local function runDrawBody()
         uiDrawCtx.configPath = CONFIG_PATH
         uiDrawCtx.profilesPath = PROFILES_PATH
         uiDrawCtx.triggerPulse = triggerPulse
+        uiDrawCtx.onConfigChanged = syncNativeSettings
         if Dev then Dev.scopeBegin(Dev.SLOT.draw_ui) end
         UI.draw(uiDrawCtx)
         if Dev then Dev.scopeEnd(Dev.SLOT.draw_ui) end
@@ -2688,15 +2761,15 @@ function publicApi.setEnabled(a, b)
     end
     if cfg.enabled ~= enabled then
         cfg.enabled = enabled
+        syncRaceChevrons()
         Config.save(CONFIG_PATH, cfg)
+        syncNativeSettings()
     end
     return cfg.enabled == true
 end
 
 function publicApi.toggleEnabled()
-    cfg.enabled = not cfg.enabled
-    Config.save(CONFIG_PATH, cfg)
-    return cfg.enabled == true
+    return toggleEnabledState()
 end
 
 return publicApi
