@@ -73,7 +73,7 @@ M.override = {
     skipDraw = false,
     idleCtxOnly = false,
     overlayMode = "normal",       -- "normal" | "empty_window" | "skip_empty_begin" | "bg_drawlist"
-    calloutMode = "normal",       -- "normal" | "ground_aa" | "ground_solid" | "float_icon" | "off"
+    calloutMode = "normal",       -- "normal" | "ground_aa" | "ground_solid" | "ground_quad2" | "float_icon" | "off"
     disableNearRefresh = false,
     forcePulse = false,
     forceRebuildEvery = 0,
@@ -823,7 +823,7 @@ local function applyAbStage(stage)
         ab.hooks.clearPulse()
     end
     -- Ensure callout comparison stages actually draw callouts regardless of user showCallout/walking defaults.
-    if stage.calloutMode == "ground_aa" or stage.calloutMode == "ground_solid" or stage.calloutMode == "float_icon" then
+    if stage.calloutMode == "ground_aa" or stage.calloutMode == "ground_solid" or stage.calloutMode == "ground_quad2" or stage.calloutMode == "float_icon" then
         local dst = isDriving and cfg.driving or cfg.walking
         if dst then
             dst.showCallout = true
@@ -1615,7 +1615,7 @@ function M.drawUiTab()
                 end
             end
             ImGui.Text("Callout mode:")
-            for _, mode in ipairs({ "normal", "ground_aa", "ground_solid", "float_icon", "off" }) do
+            for _, mode in ipairs({ "normal", "ground_aa", "ground_solid", "ground_quad2", "float_icon", "off" }) do
                 ImGui.SameLine()
                 if ImGui.RadioButton(mode .. "##com", M.override.calloutMode == mode) then
                     M.override.calloutMode = mode
