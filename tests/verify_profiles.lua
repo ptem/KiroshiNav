@@ -727,13 +727,17 @@ _G.TweakDB = {
         return nil
     end,
 }
+local mockIcNewCalls = 0
+local mockStatsGetCalls = 0
 _G.NewObject = function(cls)
     if cls == "ImmersiveCyberware.Settings.ICSettings" then
+        mockIcNewCalls = mockIcNewCalls + 1
         return { radar = mockIcSettingRadar }
     end
     return nil
 end
 Game.GetStatsSystem = function()
+    mockStatsGetCalls = mockStatsGetCalls + 1
     return {
         GetStatValue = function(_, eid, stat)
             assert(eid == 42 and stat == "RADAR_STAT_ENUM", "Unexpected GetStatValue args")
@@ -746,6 +750,7 @@ World.resetImmersiveCyberwareCache()
 mockRadarRecord = nil
 assert(World.isImmersiveCyberwareInstalled() == false, "Should report IC not installed")
 assert(World.hasRadarLens(mockPlayer) == true, "Should allow nav when IC not installed")
+assert(mockIcNewCalls == 0 and mockStatsGetCalls == 0, "Should skip IC/Stats calls when IC not installed")
 
 World.resetImmersiveCyberwareCache()
 mockRadarRecord = { StatType = function() return "RADAR_STAT_ENUM" end }
@@ -754,15 +759,26 @@ mockIcSettingRadar = true
 mockIsReplacer = false
 assert(World.isImmersiveCyberwareInstalled() == true, "Should detect IC installed")
 assert(World.hasRadarLens(mockPlayer) == false, "Should block nav when Radar lens unequipped")
+assert(mockIcNewCalls == 1 and mockStatsGetCalls == 1, "First check should fetch ICSettings and StatsSystem once")
 
 mockRadarStatVal = 1.0
+World.tickCaches(0.25)
 assert(World.hasRadarLens(mockPlayer) == true, "Should allow nav when Radar lens equipped")
+assert(mockIcNewCalls == 1 and mockStatsGetCalls == 1, "Cached ICSettings and StatsSystem should be reused within TTL")
 
 mockRadarStatVal = 0.0
 mockIcSettingRadar = false
-assert(World.hasRadarLens(mockPlayer) == true, "Should allow nav when IC Radar setting is off")
+World.invalidateImmersiveCyberwareSetting()
+assert(World.hasRadarLens(mockPlayer) == true, "Should allow nav immediately after IC Radar setting invalidated")
+assert(mockIcNewCalls == 2, "Invalidate should trigger one fresh ICSettings read")
 
 mockIcSettingRadar = true
+assert(World.hasRadarLens(mockPlayer) == true, "Cached IC Radar=false should hold before TTL expiry")
+assert(mockIcNewCalls == 2, "Cached ICSettings should not re-instantiate before TTL")
+World.tickCaches(10.5)
+assert(World.hasRadarLens(mockPlayer) == false, "TTL expiry should refresh ICSettings and StatsSystem")
+assert(mockIcNewCalls == 3 and mockStatsGetCalls == 2, "TTL expiry should refresh both ICSettings and StatsSystem once")
+
 mockIsReplacer = true
 assert(World.hasRadarLens(mockPlayer) == true, "Should allow nav during replacer sequence")
 

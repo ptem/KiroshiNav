@@ -137,6 +137,11 @@ local cachedCamSys = nil
 local cachedCamSysAge = 99.0
 local cachedSpatialQueries = nil
 local cachedSpatialAge = 99.0
+local cachedStatsSys = nil
+local cachedStatsAge = 99.0
+local cachedIcRadarReq = nil -- nil=uncached, boolean=cached ICSettings.radar
+local cachedIcRadarAge = 99.0
+local IC_RADAR_SETTING_TTL = 10.0
 local cachedResW, cachedResH, cachedAspect = 0, 0, 0.0
 local cachedResAge = 99.0
 local cachedFov = -1.0
@@ -148,6 +153,10 @@ function World.resetSessionCaches()
     cachedCamSysAge = 99.0
     cachedSpatialQueries = nil
     cachedSpatialAge = 99.0
+    cachedStatsSys = nil
+    cachedStatsAge = 99.0
+    cachedIcRadarReq = nil
+    cachedIcRadarAge = 99.0
     cachedResAge = 99.0
     quatBasisVerified = nil
 end
@@ -156,10 +165,17 @@ function World.invalidateDisplayCache()
     cachedResAge = 99.0
 end
 
+function World.invalidateImmersiveCyberwareSetting()
+    cachedIcRadarReq = nil
+    cachedIcRadarAge = 99.0
+end
+
 function World.tickCaches(dt)
     if not dt or dt <= 0.0 then return end
     cachedCamSysAge = cachedCamSysAge + dt
     cachedSpatialAge = cachedSpatialAge + dt
+    cachedStatsAge = cachedStatsAge + dt
+    cachedIcRadarAge = cachedIcRadarAge + dt
     cachedResAge = cachedResAge + dt
 end
 
@@ -1582,6 +1598,10 @@ function World.resetImmersiveCyberwareCache()
     icChecked = false
     icInstalled = false
     icRadarStat = nil
+    cachedStatsSys = nil
+    cachedStatsAge = 99.0
+    cachedIcRadarReq = nil
+    cachedIcRadarAge = 99.0
 end
 
 local function callGetRadarRecord()
@@ -1615,9 +1635,22 @@ local function callReadIcRadarSetting()
     return true
 end
 
+local function getStatsSystemCached()
+    if cachedStatsSys == nil or cachedStatsAge >= 0.50 then
+        local stats = Game.GetStatsSystem()
+        if not IsDefined(stats) then
+            cachedStatsSys = nil
+            return nil
+        end
+        cachedStatsSys = stats
+        cachedStatsAge = 0.0
+    end
+    return cachedStatsSys
+end
+
 local function callGetPlayerStat(player, statEnum)
-    local stats = Game.GetStatsSystem()
-    if not IsDefined(stats) then return nil end
+    local stats = getStatsSystemCached()
+    if not stats then return nil end
     return stats:GetStatValue(player:GetEntityID(), statEnum)
 end
 
@@ -1663,13 +1696,24 @@ function World.hasRadarLens(player)
     end
 
     if NewObject then
-        local okCfg, radarReq = pcall(callReadIcRadarSetting)
-        if okCfg and radarReq == false then
+        if cachedIcRadarReq == nil or cachedIcRadarAge >= IC_RADAR_SETTING_TTL then
+            local okCfg, radarReq = pcall(callReadIcRadarSetting)
+            if okCfg then
+                cachedIcRadarReq = (radarReq ~= false)
+                cachedIcRadarAge = 0.0
+            end
+        end
+        if cachedIcRadarReq == false then
             return true
         end
     end
 
     local okVal, val = pcall(callGetPlayerStat, player, icRadarStat)
+    if (not okVal) and cachedStatsSys ~= nil then
+        cachedStatsSys = nil
+        cachedStatsAge = 99.0
+        okVal, val = pcall(callGetPlayerStat, player, icRadarStat)
+    end
     if not okVal or type(val) ~= "number" then
         return true
     end

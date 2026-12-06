@@ -852,6 +852,7 @@ local function checkSystemHardHide(player, dt)
             sysCache.bbSys = nil
         elseif inMenu then
             radarLensTimer = 0.25
+            World.invalidateImmersiveCyberwareSetting()
             return "menu"
         end
     end
@@ -1448,6 +1449,7 @@ registerForEvent("onOverlayClose", function()
     overlayOpen = false
     radarLensTimer = 0.25
     World.invalidateDisplayCache()
+    World.invalidateImmersiveCyberwareSetting()
     UI.onOverlayClose()
     Config.save(CONFIG_PATH, cfg)
 end)
