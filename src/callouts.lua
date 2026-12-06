@@ -352,15 +352,43 @@ end
 
 local fillPolygonSolid
 
--- Anti-aliased scanline fill for concave polygons (e.g. ground chevrons) with zero internal
--- triangulation seams and smooth sub-pixel edge ramps via AddRectFilledMultiColor.
--- When hasOutline is true, the mitered rim/bloom strokes cover perimeter edges, allowing a 2px
--- adaptive row step on taller chevrons for ~45% fewer draw ops with virtually identical visuals.
+-- 2-quad chevron fill + alpha-compensated 1px centerline stitch along FT->BT
+-- (compensates Dear ImGui's 0.5px AA fringe dip a_eff = a - 0.25*a^2 at shared edges;
+-- cuts fill ops by ~98% vs scanlines with zero visible seam).
+local function fillChevronQuad2(list, sPts, rgb, baseAlpha)
+    if #sPts ~= 6 or baseAlpha <= 0.004 then return end
+    local a = clamp(baseAlpha, 0.0, 1.0)
+    local fillCol = abgrKeepRgb(rgb, a)
+    if fillCol == 0 then return end
+    local dev = Perf.dev
+    if dev then dev.scopeBegin(dev.SLOT.call_fill) end
+
+    local p1, p2, p3, p4, p5, p6 = sPts[1], sPts[2], sPts[3], sPts[4], sPts[5], sPts[6]
+    ImGui.ImDrawListAddQuadFilled(list, p1.x, p1.y, p2.x, p2.y, p5.x, p5.y, p6.x, p6.y, fillCol)
+    ImGui.ImDrawListAddQuadFilled(list, p2.x, p2.y, p3.x, p3.y, p4.x, p4.y, p5.x, p5.y, fillCol)
+    local emitted = 2
+
+    local dx, dy = p5.x - p2.x, p5.y - p2.y
+    local len = math_sqrt(dx * dx + dy * dy)
+    if len > 1.5 and a > 0.04 and ImGui.ImDrawListAddLine then
+        local denom = 1.0 - a + 0.25 * a * a
+        local fixA = denom > 1e-3 and clamp((0.25 * a * a) / denom, 0.0, 1.0) or 0.0
+        local stitchCol = abgrKeepRgb(rgb, fixA)
+        if stitchCol ~= 0 then
+            local inset = math_min(0.5, len * 0.25) / len
+            local sx0, sy0 = p2.x + dx * inset, p2.y + dy * inset
+            local sx1, sy1 = p5.x - dx * inset, p5.y - dy * inset
+            ImGui.ImDrawListAddLine(list, sx0, sy0, sx1, sy1, stitchCol, 1.0)
+            emitted = 3
+        end
+    end
+    if Perf.enabled then Perf.curDrawOps = Perf.curDrawOps + emitted end
+    if dev then dev.scopeEnd(dev.SLOT.call_fill) end
+end
+
+-- Anti-aliased scanline fill kept for dev A/B comparison (calloutMode == "ground_aa").
 local function fillPolygonAA(list, sPts, rgb, baseAlpha, hasOutline)
     local dev = Perf.dev
-    if dev and dev.override.calloutMode == "ground_solid" then
-        return fillPolygonSolid(list, sPts, rgb, baseAlpha, 0.0)
-    end
     local m = #sPts
     if m < 3 or baseAlpha <= 0.004 then return end
     if math.floor(clamp(baseAlpha, 0.0, 1.0) * 255.0 + 0.5) <= 0 then return end
@@ -400,12 +428,16 @@ local function fillPolygonAA(list, sPts, rgb, baseAlpha, hasOutline)
     end
 
     local step
-    if spanY > 180.0 then
-        step = spanY / 180.0
-    elseif spanY < 2.0 then
+    if spanY < 2.0 then
         step = spanY * 0.5
     elseif hasOutline and spanY >= 6.0 then
-        step = spanY >= 12.0 and 2.0 or (spanY / 6.0)
+        if spanY > 180.0 then
+            step = math_max(3.0, math.ceil(spanY / 90.0))
+        else
+            step = spanY >= 12.0 and 2.0 or (spanY / 6.0)
+        end
+    elseif spanY > 180.0 then
+        step = math_max(2.0, math.ceil(spanY / 120.0))
     else
         step = 1.0
     end
@@ -768,15 +800,9 @@ local chevPoly = {
     { x = 0, y = 0 }, { x = 0, y = 0 }, { x = 0, y = 0 },
     { x = 0, y = 0 }, { x = 0, y = 0 }, { x = 0, y = 0 },
 }
+local chevWX, chevWY, chevWZ = preallocArray(6), preallocArray(6), preallocArray(6)
 
-local function projectChevPt(view, x, y, z)
-    chevProjPt.x, chevProjPt.y, chevProjPt.z = x, y, z
-    return World.project(view, chevProjPt)
-end
-
--- Projects all 6 chevron vertices directly into chevPoly[1..6] with minimal live registers
--- (avoids 32 live FP locals across World.project side exits). Returns dFT or nil if clipped.
-local function projectGroundChevronPoly(view, geom)
+local function fillGroundChevronWorld(geom)
     local pose = geom.pose
     local px, py = pose.x, pose.y
     local tx, ty = pose.tx, pose.ty
@@ -785,48 +811,40 @@ local function projectGroundChevronPoly(view, geom)
     local sweepBack = geom.sweepBack
     local bandDepth = geom.bandDepth
     local baseZ = pose.z + geom.zLift
-    local anyOn = false
-
-    local dFT
-    do
-        local dFront = bandDepth * 0.55
-        local x, y, d, ok = projectChevPt(view, px + tx * dFront, py + ty * dFront, baseZ + tz * dFront)
-        if not x then return nil end
-        chevPoly[2].x, chevPoly[2].y = x, y
-        dFT = d
-        anyOn = anyOn or ok
-    end
-    do
-        local dBack = -bandDepth * 0.45
-        local x, y, _, ok = projectChevPt(view, px + tx * dBack, py + ty * dBack, baseZ + tz * dBack)
-        if not x then return nil end
-        chevPoly[5].x, chevPoly[5].y = x, y
-        anyOn = anyOn or ok
-    end
     local rx, ry = ty * halfW, -tx * halfW
-    do
-        local dWFront = -sweepBack + bandDepth * 0.55
-        local wfx, wfy, wfz = px + tx * dWFront, py + ty * dWFront, baseZ + tz * dWFront
-        local x, y, _, ok = projectChevPt(view, wfx - rx, wfy - ry, wfz)
+
+    local dFront = bandDepth * 0.55
+    local dBack = -bandDepth * 0.45
+    local dWFront = -sweepBack + dFront
+    local dWBack = -sweepBack + dBack
+
+    local wfx, wfy, wfz = px + tx * dWFront, py + ty * dWFront, baseZ + tz * dWFront
+    local wbx, wby, wbz = px + tx * dWBack, py + ty * dWBack, baseZ + tz * dWBack
+
+    chevWX[1], chevWY[1], chevWZ[1] = wfx - rx, wfy - ry, wfz
+    chevWX[2], chevWY[2], chevWZ[2] = px + tx * dFront, py + ty * dFront, baseZ + tz * dFront
+    chevWX[3], chevWY[3], chevWZ[3] = wfx + rx, wfy + ry, wfz
+    chevWX[4], chevWY[4], chevWZ[4] = wbx + rx, wby + ry, wbz
+    chevWX[5], chevWY[5], chevWZ[5] = px + tx * dBack, py + ty * dBack, baseZ + tz * dBack
+    chevWX[6], chevWY[6], chevWZ[6] = wbx - rx, wby - ry, wbz
+end
+
+-- Projects all 6 chevron vertices into chevPoly[1..6] via a short loop (3 live scalars across
+-- World.project, eliminating NYI: register coalescing aborts). Returns dFT or nil if clipped.
+local function projectGroundChevronPoly(view, geom)
+    fillGroundChevronWorld(geom)
+    local anyOn = false
+    local dFT = nil
+    for k = 1, 6 do
+        chevProjPt.x = chevWX[k]
+        chevProjPt.y = chevWY[k]
+        chevProjPt.z = chevWZ[k]
+        local x, y, d, ok = World.project(view, chevProjPt)
         if not x then return nil end
-        chevPoly[1].x, chevPoly[1].y = x, y
-        anyOn = anyOn or ok
-        x, y, _, ok = projectChevPt(view, wfx + rx, wfy + ry, wfz)
-        if not x then return nil end
-        chevPoly[3].x, chevPoly[3].y = x, y
-        anyOn = anyOn or ok
-    end
-    do
-        local dWBack = -sweepBack - bandDepth * 0.45
-        local wbx, wby, wbz = px + tx * dWBack, py + ty * dWBack, baseZ + tz * dWBack
-        local x, y, _, ok = projectChevPt(view, wbx - rx, wby - ry, wbz)
-        if not x then return nil end
-        chevPoly[6].x, chevPoly[6].y = x, y
-        anyOn = anyOn or ok
-        x, y, _, ok = projectChevPt(view, wbx + rx, wby + ry, wbz)
-        if not x then return nil end
-        chevPoly[4].x, chevPoly[4].y = x, y
-        anyOn = anyOn or ok
+        local dst = chevPoly[k]
+        dst.x, dst.y = x, y
+        if k == 2 then dFT = d end
+        if ok then anyOn = true end
     end
     if not anyOn then return nil end
     return dFT
@@ -854,7 +872,15 @@ local function drawGroundChevron(list, view, geom, style)
         chevFillRgb[2] = rgb[2] + (255 - rgb[2]) * fillLift
         chevFillRgb[3] = rgb[3] + (255 - rgb[3]) * fillLift
         local fillA = clamp(alpha * (0.60 * math.min(fillLum, 1.0) + fillOver * 0.32), 0.0, 0.94)
-        fillPolygonAA(list, chevPoly, chevFillRgb, fillA, outLum > 0.05)
+        local dev = Perf.dev
+        local cMode = dev and dev.override.calloutMode or "normal"
+        if cMode == "ground_aa" then
+            fillPolygonAA(list, chevPoly, chevFillRgb, fillA, outLum > 0.05)
+        elseif cMode == "ground_solid" then
+            fillPolygonSolid(list, chevPoly, chevFillRgb, fillA, 0.0)
+        else
+            fillChevronQuad2(list, chevPoly, chevFillRgb, fillA)
+        end
     end
 
     if outLum > 0.005 then

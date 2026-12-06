@@ -1310,32 +1310,31 @@ do
     end
 
     drawChev(1.0)
-    -- Seamless AA scanline fill emits AddRectFilled + AddRectFilledMultiColor (0 seam quads);
-    -- mitered outline emits 6 bloom + 6 rim + 2 leading ridge = 14 quads per chevron and 0 AddLine calls.
-    assert(lineCalls == 0, "ground chevrons should use mitered quads instead of unmitered AddLine, got " .. tostring(lineCalls))
-    assert(#fillRects > 0 and #multiRects > 0, "expected seamless AA scanline fill rects for ground chevrons")
-    assert(#quads >= 42 and (#quads % 14) == 0, "expected >= 3 chevrons (14 outline quads each), got " .. tostring(#quads))
+    -- Default ground chevrons emit 2 fill quads + 1 centerline stitch line + 14 mitered outline quads = 16 quads + 1 line each.
+    assert(#fillRects == 0 and #multiRects == 0, "default ground chevrons should use 2-quad fill instead of scanline rects")
+    assert(#quads >= 48 and (#quads % 16) == 0, "expected >= 3 chevrons (16 quads each), got " .. tostring(#quads))
 
     local function quadArea(q)
         local x1, y1, x2, y2, x3, y3, x4, y4 = q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8]
         local a1 = (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1)
         local a2 = (x3 - x1) * (y4 - y1) - (y3 - y1) * (x4 - x1)
         -- Both triangles of a convex non-bowtie quad must share the same sign.
-        assert(a1 * a2 > 0.0, string.format("bowtie/inverted chevron stroke quad detected (a1=%.2f, a2=%.2f)", a1, a2))
+        assert(a1 * a2 > 0.0, string.format("bowtie/inverted chevron quad detected (a1=%.2f, a2=%.2f)", a1, a2))
         return math.abs(a1 + a2) * 0.5
     end
 
-    local chevCount = #quads / 14
+    local chevCount = #quads / 16
+    assert(lineCalls == chevCount, "expected 1 centerline stitch line per chevron, got " .. tostring(lineCalls))
     -- Check the 3 far chevrons (all fully past bumpClear + fadeBand = 4.8m) share uniform color/alpha when strobe is off.
     local lastRidgeCol = quads[#quads - 1][9]
     for c = 0, chevCount - 1 do
-        -- Leading-V ridge quads (indices 13 and 14 of each chevron's 14 outline quads) represent left and right wings.
-        local leftArea = quadArea(quads[c * 14 + 13])
-        local rightArea = quadArea(quads[c * 14 + 14])
+        -- Leading-V ridge quads (indices 15 and 16 after 2 fill + 12 bloom/rim quads) represent left and right wings.
+        local leftArea = quadArea(quads[c * 16 + 15])
+        local rightArea = quadArea(quads[c * 16 + 16])
         local ratio = math.max(leftArea, rightArea) / math.max(1e-4, math.min(leftArea, rightArea))
         assert(ratio < 1.15, string.format("chevron %d wings pinched/asymmetric (left=%.1f right=%.1f ratio=%.2f)", c + 1, leftArea, rightArea, ratio))
         if c >= chevCount - 3 then
-            assert(quads[c * 14 + 13][9] == lastRidgeCol, "chevron strobe off must keep uniform alpha across clear chevrons")
+            assert(quads[c * 16 + 15][9] == lastRidgeCol, "chevron strobe off must keep uniform alpha across clear chevrons")
         end
     end
 
@@ -1353,30 +1352,30 @@ do
         playerPos = { x = 0.0, y = 11.0, z = 0.0 }, cfg = chevCfg,
         samples = closeRoute.samples, timeSec = 1.0, urgency = 0.6,
     })
-    assert((#quads / 14) == 2, "expected hood-overlapping chevrons culled when rear wings reach bumper, got " .. tostring(#quads / 14))
+    assert((#quads / 16) == 2, "expected hood-overlapping chevrons culled when rear wings reach bumper, got " .. tostring(#quads / 16))
 
     -- Strobe enabled varies chevron alpha across slots.
     chevCfg.driving.chevronStrobe = true
     drawChev(1.0)
     local distinctCols = {}
-    for c = 0, (#quads / 14) - 1 do distinctCols[quads[c * 14 + 13][9]] = true end
+    for c = 0, (#quads / 16) - 1 do distinctCols[quads[c * 16 + 15][9]] = true end
     local nDistinct = 0
     for _ in pairs(distinctCols) do nDistinct = nDistinct + 1 end
     assert(nDistinct >= 2, "chevron strobe on should vary brightness across chevrons")
 
-    -- Outline luminosity = 0.0 disables all outline quads while keeping the seamless filled shape.
+    -- Outline luminosity = 0.0 disables all outline quads while keeping the 2-quad filled shape + stitch.
     chevCfg.driving.chevronStrobe = false
     chevCfg.driving.chevronOutlineLuminosity = 0.0
     drawChev(1.0)
-    assert(#quads == 0, "chevronOutlineLuminosity=0 must emit 0 outline quads, got " .. tostring(#quads))
-    assert(#fillRects > 0 and #multiRects > 0, "chevronOutlineLuminosity=0 must still draw filled chevron shapes")
+    assert(#quads == chevCount * 2 and lineCalls == chevCount,
+        string.format("chevronOutlineLuminosity=0 must emit only 2 fill quads + 1 stitch per chevron, got q=%d l=%d", #quads, lineCalls))
 
-    -- Fill luminosity = 0.0 disables fill rects while keeping mitered outline quads.
+    -- Fill luminosity = 0.0 disables fill quads/stitch while keeping mitered outline quads.
     chevCfg.driving.chevronOutlineLuminosity = 1.0
     chevCfg.driving.chevronFillLuminosity = 0.0
     drawChev(1.0)
-    assert(#fillRects == 0 and #multiRects == 0, "chevronFillLuminosity=0 must emit 0 fill rects")
-    assert(#quads == chevCount * 14, "chevronFillLuminosity=0 must still draw outline quads")
+    assert(#fillRects == 0 and #multiRects == 0 and lineCalls == 0, "chevronFillLuminosity=0 must emit 0 fill ops")
+    assert(#quads == chevCount * 14, "chevronFillLuminosity=0 must still draw 14 outline quads per chevron")
 
     -- Dual upcoming turns in ground chevron mode draw full chevrons for both turns without overlapping turn 1.
     chevCfg.driving.chevronFillLuminosity = 0.65
@@ -1400,7 +1399,7 @@ do
         isDriving = true, playerPos = { x = 0.0, y = 0.0, z = 0.0 }, cfg = chevCfg,
         samples = dualRoute.samples, timeSec = 1.0, urgency = 0.0,
     })
-    assert((#quads / 14) >= 6, "dual upcoming turns must render chevrons for both turns, got " .. tostring(#quads / 14))
+    assert((#quads / 16) >= 6, "dual upcoming turns must render chevrons for both turns, got " .. tostring(#quads / 16))
 
     ImGui = origImGui
     print("[PASS] ground chevrons keep seamless fill, rear-wing bumper clearance, non-strobe default, and fill/outline controls (" .. chevCount .. " chevrons)")
@@ -3237,7 +3236,18 @@ do
 
     rays23 = 0
     local r23 = Route.sync(cfg, { x = curvePts[1].x, y = curvePts[1].y, z = curvePts[1].z }, true, nil, { x = 1.0, y = 0.0 })
-    assert(r23 and rays23 >= 130, "initial cold driving build must cast full ground rays, got " .. tostring(rays23))
+    local coldRays23 = rays23
+    assert(r23 and coldRays23 >= 75 and coldRays23 <= 105,
+        "initial cold driving build must use stride-2 past 45m (expected 75..105 rays, got " .. tostring(coldRays23) .. ")")
+    local maxColdErr23 = 0.0
+    for _, s in ipairs(r23.samples) do
+        if s.arc <= 165.0 and s.rawSnappedZ then
+            local err = math.abs(s.rawSnappedZ - roadZ23(s.x, s.y))
+            if err > maxColdErr23 then maxColdErr23 = err end
+        end
+    end
+    assert(maxColdErr23 < 0.02,
+        string.format("stride-2 cold driving build max Z error must stay < 0.02m, got %.4fm", maxColdErr23))
 
     -- 23a: Drive forward with refreshUnsnapped until natural needMoreWindow rebuild triggers;
     --      segment-projected reuse must cut ground rays dramatically with < 0.02m Z error.
@@ -3300,7 +3310,7 @@ do
     for _ = 1, 4 do
         upperR, _, upperReb = Route.sync(cfg, { x = 0.0, y = 10.0, z = 6.5 }, true, lowerR, { x = 0.0, y = 1.0 })
     end
-    assert(upperReb == true and upperR and rays23 >= 80,
+    assert(upperReb == true and upperR and rays23 >= 60,
         "6.5m vertical deck swap must reject cached lower deck and raycast upper deck (rays=" .. tostring(rays23) .. ")")
     for _, s in ipairs(upperR.samples) do
         if s.y >= 20.0 and s.y <= 120.0 then
@@ -3346,7 +3356,7 @@ do
     local fbFresh, _, fbReb = Route.sync(cfg, { x = 0.0, y = 2.0, z = 0.0 }, true, fbCached, { x = 0.0, y = 1.0 })
     cfg.pruneSpurs = true
     assert(fbReb == true and fbFresh, "expected rebuild on routeOptsChanged")
-    assert(fbRebuiltRays >= 70, "terrainFallback samples must be re-raycasted, not reused (rays=" .. tostring(fbRebuiltRays) .. ")")
+    assert(fbRebuiltRays >= 40, "terrainFallback samples must be re-raycasted, not reused (rays=" .. tostring(fbRebuiltRays) .. ")")
     for _, s in ipairs(fbFresh.samples) do
         if s.y >= 65.0 and s.y <= 140.0 then
             assert(math.abs(s.z) < 0.05 and (not s.terrainFallback),
@@ -3357,8 +3367,146 @@ do
     mockSpatialQueries.SyncRaycastByCollisionGroup = origRay23
     QueryFilter = origQF23
     mockSpatialQueries.SyncRaycastByQueryFilter = origSyncQF23
-    print(string.format("[PASS] Cached ground-snap reuse (rebuild rays=%d, maxErr=%.4fm, deck swap & terrainFallback guards)",
-        rebuildRays23, maxReuseErr))
+    print(string.format("[PASS] Cached ground-snap reuse & stride-2 cold snap (cold=%d err=%.4fm, rebuild=%d err=%.4fm)",
+        coldRays23, maxColdErr23, rebuildRays23, maxReuseErr))
+end
+
+-- 24. Adaptive raw GPS marshaling (#1) and close-up ground chevron AA cap + quad2 dev mode (#3).
+do
+    -- 24a: Count actual questPoints reads via a proxy metatable around mockMMCC.
+    local origIwnInst = InWorldNavigation.GetInstance
+    local qPtsBacking = makeLine(0.0, { 0, 60, 120, 180, 240, 320, 420 })
+    local qReads = 0
+    local proxyPin = { pos = { x = 0.0, y = 420.0, z = 0.0 } }
+    function proxyPin:GetWorldPosition() return self.pos end
+    function proxyPin:GetVariant() return "Quest" end
+    local proxyMMCC = setmetatable({}, {
+        __index = function(_, k)
+            if k == "questPoints" then
+                qReads = qReads + 1
+                return qPtsBacking
+            elseif k == "poiPoints" then
+                return nil
+            elseif k == "GetQuestMappin" then
+                return function() return proxyPin end
+            elseif k == "GetPOIMappin" then
+                return function() return nil end
+            end
+            return nil
+        end,
+    })
+    InWorldNavigation.GetInstance = function()
+        return { mmcc = proxyMMCC, questState = "Quest", poiState = "POI" }
+    end
+
+    local syncCtx = { active = false, dt = 0.15, maxCheckpoints = 0, speed = 15.0 }
+    local r24, ev24, reb24 = Route.sync(cfg, { x = 0.0, y = 5.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 }, nil, syncCtx)
+    assert(r24 and reb24 and qReads == 1, "initial build must read questPoints once, got " .. tostring(qReads))
+
+    -- Settle past 2.5s window (17 ticks x 0.15s = 2.55s): every tick inside 2.5s still reads questPoints.
+    for _ = 1, 17 do
+        r24 = Route.sync(cfg, { x = 0.0, y = 10.0, z = 0.0 }, true, r24, { x = 0.0, y = 1.0 }, nil, syncCtx)
+    end
+    local readsAfterSettle = qReads
+    -- Next 6 cruising ticks (0.90s at speed=15m/s, 0.45s raw interval): must read at most 2 times (not 6!).
+    for _ = 1, 6 do
+        r24 = Route.sync(cfg, { x = 0.0, y = 15.0, z = 0.0 }, true, r24, { x = 0.0, y = 1.0 }, nil, syncCtx)
+    end
+    local cruiseReads = qReads - readsAfterSettle
+    assert(cruiseReads >= 1 and cruiseReads <= 2,
+        "settled cruising must throttle questPoints marshaling to ~0.45s (expected 1..2 in 6 ticks, got " .. tostring(cruiseReads) .. ")")
+
+    -- Parked (speed=0.0, 1.0s interval): 5 ticks (0.75s) right after a read should trigger 0 reads.
+    r24.rawPollAge = 0.0
+    syncCtx.speed = 0.0
+    local readsBeforePark = qReads
+    for _ = 1, 5 do
+        r24 = Route.sync(cfg, { x = 0.0, y = 15.0, z = 0.0 }, true, r24, { x = 0.0, y = 1.0 }, nil, syncCtx)
+    end
+    assert(qReads == readsBeforePark, "parked settled route must skip questPoints within 1.0s (got +" .. tostring(qReads - readsBeforePark) .. ")")
+
+    -- Moving the mappin immediately forces a raw read even while parked inside TTL.
+    proxyPin.pos = { x = 0.0, y = 500.0, z = 0.0 }
+    qPtsBacking = makeLine(0.0, { 0, 60, 120, 180, 240, 320, 500 })
+    local readsBeforeMove = qReads
+    r24, ev24, reb24 = Route.sync(cfg, { x = 0.0, y = 15.0, z = 0.0 }, true, r24, { x = 0.0, y = 1.0 }, nil, syncCtx)
+    assert(qReads > readsBeforeMove and reb24 and ev24 == "new_route",
+        "mappin teleport while parked must immediately force raw read and rebuild")
+
+    -- Straying > 6m off-spline immediately forces a raw read even inside TTL.
+    r24.routeAgeSec = 5.0
+    r24.rawPollAge = 0.0
+    syncCtx.speed = 15.0
+    local readsBeforeStray = qReads
+    r24 = Route.sync(cfg, { x = 8.5, y = 15.0, z = 0.0 }, true, r24, { x = 0.0, y = 1.0 }, nil, syncCtx)
+    assert(qReads == readsBeforeStray + 1, "lateral stray > 6m must immediately force questPoints read")
+
+    InWorldNavigation.GetInstance = origIwnInst
+
+    -- 24b: Close-up ground chevron (spanY > 180px at 1440p) keeps outlined AA rows capped, and quad2 emits 3 fill ops.
+    local Perf = require("perf")
+    local origImGui24 = _G.ImGui
+    local origDev24 = Perf.dev
+    local cRects, cMulti, cQuads, cLines = 0, 0, 0, 0
+    _G.ImGui = {
+        ImDrawListAddQuadFilled = function() cQuads = cQuads + 1 end,
+        ImDrawListAddTriangleFilled = function() end,
+        ImDrawListAddLine = function() cLines = cLines + 1 end,
+        ImDrawListAddRectFilled = function() cRects = cRects + 1 end,
+        ImDrawListAddRectFilledMultiColor = function() cMulti = cMulti + 1 end,
+        ImDrawListAddText = function() end,
+        CalcTextSize = function(txt) return #tostring(txt) * 8.0, 14.0 end,
+    }
+    local view24 = {
+        origin = { x = 0.0, y = -2.0, z = 1.45 },
+        forward = { x = 0.0, y = 0.995, z = -0.10 },
+        right = { x = 1.0, y = 0.0, z = 0.0 },
+        up = { x = 0.0, y = 0.10, z = 0.995 },
+        w = 2560, h = 1440, aspect = 2560 / 1440, tanHalfFov = math.tan(math.rad(68) * 0.5),
+    }
+    local closeSamples = {}
+    for i = 0, 60 do
+        local yy = i * 1.0
+        closeSamples[#closeSamples + 1] = { x = 0.0, y = yy, z = 0.0, s = yy, arc = yy }
+    end
+    local closeMan = { kind = "turn", dir = "left", severity = "medium", s = 22.0, arc = 22.0, pos = { x = 0.0, y = 22.0, z = 0.0 }, idx = 23 }
+    local chevCfg24 = Config.deepCopy(Config.DEFAULTS)
+    chevCfg24.driving.calloutStyle = "ground"
+    chevCfg24.driving.calloutLuminosity = 0.85
+    chevCfg24.driving.calloutIconScale = 2.2
+    chevCfg24.driving.calloutTextScale = 0.0
+    chevCfg24.driving.chevronFillLuminosity = 0.85
+    chevCfg24.driving.chevronOutlineLuminosity = 0.85
+
+    -- Default ground chevron mode uses 2-quad + stitch fill (3 fill ops/chevron).
+    Perf.dev = nil
+    Callouts.drawTurnCallout(1, view24, closeMan, {
+        rgb = { 96, 220, 245 }, alpha = 1.0, urgency = 0.8,
+        isDriving = true, isFlight = false, cfg = chevCfg24, samples = closeSamples,
+        occMap = nil, playerPos = { x = 0.0, y = 0.0, z = 0.0 }, timeSec = 0.0,
+    })
+    assert(cRects == 0 and cMulti == 0 and cQuads >= 16 and (cQuads % 16) == 0,
+        string.format("default ground chevrons must emit 16 quads + 0 scanlines, got q=%d r=%d rMC=%d", cQuads, cRects, cMulti))
+    local nChev24 = cQuads / 16
+    assert(cLines == nChev24,
+        string.format("default ground chevrons must emit 1 stitch line per chevron (got %d for %d)", cLines, nChev24))
+
+    -- Legacy dev override ground_aa stays capped under 700 fill ops on close-up chevrons.
+    cRects, cMulti, cQuads, cLines = 0, 0, 0, 0
+    Perf.dev = { override = { calloutMode = "ground_aa" }, SLOT = {}, scopeBegin = function() end, scopeEnd = function() end, setDrawLayer = function() end }
+    Callouts.drawTurnCallout(1, view24, closeMan, {
+        rgb = { 96, 220, 245 }, alpha = 1.0, urgency = 0.8,
+        isDriving = true, isFlight = false, cfg = chevCfg24, samples = closeSamples,
+        occMap = nil, playerPos = { x = 0.0, y = 0.0, z = 0.0 }, timeSec = 0.0,
+    })
+    local aaFillOps = cRects + cMulti
+    assert(cQuads == nChev24 * 14 and aaFillOps > 0 and aaFillOps < 700,
+        string.format("ground_aa close-up outlined chevrons must stay under 700 fill ops, got %d (outQuads=%d)", aaFillOps, cQuads))
+
+    Perf.dev = origDev24
+    _G.ImGui = origImGui24
+    print(string.format("[PASS] Adaptive raw GPS throttling (cruise=%d/6 ticks) & 2-quad chevron default (quad2=%d vs aa=%d fill ops)",
+        cruiseReads, nChev24 * 3, aaFillOps))
 end
 
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")

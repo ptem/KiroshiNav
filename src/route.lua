@@ -256,7 +256,7 @@ local function hasActiveQuestMappin()
     return ok and res == true
 end
 
-local function readRawInner(cfg, skipFlightRev, questOnly)
+local function readRawInner(cfg, skipFlightRev, questOnly, skipRawKind)
     local iwn = InWorldNavigation.GetInstance()
     if not IsDefined(iwn) then return nil end
     local mmcc = iwn.mmcc
@@ -273,6 +273,7 @@ local function readRawInner(cfg, skipFlightRev, questOnly)
     local chosenPts, kind, mappin, fallback
     local isFlight = false
     local reuseFlightCached = false
+    local reuseRawCached = false
     local flightRevision = nil
     if cfg.followFlightRoute ~= false then
         local flPts, flRev, flTarget, flActive = readFlightRoute(skipFlightRev)
@@ -302,6 +303,38 @@ local function readRawInner(cfg, skipFlightRev, questOnly)
     end
 
     if not isFlight then
+        -- Metadata-only fast path: skip marshaling native array<Vector4> when the active pin kind
+        -- still matches the settled cached route and adaptive raw-poll throttling permits it.
+        if skipRawKind then
+            if cfg.prioritizePoi then
+                if hasPoiPin and skipRawKind == "poi" then
+                    reuseRawCached = true
+                    kind = "poi"
+                    mappin = poiMappin
+                    fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
+                elseif (not hasPoiPin) and hasQuestPin and skipRawKind == "quest" then
+                    reuseRawCached = true
+                    kind = "quest"
+                    mappin = questMappin
+                    fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
+                end
+            else
+                if hasQuestPin and skipRawKind == "quest" then
+                    reuseRawCached = true
+                    kind = "quest"
+                    mappin = questMappin
+                    fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
+                elseif (not hasQuestPin) and hasPoiPin and skipRawKind == "poi" then
+                    reuseRawCached = true
+                    kind = "poi"
+                    mappin = poiMappin
+                    fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
+                end
+            end
+        end
+    end
+
+    if (not isFlight) and (not reuseRawCached) then
         -- Marshal only the prioritized array<Vector4> first to avoid copying both questPoints and poiPoints.
         local poiPts, questPts = nil, nil
         local hasPoiPath, hasQuestPath = false, false
@@ -383,7 +416,8 @@ local function readRawInner(cfg, skipFlightRev, questOnly)
     end
 
     local nPts = 0
-    if not reuseFlightCached then
+    local reusePoints = reuseFlightCached or reuseRawCached
+    if not reusePoints then
         if chosenPts and #chosenPts >= 2 then
             nPts = #chosenPts
             for i = 1, nPts do
@@ -416,15 +450,20 @@ local function readRawInner(cfg, skipFlightRev, questOnly)
         end
     end
 
-    local hasGpsPath = reuseFlightCached or (nPts >= 2)
+    local hasGpsPath = reusePoints or (nPts >= 2)
     if not hasGpsPath and not mappinPos then
         return nil
     end
 
-    rawResBuf.points = reuseFlightCached and nil or rawPtsBuf
+    if reusePoints then
+        rawResBuf.points = nil
+    else
+        rawResBuf.points = rawPtsBuf
+    end
     rawResBuf.hasGpsPath = hasGpsPath
     rawResBuf.isFlight = isFlight
     rawResBuf.reuseFlightCached = reuseFlightCached
+    rawResBuf.reuseRawCached = reuseRawCached
     rawResBuf.flightRevision = flightRevision
     rawResBuf.kind = kind
     rawResBuf.state = category
@@ -438,13 +477,13 @@ end
 
 -- Reads GPS points from MinimapContainerController, or returns mappin-only metadata
 -- (hasGpsPath = false) when a tracked waypoint has no road path.
-function Route.readRaw(cfg, skipFlightRev, questOnly)
+function Route.readRaw(cfg, skipFlightRev, questOnly, skipRawKind)
     if not InWorldNavigation then
         return nil, "Missing dependency: In-World Navigation (in_world_navigation.dll)"
     end
     local dev = Perf.dev
     if dev then dev.scopeBegin(dev.SLOT.route_raw) end
-    local ok, result = pcall(readRawInner, cfg, skipFlightRev, questOnly)
+    local ok, result = pcall(readRawInner, cfg, skipFlightRev, questOnly, skipRawKind)
     if dev then
         dev.scopeEnd(dev.SLOT.route_raw)
         if ok and result and result.points then
@@ -1401,6 +1440,10 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
     local maxDrop = isDriving and 1.35 or 1.05
     local maxDrift = isDriving and 5.5 or 1.8
     local initialSnapMax = isDriving and 165.0 or 80.0
+    local strideStart = isDriving and 45.0 or 20.0
+    local strideMaxDz = isDriving and 0.35 or 0.12
+    local strideSlopeTol = isDriving and 0.16 or 0.08
+    local strideRawTol = isDriving and 0.15 or 0.08
     local swimBaseZ = (playerPos and playerPos.z or (nDense >= 1 and dz[1] or 0.0)) - 0.20
     local samples = {}
     local cumS = 0.0
@@ -1409,6 +1452,7 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
     local unstreamedRun = 0
     local hadSnapped = false
     local snapStopped = false
+    local deferredIdx = nil
     local prevN = ((not isFlight) and (not isSwim) and prevSamples) and #prevSamples or 0
     local canReuse = prevN >= 2
     local reuseCursor = canReuse and math.max(1, math.min(prevN - 1, (prevStartIdx or 1) - 6)) or 1
@@ -1419,6 +1463,52 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
             prevSnappedZ = playerPos.z
         end
     end
+    local function applyGroundResult(sIdx, sSample, sCumS, snappedZ, didHit, blocked, fromTerrain)
+        if didHit then
+            hadSnapped = true
+            missRun = 0
+            unstreamedRun = 0
+            -- Do not let a single-sample bridge expansion-joint crack or Terrain seam dip drag the
+            -- height chain down; require two agreeing samples before accepting a sudden drop.
+            local prevSampleZ = (sIdx > 1 and samples[sIdx - 1]) and samples[sIdx - 1].rawSnappedZ or nil
+            local dropGuard = fromTerrain and 0.35 or 0.65
+            if (not prevSnappedZ) or (snappedZ >= prevSnappedZ - dropGuard)
+                or (prevSampleZ and math.abs(prevSampleZ - snappedZ) <= 0.55) then
+                prevSnappedZ = snappedZ
+            end
+            sSample.z = snappedZ
+            sSample.rawSnappedZ = snappedZ
+            sSample.unsnapped = false
+            if (fromTerrain == true) and (sCumS > 45.0) then
+                sSample.terrainFallback = true
+                sSample.terrainCheckStage = (isDriving and sCumS > 85.0) and 0 or 1
+            end
+        else
+            missRun = missRun + 1
+            if blocked then
+                unstreamedRun = 0
+            else
+                unstreamedRun = unstreamedRun + 1
+            end
+            -- Stop driving probes only at an unstreamed open-air frontier, not on a loaded wall/kiosk.
+            if unstreamedRun >= 4 then
+                prevSnappedZ = nil
+                if isDriving and hadSnapped then
+                    snapStopped = true
+                end
+            elseif missRun >= 4 and (not isDriving) then
+                prevSnappedZ = nil
+            end
+            local isUnsnapped = not blocked
+            sSample.z = sSample.rawZ
+            sSample.rawSnappedZ = nil
+            sSample.unsnapped = isUnsnapped
+            if isUnsnapped then
+                sSample.snapFailS = sCumS
+            end
+        end
+    end
+
     local hitMaxDist = false
     for i = 1, nDense do
         local qx, qy, qz = dx[i], dy[i], dz[i]
@@ -1455,8 +1545,21 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
                 s = cumS,
             }
         else
+            -- Keep the literal at <= 8 keys so LuaJIT allocates an 8-slot hash bucket (269 B vs 465 B);
+            -- attach rare terrain-upgrade / snap-fail metadata only when active.
+            local sample = {
+                x = qx,
+                y = qy,
+                z = qz,
+                rawZ = qz,
+                rawSnappedZ = nil,
+                unsnapped = true,
+                arc = cumS,
+                s = cumS,
+            }
+            samples[i] = sample
+
             local didProbe = (cumS <= initialSnapMax) and (not snapStopped)
-            local snappedZ, didHit, blocked, fromTerrain
             if didProbe then
                 local reusedZ = nil
                 if canReuse then
@@ -1465,68 +1568,100 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
                         qx, qy, qz, prevSnappedZ, maxRise, maxDrop, isDriving
                     )
                 end
-                if reusedZ ~= nil then
-                    snappedZ, didHit, blocked, fromTerrain = reusedZ, true, false, false
-                else
-                    snappedZ, didHit, blocked, fromTerrain = World.snapGroundPoint(qx, qy, qz, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
-                end
-            else
-                snappedZ, didHit, blocked, fromTerrain = qz, false, false, false
-            end
-            if didHit then
-                hadSnapped = true
-                missRun = 0
-                unstreamedRun = 0
-                -- Do not let a single-sample bridge expansion-joint crack or Terrain seam dip drag the
-                -- height chain down; require two agreeing samples before accepting a sudden drop.
-                local prevSampleZ = (i > 1 and samples[i - 1]) and samples[i - 1].rawSnappedZ or nil
-                local dropGuard = fromTerrain and 0.35 or 0.65
-                if (not prevSnappedZ) or (snappedZ >= prevSnappedZ - dropGuard)
-                    or (prevSampleZ and math.abs(prevSampleZ - snappedZ) <= 0.55) then
-                    prevSnappedZ = snappedZ
-                end
-            elseif didProbe then
-                missRun = missRun + 1
-                if blocked then
-                    unstreamedRun = 0
-                else
-                    unstreamedRun = unstreamedRun + 1
-                end
-                -- Stop driving probes only at an unstreamed open-air frontier, not on a loaded wall/kiosk.
-                if unstreamedRun >= 4 then
-                    prevSnappedZ = nil
-                    if isDriving and hadSnapped then
-                        snapStopped = true
+
+                if deferredIdx ~= nil then
+                    -- Resolve deferred midpoint (i - 1) together with lookahead endpoint i.
+                    local midIdx = deferredIdx
+                    deferredIdx = nil
+                    local prevA = samples[midIdx - 1]
+                    local midS = samples[midIdx]
+                    local zA = prevA.rawSnappedZ
+                    local snappedZ, didHit, blocked, fromTerrain
+                    if reusedZ ~= nil then
+                        snappedZ, didHit, blocked, fromTerrain = reusedZ, true, false, false
+                    else
+                        snappedZ, didHit, blocked, fromTerrain = World.snapGroundPoint(
+                            qx, qy, qz, prevSnappedZ, maxRise, maxDrop, queries, maxDrift
+                        )
                     end
-                elseif missRun >= 4 and (not isDriving) then
-                    prevSnappedZ = nil
+
+                    local canInterpMid = didHit and (not fromTerrain) and zA ~= nil
+                        and math.abs(snappedZ - zA) <= strideMaxDz
+                        and snappedZ >= (zA - 0.65)
+                        and math.abs(midS.rawZ - 0.5 * (prevA.rawZ + qz)) <= strideRawTol
+                    if canInterpMid and midIdx >= 3 then
+                        local zPrev2 = samples[midIdx - 2].rawSnappedZ
+                        if zPrev2 ~= nil then
+                            local prevStepDz = zA - zPrev2
+                            if math.abs((snappedZ - zA) - 2.0 * prevStepDz) > strideSlopeTol then
+                                canInterpMid = false
+                            end
+                        end
+                    end
+
+                    if canInterpMid then
+                        local midZ = 0.5 * (zA + snappedZ)
+                        applyGroundResult(midIdx, midS, midS.arc, midZ, true, false, false)
+                        applyGroundResult(i, sample, cumS, snappedZ, true, false, false)
+                    else
+                        -- Backfill midpoint with a real ground ray, then re-probe endpoint if it missed.
+                        local mz, mHit, mBlk, mTerr = World.snapGroundPoint(
+                            midS.x, midS.y, midS.rawZ, prevSnappedZ, maxRise, maxDrop, queries, maxDrift
+                        )
+                        applyGroundResult(midIdx, midS, midS.arc, mz, mHit, mBlk, mTerr)
+                        if not snapStopped then
+                            if (not didHit) and mHit then
+                                snappedZ, didHit, blocked, fromTerrain = World.snapGroundPoint(
+                                    qx, qy, qz, prevSnappedZ, maxRise, maxDrop, queries, maxDrift
+                                )
+                            end
+                            applyGroundResult(i, sample, cumS, snappedZ, didHit, blocked, fromTerrain)
+                        end
+                    end
+                elseif reusedZ ~= nil then
+                    applyGroundResult(i, sample, cumS, reusedZ, true, false, false)
+                else
+                    -- Stride-2 uncached samples past strideStart when the prior sample is a clean Static hit.
+                    local prevS = i > 1 and samples[i - 1] or nil
+                    local canDefer = cumS > strideStart
+                        and i < nDense
+                        and (cumS + sampleStep * 1.15) <= initialSnapMax
+                        and (cumS + sampleStep * 1.15) <= maxDist
+                        and missRun == 0 and unstreamedRun == 0
+                        and prevS ~= nil and prevS.rawSnappedZ ~= nil and (not prevS.terrainFallback)
+                    if canDefer then
+                        deferredIdx = i
+                    else
+                        local snappedZ, didHit, blocked, fromTerrain = World.snapGroundPoint(
+                            qx, qy, qz, prevSnappedZ, maxRise, maxDrop, queries, maxDrift
+                        )
+                        applyGroundResult(i, sample, cumS, snappedZ, didHit, blocked, fromTerrain)
+                    end
                 end
+            elseif deferredIdx ~= nil then
+                -- Frontier reached right after deferring: snap the deferred sample normally.
+                local midIdx = deferredIdx
+                deferredIdx = nil
+                local midS = samples[midIdx]
+                local mz, mHit, mBlk, mTerr = World.snapGroundPoint(
+                    midS.x, midS.y, midS.rawZ, prevSnappedZ, maxRise, maxDrop, queries, maxDrift
+                )
+                applyGroundResult(midIdx, midS, midS.arc, mz, mHit, mBlk, mTerr)
             end
-            local isUnsnapped = (not didHit) and (not blocked)
-            -- Keep the literal at <= 8 keys so LuaJIT allocates an 8-slot hash bucket (269 B vs 465 B);
-            -- attach rare terrain-upgrade / snap-fail metadata only when active.
-            local sample = {
-                x = qx,
-                y = qy,
-                z = didHit and snappedZ or qz,
-                rawZ = qz,
-                rawSnappedZ = didHit and snappedZ or nil,
-                unsnapped = isUnsnapped,
-                arc = cumS,
-                s = cumS,
-            }
-            if didHit and (fromTerrain == true) and (cumS > 45.0) then
-                sample.terrainFallback = true
-                sample.terrainCheckStage = (isDriving and cumS > 85.0) and 0 or 1
-            elseif didProbe and isUnsnapped then
-                sample.snapFailS = cumS
-            end
-            samples[i] = sample
         end
         if cumS >= maxDist and i < nDense then
             hitMaxDist = true
             break
         end
+    end
+    if deferredIdx ~= nil then
+        local midIdx = deferredIdx
+        deferredIdx = nil
+        local midS = samples[midIdx]
+        local mz, mHit, mBlk, mTerr = World.snapGroundPoint(
+            midS.x, midS.y, midS.rawZ, prevSnappedZ, maxRise, maxDrop, queries, maxDrift
+        )
+        applyGroundResult(midIdx, midS, midS.arc, mz, mHit, mBlk, mTerr)
     end
 
     local reachedDest = (not wasClipped) and (not hitMaxDist)
@@ -2365,6 +2500,9 @@ local function buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, s
         movingTicks = 0,
         movingHoldSec = 0.0,
         isMovingTarget = false,
+        routeAgeSec = 0.0,
+        rawPollAge = 0.0,
+        rawShiftSec = 0.0,
     }
     Route.updatePlayerProgress(built, playerPos)
     return built
@@ -2793,6 +2931,9 @@ local function buildOffRoad(raw, cfg, playerPos, isDriving, snapMode, swimMode)
         movingTicks = 0,
         movingHoldSec = 0.0,
         isMovingTarget = false,
+        routeAgeSec = 0.0,
+        rawPollAge = 0.0,
+        rawShiftSec = 0.0,
     }
     Route.updatePlayerProgress(built, playerPos)
     return built
@@ -2825,31 +2966,89 @@ end
 -- Returns: route, changeEvent ("new_route" | "recalc" | nil), rebuilt (bool), err
 function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode, raceCtx)
     local normSwim = (not isDriving) and (swimMode == "surface" or swimMode == "diving") and swimMode or nil
+    local tickDt = (raceCtx and raceCtx.dt) or 0.0
+    local progUpdated = false
     -- Skip marshaling FlightGuidance.GetRoute() when flying on an unchanged revision with enough window ahead.
     local skipFlightRev = nil
-    if cached and cached.isFlight and cached.flightRevision ~= nil and (not cached.isMovingTarget)
-        and cached.isDriving == isDriving and cached.samples and #cached.samples >= 2 then
-        Route.updatePlayerProgress(cached, playerPos)
-        local minAhead = computeMinAhead(cfg, isDriving, true)
-        if cached.reachedDest or ((cached.cachedWindowEnd - (cached.playerArc or 0.0)) >= minAhead) then
-            skipFlightRev = cached.flightRevision
+    local skipRawKind = nil
+    if cached and cached.samples and #cached.samples >= 2 then
+        if tickDt > 0.0 then
+            cached.routeAgeSec = (cached.routeAgeSec or 0.0) + tickDt
+            cached.rawPollAge = (cached.rawPollAge or 0.0) + tickDt
+        end
+        if cached.isFlight and cached.flightRevision ~= nil and (not cached.isMovingTarget)
+            and cached.isDriving == isDriving then
+            Route.updatePlayerProgress(cached, playerPos)
+            progUpdated = true
+            local minAhead = computeMinAhead(cfg, isDriving, true)
+            if cached.reachedDest or ((cached.cachedWindowEnd - (cached.playerArc or 0.0)) >= minAhead) then
+                skipFlightRev = cached.flightRevision
+            end
+        elseif tickDt > 0.0 and (not cached.isFlight) and (not cached.isOffRoad) and (not cached.isRaceTrack)
+            and (not cached.isMovingTarget) and cached.isDriving == isDriving
+            and cached.swimMode == normSwim and normSwim == nil
+            and (cached.kind == "poi" or cached.kind == "quest")
+            and (not isDriving or cached.curveSparseChords == (cfg.curveSparseChords ~= false))
+            and (cached.pruneSpurs == (cfg.pruneSpurs ~= false))
+            and (cached.routeAgeSec or 0.0) >= 2.5
+            and (cached.rawShiftSec or 0.0) <= 0.0 then
+            local rawInterval = (raceCtx.speed ~= nil and raceCtx.speed < 0.25) and 1.0 or 0.45
+            if (cached.rawPollAge or 99.0) < rawInterval then
+                Route.updatePlayerProgress(cached, playerPos)
+                progUpdated = true
+                local minAhead = computeMinAhead(cfg, isDriving, false)
+                local hasWindow = cached.reachedDest or ((cached.cachedWindowEnd - (cached.playerArc or 0.0)) >= minAhead)
+                local onSpline = ((cached.lateralDist or 0.0) <= (isDriving and 6.0 or 2.5))
+                    and ((cached.verticalDist or 0.0) <= 3.5)
+                local farFromDest = (cached.totalDist or 0.0) >= (isDriving and 30.0 or 15.0)
+                if hasWindow and onSpline and farFromDest then
+                    skipRawKind = cached.kind
+                end
+            end
         end
     end
 
     local raw, err
+    local readQuestOnly = false
     local wantRaceTrack = isDriving and raceCtx and raceCtx.active and (cfg.raceMode == "track")
     if wantRaceTrack then
         local hasQuest = hasActiveQuestMappin()
         raw = Races.buildRaw(playerPos, forward2D, Route.colorForState("race", cfg), raceCtx.dt, raceCtx.maxCheckpoints, hasQuest)
         if not raw then
             if Races.isYieldedToQuest() then
-                raw, err = Route.readRaw(cfg, skipFlightRev, true)
+                readQuestOnly = true
+                raw, err = Route.readRaw(cfg, skipFlightRev, true, skipRawKind)
             elseif not Races.getActiveTrack() then
-                raw, err = Route.readRaw(cfg, skipFlightRev, false)
+                raw, err = Route.readRaw(cfg, skipFlightRev, false, skipRawKind)
             end
         end
     else
-        raw, err = Route.readRaw(cfg, skipFlightRev, false)
+        raw, err = Route.readRaw(cfg, skipFlightRev, false, skipRawKind)
+    end
+    if raw and raw.reuseRawCached and cached then
+        local pinStep = (cached.lastMappinPos and raw.mappinPos) and dist3D(cached.lastMappinPos, raw.mappinPos) or 0.0
+        local pinPresenceChanged = ((cached.lastMappinPos ~= nil) ~= (raw.mappinPos ~= nil))
+        if raw.kind ~= cached.kind or pinPresenceChanged or pinStep >= 0.35 then
+            raw, err = Route.readRaw(cfg, nil, readQuestOnly, nil)
+            cached.rawPollAge = 0.0
+        else
+            cached.state = raw.state
+            cached.rawVariant = raw.rawVariant or ""
+            cached.rawWidgetState = raw.rawWidgetState or ""
+            cached.color = raw.color
+            cached.mappinPos = raw.mappinPos
+            cached.movingHoldSec = math.max(0.0, (cached.movingHoldSec or 0.0) - tickDt)
+            if cached.movingHoldSec <= 0.0 then
+                cached.movingTicks = 0
+                cached.isMovingTarget = false
+            end
+            if Perf.dev and Perf.dev.repro then
+                Perf.dev.repro.recordRawTick(raw)
+            end
+            return cached, nil, false, nil
+        end
+    elseif cached and raw and (not raw.reuseFlightCached) and (not raw.isRaceTrack) then
+        cached.rawPollAge = 0.0
     end
     if Perf.dev and Perf.dev.repro then
         Perf.dev.repro.recordRawTick(raw)
@@ -2877,7 +3076,7 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode, race
         cached.rawWidgetState = raw.rawWidgetState or ""
         cached.color = raw.color
         cached.mappinPos = raw.mappinPos
-        if not skipFlightRev then
+        if not progUpdated then
             Route.updatePlayerProgress(cached, playerPos)
         end
 
@@ -2906,17 +3105,17 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode, race
         local kindChanged = (cached.kind ~= raw.kind) or (cached.raceTrackId ~= raw.raceTrackId)
         local trackStep = flightChanged and pinStep or maxStep
         local teleported = (trackStep > 45.0)
+        local canReuseSnap = (not useOffRoad) and (not flightChanged)
+            and (cached.isDriving == isDriving) and (cached.swimMode == normSwim)
+            and (not cached.isOffRoad) and (cached.snapMode == snapMode)
         if kindChanged or teleported then
             if raw.reuseFlightCached then
                 raw, err = Route.readRaw(cfg, nil)
                 if not raw or not raw.hasGpsPath then return nil, nil, false, err end
             end
-            local canReuseSnap = (not useOffRoad) and (not offRoadChanged) and (not flightChanged)
-            and (not modeChanged) and (not swimChanged) and (not cached.isOffRoad)
-            and (cached.snapMode == snapMode)
-        local reuseSamples = canReuseSnap and cached.samples or nil
-        local reuseStart = canReuseSnap and cached.lastPlayerIdx or nil
-        local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving, snapMode, normSwim) or buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, normSwim, reuseSamples, reuseStart)
+            local reuseSamples = canReuseSnap and cached.samples or nil
+            local reuseStart = canReuseSnap and cached.lastPlayerIdx or nil
+            local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving, snapMode, normSwim) or buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, normSwim, reuseSamples, reuseStart)
             return fresh, "new_route", true, nil
         end
 
@@ -2927,7 +3126,7 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode, race
                 cached.isMovingTarget = true
             end
         else
-            cached.movingHoldSec = math.max(0.0, (cached.movingHoldSec or 0.0) - 0.15)
+            cached.movingHoldSec = math.max(0.0, (cached.movingHoldSec or 0.0) - (tickDt > 0.0 and tickDt or 0.15))
             if cached.movingHoldSec <= 0.0 then
                 cached.movingTicks = 0
                 cached.isMovingTarget = false
@@ -2941,12 +3140,9 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode, race
                 cached.isMovingTarget = true
                 cached.movingHoldSec = 3.5
             else
-                local canReuseSnap = (not useOffRoad) and (not offRoadChanged) and (not flightChanged)
-            and (not modeChanged) and (not swimChanged) and (not cached.isOffRoad)
-            and (cached.snapMode == snapMode)
-        local reuseSamples = canReuseSnap and cached.samples or nil
-        local reuseStart = canReuseSnap and cached.lastPlayerIdx or nil
-        local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving, snapMode, normSwim) or buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, normSwim, reuseSamples, reuseStart)
+                local reuseSamples = canReuseSnap and cached.samples or nil
+                local reuseStart = canReuseSnap and cached.lastPlayerIdx or nil
+                local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving, snapMode, normSwim) or buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, normSwim, reuseSamples, reuseStart)
                 return fresh, "new_route", true, nil
             end
         end
@@ -3010,23 +3206,23 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode, race
         end
 
         -- While driving squarely on the cached road, require transient GPSSystem shifts
-        -- (overpass ramp / side-street flickers) to persist for 4 ticks (~0.60s) unless the
+        -- (overpass ramp / side-street flickers) to persist for ~0.60s unless the
         -- new raw path snapped noticeably closer to the vehicle (mount sidewalk -> road settle).
         if isDriving and (rawShiftDetected or recalcDetected) then
             local rawPlayerH = (playerPos and raw.points and #raw.points >= 2)
                 and minDistToPolyline(playerPos, raw.points) or math.huge
             local snappedCloser = (rawPlayerH + 1.5) < (cached.lateralDist or 0.0)
             if (not snappedCloser) and (cached.lateralDist or 0.0) <= 8.0 then
-                cached.rawShiftTicks = (cached.rawShiftTicks or 0) + 1
-                if cached.rawShiftTicks < 4 then
+                cached.rawShiftSec = (cached.rawShiftSec or 0.0) + (tickDt > 0.0 and tickDt or 0.15)
+                if cached.rawShiftSec < 0.59 then
                     rawShiftDetected = false
                     recalcDetected = false
                 end
             else
-                cached.rawShiftTicks = 0
+                cached.rawShiftSec = 0.0
             end
         elseif not (rawShiftDetected or recalcDetected) then
-            cached.rawShiftTicks = 0
+            cached.rawShiftSec = 0.0
         end
 
         if not offRoadChanged and not flightChanged and not flightRevChanged and not modeChanged and not swimChanged and not swimDepthChanged and not routeOptsChanged and not strayedOff and not needMoreWindow and not rawShiftDetected and not recalcDetected and not movingTargetRefresh then

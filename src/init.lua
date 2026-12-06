@@ -34,14 +34,40 @@ local occTimer = 0.0
 local occNearTimer = 0.0
 local occDue = true
 local occNextStep = 0.035
-local occLastRoute = nil
-local occLastPulse = false
-local occLastManS = -999.0
-local occLastMode = nil
-local occLastTargets = nil
-local occLastCamX, occLastCamY, occLastCamZ = 0.0, 0.0, 0.0
-local occLastFwdX, occLastFwdY, occLastFwdZ = 0.0, 1.0, 0.0
-local occStaticIdleSec = 0.0
+local occSnap = {
+    lastRoute = nil,
+    lastPulse = false,
+    lastManS = -999.0,
+    lastMode = nil,
+    lastTargets = nil,
+    camX = 0.0, camY = 0.0, camZ = 0.0,
+    fwdX = 0.0, fwdY = 1.0, fwdZ = 0.0,
+    staticIdleSec = 0.0,
+    defer = 0,
+    carryPool = {},
+    carryIntervals = {},
+}
+occSnap.carryMap = { intervals = occSnap.carryIntervals }
+function occSnap.buildCarry(prevOccIntervals)
+    local pool = occSnap.carryPool
+    local ivs = occSnap.carryIntervals
+    local nCarry = #prevOccIntervals
+    for k = 1, nCarry do
+        local iv = prevOccIntervals[k]
+        local slot = pool[k]
+        if not slot then
+            slot = { 0.0, 0.0 }
+            pool[k] = slot
+        end
+        slot[1] = iv[1]
+        slot[2] = iv[2]
+        ivs[k] = slot
+    end
+    for k = nCarry + 1, #ivs do
+        ivs[k] = nil
+    end
+    return occSnap.carryMap
+end
 local daylightTimer = 0.5
 local radarLensTimer = 0.25
 local currentRoute = nil
@@ -766,38 +792,39 @@ local function fillRaceCtx(elapsed)
     raceCtxBuf.active = state.inRace
     raceCtxBuf.dt = elapsed
     raceCtxBuf.maxCheckpoints = raceMaxCheckpoints
+    raceCtxBuf.speed = state.speed
     return raceCtxBuf
 end
 
 local function resetOccSnapshot()
-    occLastRoute = nil
-    occStaticIdleSec = 0.0
+    occSnap.lastRoute = nil
+    occSnap.staticIdleSec = 0.0
     occNearTimer = 0.0
     occNextStep = 0.035
 end
 
 local function occCameraUnchanged(view)
     if not view or not view.origin or not view.forward then return false end
-    local dx = view.origin.x - occLastCamX
-    local dy = view.origin.y - occLastCamY
-    local dz = view.origin.z - occLastCamZ
+    local dx = view.origin.x - occSnap.camX
+    local dy = view.origin.y - occSnap.camY
+    local dz = view.origin.z - occSnap.camZ
     if (dx * dx + dy * dy + dz * dz) > 0.0016 then -- > 0.04m
         return false
     end
-    local dot = view.forward.x * occLastFwdX + view.forward.y * occLastFwdY + view.forward.z * occLastFwdZ
+    local dot = view.forward.x * occSnap.fwdX + view.forward.y * occSnap.fwdY + view.forward.z * occSnap.fwdZ
     return dot >= 0.9999 -- < ~0.8 deg
 end
 
 local function recordOccSnapshot(view, route, pulseActive, manS, mode, targets)
-    occLastRoute = route
-    occLastPulse = pulseActive == true
-    occLastManS = manS
-    occLastMode = mode
-    occLastTargets = targets
-    occStaticIdleSec = 0.0
+    occSnap.lastRoute = route
+    occSnap.lastPulse = pulseActive == true
+    occSnap.lastManS = manS
+    occSnap.lastMode = mode
+    occSnap.lastTargets = targets
+    occSnap.staticIdleSec = 0.0
     if view and view.origin and view.forward then
-        occLastCamX, occLastCamY, occLastCamZ = view.origin.x, view.origin.y, view.origin.z
-        occLastFwdX, occLastFwdY, occLastFwdZ = view.forward.x, view.forward.y, view.forward.z
+        occSnap.camX, occSnap.camY, occSnap.camZ = view.origin.x, view.origin.y, view.origin.z
+        occSnap.fwdX, occSnap.fwdY, occSnap.fwdZ = view.forward.x, view.forward.y, view.forward.z
     end
 end
 
@@ -813,6 +840,7 @@ local function clearRouteForSessionTransition()
         occlusionMap = {}
     end
     resetOccSnapshot()
+    occSnap.defer = 0
     routeTimer = 0.15
 end
 
@@ -1765,14 +1793,22 @@ registerForEvent("onUpdate", function(dt)
         if not synced then
             fadeRoute = nil
             fadeOccArcCount = 0
+            occSnap.defer = 0
         elseif rebuilt then
             routeRebuilt = true
             routeRebuilds = routeRebuilds + 1
             local prevOccIntervals = occlusionMap and occlusionMap.intervals or nil
-            occlusionMap = {}
+            -- Carry player-relative occlusion intervals for 1 frame on same-road rebuilds so
+            -- full occlusion (~64 rays) runs on frame N+1 instead of piling onto ground snapping.
+            if prevRoute and changeEvent ~= "new_route" and prevOccIntervals and #prevOccIntervals > 0 then
+                occlusionMap = occSnap.buildCarry(prevOccIntervals)
+            else
+                occlusionMap = {}
+            end
             resetOccSnapshot()
             occDue = true
             occTimer = 0.0
+            occSnap.defer = 1
             if Dev then Dev.repro.recordRouteSnapshot(runtimeSec, synced, changeEvent or "rebuild") end
             if prevRoute and changeEvent ~= "new_route" then
                 remapPulseWaves(prevRoute, synced)
@@ -2060,38 +2096,42 @@ registerForEvent("onUpdate", function(dt)
             local profCur = state.isDriving and cfg.driving or cfg.walking
             local curManS = (state.activeManeuver and state.activeManeuver.s) or -999.0
             if occDue then
-                occDue = false
-                occNearTimer = 0.0
-                if prof then t0 = Perf.nowSec() end
-                if Dev then Dev.scopeBegin(Dev.SLOT.view_upd) end
-                local view = World.captureView(occViewBuf)
-                if Dev then Dev.scopeEnd(Dev.SLOT.view_upd) end
-                local canSkipStatic = (not occDynamic)
-                    and (not pulse.active)
-                    and currentRoute == occLastRoute
-                    and occLastPulse == false
-                    and occLastMode == cfg.occlusionMode
-                    and occLastTargets == "static"
-                    and math.abs(curManS - occLastManS) < 0.25
-                    and occCameraUnchanged(view)
-                    and occStaticIdleSec < 0.35
-                if canSkipStatic then
-                    occStaticIdleSec = occStaticIdleSec + activeOccStep
-                    occNextStep = cruiseOccStep
+                if occSnap.defer > 0 then
+                    occSnap.defer = occSnap.defer - 1
                 else
-                    local camFastPan = (occLastRoute ~= currentRoute) or (occLastTargets ~= occTargets) or (not view) or (not view.forward)
-                        or ((view.forward.x * occLastFwdX + view.forward.y * occLastFwdY + view.forward.z * occLastFwdZ) < 0.9985)
-                    occRan = true
-                    if Dev then Dev.scopeBegin(Dev.SLOT.occ_full) end
-                    occlusionMap = World.computeRouteOcclusion(view, currentRoute, state, pulse, cfg)
-                    if Dev then
-                        Dev.scopeEnd(Dev.SLOT.occ_full)
-                        Dev.repro.commitOccPass(runtimeSec, false, occlusionMap)
+                    occDue = false
+                    occNearTimer = 0.0
+                    if prof then t0 = Perf.nowSec() end
+                    if Dev then Dev.scopeBegin(Dev.SLOT.view_upd) end
+                    local view = World.captureView(occViewBuf)
+                    if Dev then Dev.scopeEnd(Dev.SLOT.view_upd) end
+                    local canSkipStatic = (not occDynamic)
+                        and (not pulse.active)
+                        and currentRoute == occSnap.lastRoute
+                        and occSnap.lastPulse == false
+                        and occSnap.lastMode == cfg.occlusionMode
+                        and occSnap.lastTargets == "static"
+                        and math.abs(curManS - occSnap.lastManS) < 0.25
+                        and occCameraUnchanged(view)
+                        and occSnap.staticIdleSec < 0.35
+                    if canSkipStatic then
+                        occSnap.staticIdleSec = occSnap.staticIdleSec + activeOccStep
+                        occNextStep = cruiseOccStep
+                    else
+                        local camFastPan = (occSnap.lastRoute ~= currentRoute) or (occSnap.lastTargets ~= occTargets) or (not view) or (not view.forward)
+                            or ((view.forward.x * occSnap.fwdX + view.forward.y * occSnap.fwdY + view.forward.z * occSnap.fwdZ) < 0.9985)
+                        occRan = true
+                        if Dev then Dev.scopeBegin(Dev.SLOT.occ_full) end
+                        occlusionMap = World.computeRouteOcclusion(view, currentRoute, state, pulse, cfg)
+                        if Dev then
+                            Dev.scopeEnd(Dev.SLOT.occ_full)
+                            Dev.repro.commitOccPass(runtimeSec, false, occlusionMap)
+                        end
+                        recordOccSnapshot(view, currentRoute, pulse.active, curManS, cfg.occlusionMode, occTargets)
+                        occNextStep = camFastPan and fastOccStep or cruiseOccStep
                     end
-                    recordOccSnapshot(view, currentRoute, pulse.active, curManS, cfg.occlusionMode, occTargets)
-                    occNextStep = camFastPan and fastOccStep or cruiseOccStep
+                    if prof then occMs = (Perf.nowSec() - t0) * 1000.0 end
                 end
-                if prof then occMs = (Perf.nowSec() - t0) * 1000.0 end
             elseif state.isDriving and occDynamic
                 and (not (Dev and Dev.override.disableNearRefresh))
                 and occNearTimer >= 0.0150
@@ -2103,15 +2143,15 @@ registerForEvent("onUpdate", function(dt)
                 if Dev then Dev.scopeEnd(Dev.SLOT.view_upd) end
                 local parkedStill = (state.speed or 0.0) < 0.15
                     and (not pulse.active)
-                    and currentRoute == occLastRoute
-                    and occLastPulse == false
-                    and occLastMode == cfg.occlusionMode
-                    and occLastTargets == occTargets
+                    and currentRoute == occSnap.lastRoute
+                    and occSnap.lastPulse == false
+                    and occSnap.lastMode == cfg.occlusionMode
+                    and occSnap.lastTargets == occTargets
                     and occCameraUnchanged(view)
                 if not parkedStill then
                     -- If the user whips the camera suddenly between relaxed cruise ticks, pull the next full pass forward.
                     if view and view.forward
-                        and (view.forward.x * occLastFwdX + view.forward.y * occLastFwdY + view.forward.z * occLastFwdZ) < 0.996 then
+                        and (view.forward.x * occSnap.fwdX + view.forward.y * occSnap.fwdY + view.forward.z * occSnap.fwdZ) < 0.996 then
                         occNextStep = fastOccStep
                         occDue = true
                         occTimer = 0.0
