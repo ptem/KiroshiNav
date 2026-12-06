@@ -73,7 +73,7 @@ M.override = {
     skipDraw = false,
     idleCtxOnly = false,
     overlayMode = "normal",       -- "normal" | "empty_window" | "skip_empty_begin" | "bg_drawlist"
-    calloutMode = "normal",       -- "normal" | "ground_aa" | "ground_solid" | "ground_quad2" | "float_icon" | "off"
+    calloutMode = "normal",       -- "normal" | "ground_quad2" | "ground_solid" | "float_icon" | "off"
     disableNearRefresh = false,
     forcePulse = false,
     forceRebuildEvery = 0,
@@ -783,7 +783,7 @@ local function buildAbStages()
         { id = "09_WIDE_GLOW_STEADY",    desc = "Wide Glow steady (always-on)",               preset = "Wide Glow", forcePulse = false },
         { id = "10_HEAVY_RAILS_STEADY",  desc = "Heavy Rails steady + pulse",                 preset = "Heavy Rails", forcePulse = true },
         { id = "11_JELLYFISH_STRESS",    desc = "Ridiculous Jellyfish stress preset",         preset = "Ridiculous Jellyfish", forcePulse = true },
-        { id = "12_CALLOUT_GROUND_AA",   desc = "Default + ground chevron AA (fillPolygonAA)", preset = "Default", calloutMode = "ground_aa" },
+        { id = "12_CALLOUT_GROUND_QUAD2", desc = "Default + ground chevron 2-quad (default)", preset = "Default", calloutMode = "ground_quad2" },
         { id = "13_CALLOUT_GROUND_SOLID",desc = "Default + ground chevron solid (no AA)",     preset = "Default", calloutMode = "ground_solid" },
         { id = "14_CALLOUT_FLOAT_ICON",  desc = "Default + floating holo arrow icon",         preset = "Default", calloutMode = "float_icon" },
         { id = "15_CALLOUT_OFF",         desc = "Default + callouts off",                     preset = "Default", calloutMode = "off" },
@@ -823,7 +823,7 @@ local function applyAbStage(stage)
         ab.hooks.clearPulse()
     end
     -- Ensure callout comparison stages actually draw callouts regardless of user showCallout/walking defaults.
-    if stage.calloutMode == "ground_aa" or stage.calloutMode == "ground_solid" or stage.calloutMode == "ground_quad2" or stage.calloutMode == "float_icon" then
+    if stage.calloutMode == "ground_solid" or stage.calloutMode == "ground_quad2" or stage.calloutMode == "float_icon" then
         local dst = isDriving and cfg.driving or cfg.walking
         if dst then
             dst.showCallout = true
@@ -1615,7 +1615,7 @@ function M.drawUiTab()
                 end
             end
             ImGui.Text("Callout mode:")
-            for _, mode in ipairs({ "normal", "ground_aa", "ground_solid", "ground_quad2", "float_icon", "off" }) do
+            for _, mode in ipairs({ "normal", "ground_quad2", "ground_solid", "float_icon", "off" }) do
                 ImGui.SameLine()
                 if ImGui.RadioButton(mode .. "##com", M.override.calloutMode == mode) then
                     M.override.calloutMode = mode

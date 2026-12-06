@@ -337,9 +337,6 @@ end
 
 local fillXsScratch = preallocArray(64)
 local miterInX, miterInY, miterOutX, miterOutY = preallocArray(64), preallocArray(64), preallocArray(64), preallocArray(64)
-local aaEY0, aaEY1, aaEX0, aaEDxDy = preallocArray(64), preallocArray(64), preallocArray(64), preallocArray(64)
-local aaEAbs, aaEMinX, aaEMaxX = preallocArray(64), preallocArray(64), preallocArray(64)
-local aaIx, aaIl, aaIr = preallocArray(64), preallocArray(64), preallocArray(64)
 
 -- Preserves RGB at alpha == 0 so bilinear gradients fade in alpha instead of toward black.
 local function abgrKeepRgb(rgb, alpha01)
@@ -349,8 +346,6 @@ local function abgrKeepRgb(rgb, alpha01)
     local b = clamp(math.floor(rgb[3] + 0.5), 0, 255)
     return a * 0x1000000 + b * 0x10000 + g * 0x100 + r
 end
-
-local fillPolygonSolid
 
 -- 2-quad chevron fill + alpha-compensated 1px centerline stitch along FT->BT
 -- (compensates Dear ImGui's 0.5px AA fringe dip a_eff = a - 0.25*a^2 at shared edges;
@@ -386,170 +381,9 @@ local function fillChevronQuad2(list, sPts, rgb, baseAlpha)
     if dev then dev.scopeEnd(dev.SLOT.call_fill) end
 end
 
--- Anti-aliased scanline fill kept for dev A/B comparison (calloutMode == "ground_aa").
-local function fillPolygonAA(list, sPts, rgb, baseAlpha, hasOutline)
-    local dev = Perf.dev
-    local m = #sPts
-    if m < 3 or baseAlpha <= 0.004 then return end
-    if math.floor(clamp(baseAlpha, 0.0, 1.0) * 255.0 + 0.5) <= 0 then return end
-    if dev then dev.scopeBegin(dev.SLOT.call_fill) end
-
-    local minY, maxY = 1e9, -1e9
-    local eCount = 0
-    local j = m
-    for i = 1, m do
-        local a, b = sPts[j], sPts[i]
-        local ay, by = a.y, b.y
-        if by < minY then minY = by end
-        if by > maxY then maxY = by end
-        local dy = by - ay
-        if math.abs(dy) > 1e-4 then
-            local x0, y0, x1, y1 = a.x, ay, b.x, by
-            if y0 > y1 then
-                x0, y0, x1, y1 = x1, y1, x0, y0
-                dy = -dy
-            end
-            eCount = eCount + 1
-            local dxdy = (x1 - x0) / dy
-            aaEY0[eCount] = y0
-            aaEY1[eCount] = y1
-            aaEX0[eCount] = x0
-            aaEDxDy[eCount] = dxdy
-            aaEAbs[eCount] = math.abs(dxdy)
-            aaEMinX[eCount] = x0 < x1 and x0 or x1
-            aaEMaxX[eCount] = x0 > x1 and x0 or x1
-        end
-        j = i
-    end
-    local spanY = maxY - minY
-    if eCount < 2 or spanY < 0.75 then
-        if dev then dev.scopeEnd(dev.SLOT.call_fill) end
-        return
-    end
-
-    local step
-    if spanY < 2.0 then
-        step = spanY * 0.5
-    elseif hasOutline and spanY >= 6.0 then
-        if spanY > 180.0 then
-            step = math_max(3.0, math.ceil(spanY / 90.0))
-        else
-            step = spanY >= 12.0 and 2.0 or (spanY / 6.0)
-        end
-    elseif spanY > 180.0 then
-        step = math_max(2.0, math.ceil(spanY / 120.0))
-    else
-        step = 1.0
-    end
-    local colSolid = abgrKeepRgb(rgb, baseAlpha)
-    local colZero  = abgrKeepRgb(rgb, 0.0)
-    local useMulti = (ImGui.ImDrawListAddRectFilledMultiColor ~= nil)
-    local useRect  = (ImGui.ImDrawListAddRectFilled ~= nil)
-    local track = Perf.enabled
-    local emitted = 0
-
-    local y0 = minY
-    while y0 < maxY - 1e-4 do
-        local y1 = y0 + step
-        if y1 > maxY then y1 = maxY end
-        local rowH = y1 - y0
-        local ym = (y0 + y1) * 0.5
-        local count = 0
-        for e = 1, eCount do
-            local ey0, ey1 = aaEY0[e], aaEY1[e]
-            if ey0 <= ym and ey1 > ym then
-                local x = aaEX0[e] + (ym - ey0) * aaEDxDy[e]
-                local hw = aaEAbs[e] * rowH * 0.5
-                if hw < 0.5 then hw = 0.5 end
-                local lo = x - hw
-                local hi = x + hw
-                local eMin = aaEMinX[e] - 0.5
-                local eMax = aaEMaxX[e] + 0.5
-                if lo < eMin then lo = eMin end
-                if hi > eMax then hi = eMax end
-                count = count + 1
-                aaIx[count] = x
-                aaIl[count] = lo
-                aaIr[count] = hi
-            end
-        end
-        if count >= 2 then
-            for a = 2, count do
-                local kx, kl, kr = aaIx[a], aaIl[a], aaIr[a]
-                local b = a - 1
-                while b >= 1 and aaIx[b] > kx do
-                    aaIx[b + 1] = aaIx[b]
-                    aaIl[b + 1] = aaIl[b]
-                    aaIr[b + 1] = aaIr[b]
-                    b = b - 1
-                end
-                aaIx[b + 1] = kx
-                aaIl[b + 1] = kl
-                aaIr[b + 1] = kr
-            end
-            for k = 1, count - 1, 2 do
-                local xL, l0, l1 = aaIx[k], aaIl[k], aaIr[k]
-                local xR, r0, r1 = aaIx[k + 1], aaIl[k + 1], aaIr[k + 1]
-                if k > 1 then
-                    local midPrev = (aaIx[k - 1] + xL) * 0.5
-                    if l0 < midPrev then l0 = midPrev end
-                end
-                if k + 2 <= count then
-                    local midNext = (xR + aaIx[k + 2]) * 0.5
-                    if r1 > midNext then r1 = midNext end
-                end
-                if useMulti and useRect then
-                    if l1 < r0 then
-                        if l1 - l0 > 0.05 then
-                            ImGui.ImDrawListAddRectFilledMultiColor(list, l0, y0, l1, y1, colZero, colSolid, colSolid, colZero)
-                            if track then emitted = emitted + 1 end
-                        end
-                        if r0 - l1 > 0.05 then
-                            ImGui.ImDrawListAddRectFilled(list, l1, y0, r0, y1, colSolid, 0.0)
-                            if track then emitted = emitted + 1 end
-                        end
-                        if r1 - r0 > 0.05 then
-                            ImGui.ImDrawListAddRectFilledMultiColor(list, r0, y0, r1, y1, colSolid, colZero, colZero, colSolid)
-                            if track then emitted = emitted + 1 end
-                        end
-                    else
-                        local xMid = (xL + xR) * 0.5
-                        local wSum = math.max(1.0, (l1 - l0) + (r1 - r0))
-                        local cov = clamp((xR - xL) / (0.5 * wSum), 0.0, 1.0)
-                        local peakA = baseAlpha * cov
-                        if peakA > 0.004 then
-                            local colPeak = abgrKeepRgb(rgb, peakA)
-                            if xMid - l0 > 0.05 then
-                                ImGui.ImDrawListAddRectFilledMultiColor(list, l0, y0, xMid, y1, colZero, colPeak, colPeak, colZero)
-                                if track then emitted = emitted + 1 end
-                            end
-                            if r1 - xMid > 0.05 then
-                                ImGui.ImDrawListAddRectFilledMultiColor(list, xMid, y0, r1, y1, colPeak, colZero, colZero, colPeak)
-                                if track then emitted = emitted + 1 end
-                            end
-                        end
-                    end
-                elseif xR - xL > 0.4 then
-                    if useRect then
-                        ImGui.ImDrawListAddRectFilled(list, xL, y0, xR, y1, colSolid, 0.0)
-                    else
-                        ImGui.ImDrawListAddLine(list, xL, ym, xR, ym, colSolid, rowH)
-                    end
-                    if track then emitted = emitted + 1 end
-                end
-            end
-        end
-        y0 = y1
-    end
-    if track and emitted > 0 then
-        Perf.curDrawOps = Perf.curDrawOps + emitted
-    end
-    if dev then dev.scopeEnd(dev.SLOT.call_fill) end
-end
-
 -- Scanline-fills concave or convex 2D polygons with 2.6px overlapping row spans (step 2.0px)
 -- to avoid ImGui's 0.5px AA edge inset and internal triangulation seams.
-fillPolygonSolid = function(list, sPts, rgb, baseAlpha, gradTopBoost)
+local function fillPolygonSolid(list, sPts, rgb, baseAlpha, gradTopBoost)
     local m = #sPts
     if m < 3 or baseAlpha <= 0.005 then return end
     local dev = Perf.dev
@@ -874,9 +708,7 @@ local function drawGroundChevron(list, view, geom, style)
         local fillA = clamp(alpha * (0.60 * math.min(fillLum, 1.0) + fillOver * 0.32), 0.0, 0.94)
         local dev = Perf.dev
         local cMode = dev and dev.override.calloutMode or "normal"
-        if cMode == "ground_aa" then
-            fillPolygonAA(list, chevPoly, chevFillRgb, fillA, outLum > 0.05)
-        elseif cMode == "ground_solid" then
+        if cMode == "ground_solid" then
             fillPolygonSolid(list, chevPoly, chevFillRgb, fillA, 0.0)
         else
             fillChevronQuad2(list, chevPoly, chevFillRgb, fillA)

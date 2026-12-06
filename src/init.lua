@@ -128,6 +128,11 @@ local slowCtx = {
     combatAt = -99.0,     inCombat = false,
     indoorsAt = -99.0,    indoors = false,
     fwdAt = -99.0,
+    psmHardAt = -99.0,    psmHardReason = nil,
+    phoneAt = -99.0,      phoneOpen = false,
+    dialogueAt = -99.0,   inDialogue = false,
+    autodriveAt = -99.0,  autodrive = false,
+    powerAt = -99.0,      powered = true,
 }
 
 local function clearSysHandles()
@@ -153,6 +158,11 @@ local function primeSlowCtx()
     slowCtx.combatAt = -99.0
     slowCtx.indoorsAt = -99.0
     slowCtx.fwdAt = -99.0
+    slowCtx.psmHardAt = -99.0
+    slowCtx.phoneAt = -99.0
+    slowCtx.dialogueAt = -99.0
+    slowCtx.autodriveAt = -99.0
+    slowCtx.powerAt = -99.0
 end
 
 local function resetSysCache()
@@ -165,6 +175,11 @@ local function resetSysCache()
     slowCtx.raceActive = false
     slowCtx.inCombat = false
     slowCtx.indoors = false
+    slowCtx.psmHardReason = nil
+    slowCtx.phoneOpen = false
+    slowCtx.inDialogue = false
+    slowCtx.autodrive = false
+    slowCtx.powered = true
     primeSlowCtx()
     World.resetSessionCaches()
 end
@@ -800,7 +815,7 @@ local function resetOccSnapshot()
     occSnap.lastRoute = nil
     occSnap.staticIdleSec = 0.0
     occNearTimer = 0.0
-    occNextStep = 0.035
+    occNextStep = 0.045
 end
 
 local function occCameraUnchanged(view)
@@ -996,7 +1011,7 @@ local function updateLocomotionState(vehicle, mounted, psm)
     end
 end
 
-local function checkPsmHardHide(psm, mounted)
+local function pollPsmHardHide(psm, mounted)
     if mounted and defs and defs.UI_AutodriveData then
         local okCin, cinActive = pcall(callIsCinematicCamera)
         if not okCin then
@@ -1031,6 +1046,14 @@ local function checkPsmHardHide(psm, mounted)
     return nil
 end
 
+local function checkPsmHardHide(psm, mounted)
+    if (runtimeSec - slowCtx.psmHardAt) >= 0.06 or slowCtx.psmHardReason ~= nil or state.inVehicleTransition then
+        slowCtx.psmHardAt = runtimeSec
+        slowCtx.psmHardReason = pollPsmHardHide(psm, mounted)
+    end
+    return slowCtx.psmHardReason
+end
+
 local function checkOverlayHide()
     if defs and defs.UI_QuickSlotsData then
         local okRad, radOpen = pcall(callIsRadialWheelOpen)
@@ -1042,11 +1065,18 @@ local function checkOverlayHide()
         end
     end
     if defs and defs.UI_ComDevice then
-        local okPh, phOpen = pcall(callIsPhoneOverlayOpen)
-        if not okPh then
-            sysCache.bbComDevice = nil
-            sysCache.bbSys = nil
-        elseif phOpen then
+        if (runtimeSec - slowCtx.phoneAt) >= 0.06 or state.reason == "phone" then
+            slowCtx.phoneAt = runtimeSec
+            local okPh, phOpen = pcall(callIsPhoneOverlayOpen)
+            if not okPh then
+                sysCache.bbComDevice = nil
+                sysCache.bbSys = nil
+                slowCtx.phoneOpen = false
+            else
+                slowCtx.phoneOpen = (phOpen == true)
+            end
+        end
+        if slowCtx.phoneOpen then
             return "phone"
         end
     end
@@ -1057,7 +1087,7 @@ local function updateContext(dt)
     if Dev then Dev.scopeBegin(Dev.SLOT.ctx_sys) end
     World.tickCaches(dt)
     initEnums()
-    if (runtimeSec - sysCacheAt) >= 0.50 then
+    if (runtimeSec - sysCacheAt) >= 2.00 then
         clearSysHandles()
     end
     local player = Game.GetPlayer()
@@ -1128,8 +1158,12 @@ local function updateContext(dt)
         scannerActive = visionVal ~= enumCache.visionDefault
 
         if cfg.hideInDialogue then
-            local sceneTier = psm:GetInt(keys.SceneTier)
-            if sceneTier and sceneTier >= 3 then
+            if (runtimeSec - slowCtx.dialogueAt) >= 0.08 or state.reason == "dialogue" then
+                slowCtx.dialogueAt = runtimeSec
+                local sceneTier = psm:GetInt(keys.SceneTier)
+                slowCtx.inDialogue = (sceneTier ~= nil and sceneTier >= 3)
+            end
+            if slowCtx.inDialogue then
                 return setHidden("dialogue", false)
             end
         end
@@ -1219,11 +1253,18 @@ local function updateContext(dt)
         end
 
         if cfg.hideInAutodrive and defs and defs.UI_AutodriveData then
-            local okAd, isAd = pcall(callIsAutodrive)
-            if not okAd then
-                sysCache.bbAutodrive = nil
-                sysCache.bbSys = nil
-            elseif isAd then
+            if (runtimeSec - slowCtx.autodriveAt) >= 0.10 or state.reason == "autodrive" then
+                slowCtx.autodriveAt = runtimeSec
+                local okAd, isAd = pcall(callIsAutodrive)
+                if not okAd then
+                    sysCache.bbAutodrive = nil
+                    sysCache.bbSys = nil
+                    slowCtx.autodrive = false
+                else
+                    slowCtx.autodrive = (isAd == true)
+                end
+            end
+            if slowCtx.autodrive then
                 return setHidden("autodrive", false)
             end
         end
@@ -1245,7 +1286,18 @@ local function updateContext(dt)
             return setHidden("driving_disabled", false)
         end
 
-        local powered = (state.speed > 0.8) or isVehiclePoweredOn(vehicle)
+        local powered
+        if state.speed > 0.8 then
+            powered = true
+            slowCtx.powered = true
+            slowCtx.powerAt = runtimeSec
+        else
+            if (runtimeSec - slowCtx.powerAt) >= 0.10 or state.inVehicleTransition or state.reason == "vehicle_off" then
+                slowCtx.powerAt = runtimeSec
+                slowCtx.powered = isVehiclePoweredOn(vehicle)
+            end
+            powered = slowCtx.powered
+        end
         if cfg.hideWhenVehicleOff and powered and (not state.prevVehiclePoweredOn) and (not state.inVehicleTransition) then
             -- Ignition turned on while seated (e.g. EVS manual start); re-arm mount pulse.
             state.mountWaitTimer = 0.0
@@ -2076,8 +2128,8 @@ registerForEvent("onUpdate", function(dt)
     occNearTimer = occNearTimer + dt
     local occTargets = cfg.occlusionTargets or "all"
     local occDynamic = (occTargets ~= "static")
-    local fastOccStep = occDynamic and 0.035 or 0.045
-    local cruiseOccStep = occDynamic and 0.065 or 0.075
+    local fastOccStep = occDynamic and 0.045 or 0.055
+    local cruiseOccStep = occDynamic and 0.085 or 0.095
     local activeOccStep = occNextStep > 0.0 and occNextStep or fastOccStep
     if occTimer >= activeOccStep then
         occTimer = 0.0
@@ -2119,7 +2171,7 @@ registerForEvent("onUpdate", function(dt)
                         occNextStep = cruiseOccStep
                     else
                         local camFastPan = (occSnap.lastRoute ~= currentRoute) or (occSnap.lastTargets ~= occTargets) or (not view) or (not view.forward)
-                            or ((view.forward.x * occSnap.fwdX + view.forward.y * occSnap.fwdY + view.forward.z * occSnap.fwdZ) < 0.9985)
+                            or ((view.forward.x * occSnap.fwdX + view.forward.y * occSnap.fwdY + view.forward.z * occSnap.fwdZ) < 0.996)
                         occRan = true
                         if Dev then Dev.scopeBegin(Dev.SLOT.occ_full) end
                         occlusionMap = World.computeRouteOcclusion(view, currentRoute, state, pulse, cfg)
@@ -2134,37 +2186,40 @@ registerForEvent("onUpdate", function(dt)
                 end
             elseif state.isDriving and occDynamic
                 and (not (Dev and Dev.override.disableNearRefresh))
-                and occNearTimer >= 0.0150
                 and (pulse.active or Config.hasVisibleSteady(profCur, true)) then
-                occNearTimer = 0.0
-                if prof then t0 = Perf.nowSec() end
-                if Dev then Dev.scopeBegin(Dev.SLOT.view_upd) end
-                local view = World.captureView(occViewBuf)
-                if Dev then Dev.scopeEnd(Dev.SLOT.view_upd) end
-                local parkedStill = (state.speed or 0.0) < 0.15
-                    and (not pulse.active)
-                    and currentRoute == occSnap.lastRoute
-                    and occSnap.lastPulse == false
-                    and occSnap.lastMode == cfg.occlusionMode
-                    and occSnap.lastTargets == occTargets
-                    and occCameraUnchanged(view)
-                if not parkedStill then
-                    -- If the user whips the camera suddenly between relaxed cruise ticks, pull the next full pass forward.
-                    if view and view.forward
-                        and (view.forward.x * occSnap.fwdX + view.forward.y * occSnap.fwdY + view.forward.z * occSnap.fwdZ) < 0.996 then
-                        occNextStep = fastOccStep
-                        occDue = true
-                        occTimer = 0.0
+                local spdNow = state.speed or 0.0
+                local nearStep = (spdNow >= 12.0) and 0.0150 or ((spdNow >= 3.0) and 0.0320 or 0.0500)
+                if occNearTimer >= nearStep and World.canRunNearOcclusion(currentRoute, state, cfg, pulse) then
+                    occNearTimer = 0.0
+                    if prof then t0 = Perf.nowSec() end
+                    if Dev then Dev.scopeBegin(Dev.SLOT.view_upd) end
+                    local view = World.captureView(occViewBuf)
+                    if Dev then Dev.scopeEnd(Dev.SLOT.view_upd) end
+                    local parkedStill = spdNow < 0.15
+                        and (not pulse.active)
+                        and currentRoute == occSnap.lastRoute
+                        and occSnap.lastPulse == false
+                        and occSnap.lastMode == cfg.occlusionMode
+                        and occSnap.lastTargets == occTargets
+                        and occCameraUnchanged(view)
+                    if not parkedStill then
+                        -- If the user whips the camera suddenly between relaxed cruise ticks, pull the next full pass forward.
+                        if view and view.forward
+                            and (view.forward.x * occSnap.fwdX + view.forward.y * occSnap.fwdY + view.forward.z * occSnap.fwdZ) < 0.996 then
+                            occNextStep = fastOccStep
+                            occDue = true
+                            occTimer = 0.0
+                        end
+                        occNearRan = true
+                        if Dev then Dev.scopeBegin(Dev.SLOT.occ_near) end
+                        occlusionMap = World.refreshNearOcclusion(view, currentRoute, state, cfg, pulse)
+                        if Dev then
+                            Dev.scopeEnd(Dev.SLOT.occ_near)
+                            Dev.repro.commitOccPass(runtimeSec, true, occlusionMap)
+                        end
                     end
-                    occNearRan = true
-                    if Dev then Dev.scopeBegin(Dev.SLOT.occ_near) end
-                    occlusionMap = World.refreshNearOcclusion(view, currentRoute, state, cfg, pulse)
-                    if Dev then
-                        Dev.scopeEnd(Dev.SLOT.occ_near)
-                        Dev.repro.commitOccPass(runtimeSec, true, occlusionMap)
-                    end
+                    if prof then occMs = (Perf.nowSec() - t0) * 1000.0 end
                 end
-                if prof then occMs = (Perf.nowSec() - t0) * 1000.0 end
             end
         end
     end

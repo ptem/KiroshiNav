@@ -789,7 +789,9 @@ function World.hasClearLOS(a, b, queries)
 end
 
 -- Reused occlusion scratch buffers (pre-sized array parts avoid NEWREF/HSTORE growth traps).
-local NEAR_OCC_S = 18.0
+local NEAR_OCC_S = 12.0
+local NEAR_OCC_S_FLIGHT = 18.0
+local occLastWas3pp = true
 local occMapBuf = preallocNilArray(512)
 local occEdgesBuf = preallocNilArray(512)
 local occSubA = preallocNilArray(512)
@@ -1069,7 +1071,7 @@ end
 local occScanCtx = {
     stride = 2, lift = 0.2,
     isDriving = true, isFlight = false,
-    minCheckS = 0.0, maxCheckS = 100.0,
+    minCheckS = 0.0, maxCheckS = 100.0, nearLimit = NEAR_OCC_S,
     useQF = false, useNearStep1 = false, checkFlightMid = false,
     bisectSteps = 2, limitXScale = 1.5, limitYScale = 1.3,
 }
@@ -1087,7 +1089,7 @@ local function scanOcclusionSamples(samples, n, view, queries, camOrigin, dynOpt
         local s = samples[i]
         local ss = s.s
         local step = ctx.stride
-        if ctx.useNearStep1 and ss >= (ctx.minCheckS - 8.0) and ss <= NEAR_OCC_S then
+        if ctx.useNearStep1 and ss >= (ctx.minCheckS - 8.0) and ss <= ctx.nearLimit then
             step = 1
         elseif ctx.isFlight then
             if ss > 420.0 then
@@ -1096,11 +1098,11 @@ local function scanOcclusionSamples(samples, n, view, queries, camOrigin, dynOpt
                 step = 4
             end
         elseif ctx.isDriving then
-            if ss > 220.0 then
+            if ss > 200.0 then
                 step = 8
-            elseif ss > 140.0 then
+            elseif ss > 120.0 then
                 step = 6
-            elseif ss > 65.0 then
+            elseif ss > 45.0 then
                 step = 4
             end
         elseif not ctx.isDriving then
@@ -1270,7 +1272,11 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     local dynOpts = prepareOccDynOpts(camOrigin, state, cfg, maxCheckS)
     local useQF = ensureOccFilters(queries)
     local useNearStep1 = isDriving and dynOpts ~= nil and (dynOpts.selfRadius == 0.0)
+    if isDriving and dynOpts ~= nil then
+        occLastWas3pp = (dynOpts.selfRadius == 0.0)
+    end
     local checkFlightMid = isFlight and useNearStep1
+    local nearLimit = isFlight and NEAR_OCC_S_FLIGHT or NEAR_OCC_S
 
     local bisectSteps = computeBisectSteps(occFade)
     local tanHalf = view.tanHalfFov or 0.84
@@ -1291,6 +1297,7 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     ctx.isFlight = isFlight
     ctx.minCheckS = minCheckS
     ctx.maxCheckS = maxCheckS
+    ctx.nearLimit = nearLimit
     ctx.useQF = useQF
     ctx.useNearStep1 = useNearStep1
     ctx.checkFlightMid = checkFlightMid
@@ -1388,21 +1395,21 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
         end
     end
 
-    -- Cache world-locked far intervals (> NEAR_OCC_S) in arc space so per-frame near refreshes
+    -- Cache world-locked far intervals (> nearLimit) in arc space so per-frame near refreshes
     -- keep distant building shadows glued to buildings instead of sliding with the vehicle.
     occFarRoute = route
     if mergedCount > 0 then
         local pArc = route.playerArc or 0.0
         for k = 1, mergedCount do
             local iv = occMergedBuf[k]
-            if iv[2] > NEAR_OCC_S then
+            if iv[2] > nearLimit then
                 occFarArcCount = occFarArcCount + 1
                 local slot = occFarArcPool[occFarArcCount]
                 if not slot then
                     slot = { 0.0, 0.0 }
                     occFarArcPool[occFarArcCount] = slot
                 end
-                slot[1] = math_max(NEAR_OCC_S, iv[1]) + pArc
+                slot[1] = math_max(nearLimit, iv[1]) + pArc
                 slot[2] = iv[2] + pArc
             end
         end
@@ -1412,6 +1419,24 @@ function World.computeRouteOcclusion(view, route, state, pulse, cfg)
     occMapBuf.intervals = mergedCount > 0 and occMergedBuf or nil
 
     return occMapBuf
+end
+
+-- Pure-Lua pre-check before captureView so 1st-person or high-nearOffset frames skip Sol2 camera reads.
+function World.canRunNearOcclusion(route, state, cfg, pulse)
+    if (not occLastWas3pp) or cfg.occlusionMode == "off" or resolveOccTargets(cfg) == "static"
+        or (not state.isDriving) or (not route) or (not route.samples) or #route.samples < 2 then
+        return false
+    end
+    local isFlight = (route.isFlight == true)
+    local nearLimit = isFlight and NEAR_OCC_S_FLIGHT or NEAR_OCC_S
+    local prof = cfg.driving
+    local occFade = cfg.occlusionFade == nil and 0.65 or cfg.occlusionFade
+    local margin = math_max(0.0, cfg.occlusionMargin or 0.0)
+    local steadyVis = Config.hasVisibleSteady(prof, true)
+    local steadyFull = steadyVis and (prof.steadyScope ~= "turns")
+    local steadyTurns = steadyVis and (prof.steadyScope == "turns")
+    local minCheckS = computeOccMinS(prof, true, isFlight, state, route, pulse, occFade, margin, steadyFull, steadyTurns)
+    return minCheckS <= nearLimit
 end
 
 -- Fast per-frame near-vehicle occlusion refresh synced to camera view (3rd-person driving/flight only).
@@ -1427,15 +1452,18 @@ function World.refreshNearOcclusion(view, route, state, cfg, pulse)
     local queries = getSpatialQueriesCached()
     if not queries then return occMapBuf end
 
+    local isFlight = (route.isFlight == true)
+    local nearLimit = isFlight and NEAR_OCC_S_FLIGHT or NEAR_OCC_S
     local camOrigin = view.origin
-    local dynOpts = prepareOccDynOpts(camOrigin, state, cfg, NEAR_OCC_S)
+    local dynOpts = prepareOccDynOpts(camOrigin, state, cfg, nearLimit)
     -- Skip per-frame car-hull refresh in 1st-person (selfRadius > 0 excludes V's cockpit already).
     if (not dynOpts) or (dynOpts.selfRadius and dynOpts.selfRadius > 0.0) then
+        occLastWas3pp = false
         return occMapBuf
     end
+    occLastWas3pp = true
     occInNear = true
 
-    local isFlight = (route.isFlight == true)
     local prof = cfg.driving
     local flightZ = Config.flightZOffset(cfg)
     local zOff = isFlight and flightZ or (prof.groundOffset or 0.14)
@@ -1446,7 +1474,7 @@ function World.refreshNearOcclusion(view, route, state, cfg, pulse)
     local steadyFull = steadyVis and (prof.steadyScope ~= "turns")
     local steadyTurns = steadyVis and (prof.steadyScope == "turns")
     local minCheckS = computeOccMinS(prof, true, isFlight, state, route, pulse, occFade, margin, steadyFull, steadyTurns)
-    local maxCheckS = NEAR_OCC_S
+    local maxCheckS = nearLimit
 
     local useQF = ensureOccFilters(queries)
     local checkFlightMid = isFlight and (dynOpts.selfRadius == 0.0)
@@ -1527,8 +1555,8 @@ function World.refreshNearOcclusion(view, route, state, cfg, pulse)
             end
         end
         if openStart ~= nil then
-            local openEnd = (lastIdx < n and samples[lastIdx + 1].s > NEAR_OCC_S)
-                and math_max(samples[lastIdx].s, NEAR_OCC_S)
+            local openEnd = (lastIdx < n and samples[lastIdx + 1].s > nearLimit)
+                and math_max(samples[lastIdx].s, nearLimit)
                 or samples[lastIdx].s
             ivCount = pushOccInterval(ivCount, openStart - margin, openEnd + margin)
         end
@@ -1541,8 +1569,8 @@ function World.refreshNearOcclusion(view, route, state, cfg, pulse)
             local slot = occFarArcPool[k]
             local a = slot[1] - pArc
             local b = slot[2] - pArc
-            if b > NEAR_OCC_S then
-                if a < NEAR_OCC_S then a = NEAR_OCC_S end
+            if b > nearLimit then
+                if a < nearLimit then a = nearLimit end
                 ivCount = pushOccInterval(ivCount, a, b)
             end
         end

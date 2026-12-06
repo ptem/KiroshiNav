@@ -744,25 +744,25 @@ do
         "mounted vehicle with EntityIDVehicleRemoteControlled set (quest) must stay visible")
     mockBlackboardState.remoteVehicleHash = 0
 
-    -- Smooth overlay hides: radial wheel and phone contacts/SMS.
+    -- Smooth overlay hides: radial wheel (every frame) and phone contacts/SMS (throttled 0.06s).
     local overlayCases = {
-        { field = "radialWheel", reason = "radial_wheel" },
-        { field = "contactsActive", reason = "phone" },
-        { field = "smsActive", reason = "phone" },
+        { field = "radialWheel", reason = "radial_wheel", dt = 0.016 },
+        { field = "contactsActive", reason = "phone", dt = 0.07 },
+        { field = "smsActive", reason = "phone", dt = 0.07 },
     }
     for _, oc in ipairs(overlayCases) do
         mockBlackboardState[oc.field] = true
-        events.onUpdate(0.016)
+        events.onUpdate(oc.dt)
         events.onDraw()
         assert(lastUIState.visible == false and lastUIState.reason == oc.reason and lastUIState.hardHide == false,
             "overlay hide failed for " .. oc.field .. " (reason=" .. tostring(lastUIState.reason) .. ")")
         mockBlackboardState[oc.field] = false
     end
 
-    -- Patch 2.3 Autodrive Free Roam and Delamain Taxi under hideInAutodrive.
+    -- Patch 2.3 Autodrive Free Roam and Delamain Taxi under hideInAutodrive (throttled 0.10s).
     mockPlayer.mounted = true
     mockBlackboardState.freeRoam = true
-    events.onUpdate(0.016)
+    events.onUpdate(0.11)
     events.onDraw()
     assert(lastUIState.visible == false and lastUIState.reason == "autodrive",
         "FreeRoamEnabled must hide under Autodrive toggle")
@@ -2660,43 +2660,49 @@ do
     assert(migCfg.occlusionTargets == "static",
         "legacy occlusionDynamic=false must migrate to occlusionTargets='static', got " .. tostring(migCfg.occlusionTargets))
 
-    -- 20g: refreshNearOcclusion closes open intervals cleanly across the NEAR_OCC_S (18m) seam with occFarArcPool.
+    -- 20g: refreshNearOcclusion closes open intervals cleanly across the ground NEAR_OCC_S (12m) seam with occFarArcPool.
     local cityState = {
         isDriving = true, horizon = 176.0, speed = 5.0, smoothSpeed = 5.0,
         playerPos = { x = 0.0, y = 0.0, z = 0.0 }, forward2D = { x = 0.0, y = 1.0 },
     }
-    wallAtY = 14.0
+    wallAtY = 10.0
     local seamOccFull = World.computeRouteOcclusion(tppView, drvRoute, cityState, { active = false, waves = {} }, occCfg)
     assert(seamOccFull.intervals and #seamOccFull.intervals == 1, "full pass must produce 1 continuous occluded interval")
     local seamOccNear = World.refreshNearOcclusion(tppView, drvRoute, cityState, occCfg, { active = false, waves = {} })
     assert(seamOccNear.intervals and #seamOccNear.intervals == 1,
-        "refreshNearOcclusion must merge cleanly across NEAR_OCC_S=18m without a bright crack, got " .. tostring(seamOccNear.intervals and #seamOccNear.intervals))
+        "refreshNearOcclusion must merge cleanly across NEAR_OCC_S=12m without a bright crack, got " .. tostring(seamOccNear.intervals and #seamOccNear.intervals))
     wallAtY = nil
 
     -- 20b: 1st-person driving uses filterStatic (staticOnly=true) + filterVehDyn (dynamicOnly=true) with step=2 near,
-    --      and refreshNearOcclusion fires 0 rays in 1st-person!
+    --      and refreshNearOcclusion fires 0 rays in 1st-person (and marks canRunNearOcclusion false)!
     resetQfCounts()
     World.computeRouteOcclusion(fppView, drvRoute, hwyState, { active = false, waves = {} }, occCfg)
     assert(qfCounts.statAll > 0 and qfCounts.vd > 0 and qfCounts.all == 0 and qfCounts.badStaticOnly == 0 and qfCounts.badDynamicOnly == 0,
         string.format("1st-person driving must use staticOnly filterStaticAll + dynamicOnly filterVehDyn (all=%d statAll=%d vd=%d badSO=%d badDO=%d)",
             qfCounts.all, qfCounts.statAll, qfCounts.vd, qfCounts.badStaticOnly, qfCounts.badDynamicOnly))
     local fppHwyFullRays = qfCounts.total
+    assert(not World.canRunNearOcclusion(drvRoute, cityState, occCfg, { active = false, waves = {} }),
+        "canRunNearOcclusion must return false after 1st-person occlusion pass")
 
     resetQfCounts()
     World.refreshNearOcclusion(fppView, drvRoute, cityState, occCfg, { active = false, waves = {} })
     assert(qfCounts.total == 0, "1st-person refreshNearOcclusion must fire 0 rays, got " .. tostring(qfCounts.total))
 
-    -- 20c: 3rd-person refreshNearOcclusion skips completely at highway speed (effNear 23.75m -> minCheckS 21.75m > NEAR_OCC_S=18m),
-    --      and probes <=10 1-ray samples at city speed (5 m/s -> minCheckS 8.25..18m).
+    -- 20c: 3rd-person refreshNearOcclusion skips completely at highway speed (effNear 23.75m -> minCheckS 21.75m > NEAR_OCC_S=12m),
+    --      and probes <=6 1-ray samples at city speed (5 m/s -> minCheckS 8.25..12m).
     resetQfCounts()
     World.refreshNearOcclusion(tppView, drvRoute, hwyState, occCfg, { active = false, waves = {} })
-    assert(qfCounts.total == 0, "3rd-person highway refreshNearOcclusion must fire 0 rays past NEAR_OCC_S=18m, got " .. tostring(qfCounts.total))
+    assert(qfCounts.total == 0, "3rd-person highway refreshNearOcclusion must fire 0 rays past NEAR_OCC_S=12m, got " .. tostring(qfCounts.total))
+    assert(not World.canRunNearOcclusion(drvRoute, hwyState, occCfg, { active = false, waves = {} }),
+        "canRunNearOcclusion must skip highway minCheckS > 12m before captureView")
 
     resetQfCounts()
     World.refreshNearOcclusion(tppView, drvRoute, cityState, occCfg, { active = false, waves = {} })
-    assert(qfCounts.total > 0 and qfCounts.total <= 10 and qfCounts.all == qfCounts.total and qfCounts.minY >= 8.0,
-        string.format("3rd-person city refreshNearOcclusion should probe <=10 1-ray samples from >=8m, got %d (minY=%.1f)",
+    assert(qfCounts.total > 0 and qfCounts.total <= 6 and qfCounts.all == qfCounts.total and qfCounts.minY >= 8.0,
+        string.format("3rd-person city refreshNearOcclusion should probe <=6 1-ray samples from >=8m, got %d (minY=%.1f)",
             qfCounts.total, qfCounts.minY))
+    assert(World.canRunNearOcclusion(drvRoute, cityState, occCfg, { active = false, waves = {} }),
+        "canRunNearOcclusion must return true for 3rd-person city driving inside 12m")
     local tppHwyNearRays = qfCounts.total
 
     -- 20d: Close ground maneuver inside nearOffset pulls minCheckS back so close callouts stay occluded.
@@ -3491,22 +3497,22 @@ do
     assert(cLines == nChev24,
         string.format("default ground chevrons must emit 1 stitch line per chevron (got %d for %d)", cLines, nChev24))
 
-    -- Legacy dev override ground_aa stays capped under 700 fill ops on close-up chevrons.
+    -- Dev override ground_solid still exercises the scanline fill fallback when requested.
     cRects, cMulti, cQuads, cLines = 0, 0, 0, 0
-    Perf.dev = { override = { calloutMode = "ground_aa" }, SLOT = {}, scopeBegin = function() end, scopeEnd = function() end, setDrawLayer = function() end }
+    Perf.dev = { override = { calloutMode = "ground_solid" }, SLOT = {}, scopeBegin = function() end, scopeEnd = function() end, setDrawLayer = function() end }
     Callouts.drawTurnCallout(1, view24, closeMan, {
         rgb = { 96, 220, 245 }, alpha = 1.0, urgency = 0.8,
         isDriving = true, isFlight = false, cfg = chevCfg24, samples = closeSamples,
         occMap = nil, playerPos = { x = 0.0, y = 0.0, z = 0.0 }, timeSec = 0.0,
     })
-    local aaFillOps = cRects + cMulti
-    assert(cQuads == nChev24 * 14 and aaFillOps > 0 and aaFillOps < 700,
-        string.format("ground_aa close-up outlined chevrons must stay under 700 fill ops, got %d (outQuads=%d)", aaFillOps, cQuads))
+    local solidFillOps = cRects + cMulti
+    assert(cQuads == nChev24 * 14 and solidFillOps > 0,
+        string.format("ground_solid override must emit outline quads + scanline fill, got fill=%d outQuads=%d", solidFillOps, cQuads))
 
     Perf.dev = origDev24
     _G.ImGui = origImGui24
-    print(string.format("[PASS] Adaptive raw GPS throttling (cruise=%d/6 ticks) & 2-quad chevron default (quad2=%d vs aa=%d fill ops)",
-        cruiseReads, nChev24 * 3, aaFillOps))
+    print(string.format("[PASS] Adaptive raw GPS throttling (cruise=%d/6 ticks) & 2-quad chevron default (quad2=%d vs solid=%d fill ops)",
+        cruiseReads, nChev24 * 3, solidFillOps))
 end
 
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")
