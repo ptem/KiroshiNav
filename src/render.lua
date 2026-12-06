@@ -396,15 +396,27 @@ local function flushRun()
     end
 end
 
+-- Scratch staging table for pushRunSeg so clip/projection/append branches keep <= 8 live FP
+-- slots instead of holding all 14 endpoint scalars across side exits (avoids LJ_TRERR_NYICOAL).
+local segStage = {
+    sx1 = 0.0, sy1 = 0.0, sd1 = 0.0,
+    sx2 = 0.0, sy2 = 0.0, sd2 = 0.0,
+    a0 = 0.0, a1 = 0.0, pb0 = 0.0, pb1 = 0.0,
+    s0 = nil, s1 = nil, dh1 = 0.0, dh2 = 0.0,
+}
+
 -- Clips, projects, and appends segment (ax,ay,az)-(bx,by,bz) directly into flat run arrays.
--- Clips in place and reuses input slots (ax..bz) for screen coords so every branch stays
--- <= 15 live FP slots (under x86-64's 16 XMM limit in LuaJIT asm_head_side).
 local function pushRunSeg(ax, ay, az, bx, by, bz, a0, a1, pb0, pb1, s0, s1)
     if a0 <= 0.008 and a1 <= 0.008 then
         flushRun()
         return
     end
-    local dh1, dh2, minEdge, clipA, clipB
+    local sg = segStage
+    sg.a0, sg.a1 = a0, a1
+    sg.pb0, sg.pb1 = pb0, pb1
+    sg.s0, sg.s1 = s0, s1
+
+    local minEdge, clipA, clipB
     do
         local vc = viewCache
         local da = (ax - vc.ox) * vc.fx + (ay - vc.oy) * vc.fy + (az - vc.oz) * vc.fz
@@ -420,8 +432,8 @@ local function pushRunSeg(ax, ay, az, bx, by, bz, a0, a1, pb0, pb1, s0, s1)
             ax = ax + (bx - ax) * t
             ay = ay + (by - ay) * t
             az = az + (bz - az) * t
-            if s0 and s1 then
-                s0 = s0 + (s1 - s0) * math_min(1.0, math_max(0.0, t))
+            if sg.s0 and sg.s1 then
+                sg.s0 = sg.s0 + (sg.s1 - sg.s0) * math_min(1.0, math_max(0.0, t))
             end
             da = World.NEAR_PLANE
             clipA = true
@@ -430,8 +442,8 @@ local function pushRunSeg(ax, ay, az, bx, by, bz, a0, a1, pb0, pb1, s0, s1)
             bx = ax + (bx - ax) * t
             by = ay + (by - ay) * t
             bz = az + (bz - az) * t
-            if s0 and s1 then
-                s1 = s0 + (s1 - s0) * math_min(1.0, math_max(0.0, t))
+            if sg.s0 and sg.s1 then
+                sg.s1 = sg.s0 + (sg.s1 - sg.s0) * math_min(1.0, math_max(0.0, t))
             end
             db = World.NEAR_PLANE
             clipB = true
@@ -442,30 +454,36 @@ local function pushRunSeg(ax, ay, az, bx, by, bz, a0, a1, pb0, pb1, s0, s1)
             local dx2, dy2 = bx - vc.refX, by - vc.refY
             if curRefZ then
                 local dz1, dz2 = az - curRefZ, bz - curRefZ
-                dh1 = math_sqrt(dx1 * dx1 + dy1 * dy1 + dz1 * dz1)
-                dh2 = math_sqrt(dx2 * dx2 + dy2 * dy2 + dz2 * dz2)
+                sg.dh1 = math_sqrt(dx1 * dx1 + dy1 * dy1 + dz1 * dz1)
+                sg.dh2 = math_sqrt(dx2 * dx2 + dy2 * dy2 + dz2 * dz2)
             else
-                dh1 = math_sqrt(dx1 * dx1 + dy1 * dy1)
-                dh2 = math_sqrt(dx2 * dx2 + dy2 * dy2)
+                sg.dh1 = math_sqrt(dx1 * dx1 + dy1 * dy1)
+                sg.dh2 = math_sqrt(dx2 * dx2 + dy2 * dy2)
             end
         end
 
-        local dax, day, daz = ax - vc.ox, ay - vc.oy, az - vc.oz
-        local dbx, dby, dbz = bx - vc.ox, by - vc.oy, bz - vc.oz
-        local invDa, invDb = 1.0 / da, 1.0 / db
-        local nx1 = (dax * vc.rx + day * vc.ry + daz * vc.rz) * vc.invSx * invDa
-        local ny1 = (dax * vc.ux + day * vc.uy + daz * vc.uz) * vc.invSy * invDa
-        local nx2 = (dbx * vc.rx + dby * vc.ry + dbz * vc.rz) * vc.invSx * invDb
-        local ny2 = (dbx * vc.ux + dby * vc.uy + dbz * vc.uz) * vc.invSy * invDb
-        local m1 = math_max(math_abs(nx1), math_abs(ny1))
-        local m2 = math_max(math_abs(nx2), math_abs(ny2))
+        local m1, m2
+        do
+            local dax, day, daz = ax - vc.ox, ay - vc.oy, az - vc.oz
+            local invDa = 1.0 / da
+            local nx1 = (dax * vc.rx + day * vc.ry + daz * vc.rz) * vc.invSx * invDa
+            local ny1 = (dax * vc.ux + day * vc.uy + daz * vc.uz) * vc.invSy * invDa
+            m1 = math_max(math_abs(nx1), math_abs(ny1))
+            sg.sx1 = vc.vox + (nx1 + 1.0) * vc.halfW
+            sg.sy1 = vc.voy + (1.0 - ny1) * vc.halfH
+            sg.sd1 = da
+        end
+        do
+            local dbx, dby, dbz = bx - vc.ox, by - vc.oy, bz - vc.oz
+            local invDb = 1.0 / db
+            local nx2 = (dbx * vc.rx + dby * vc.ry + dbz * vc.rz) * vc.invSx * invDb
+            local ny2 = (dbx * vc.ux + dby * vc.uy + dbz * vc.uz) * vc.invSy * invDb
+            m2 = math_max(math_abs(nx2), math_abs(ny2))
+            sg.sx2 = vc.vox + (nx2 + 1.0) * vc.halfW
+            sg.sy2 = vc.voy + (1.0 - ny2) * vc.halfH
+            sg.sd2 = db
+        end
         minEdge = math_min(m1, m2)
-        ax = vc.vox + (nx1 + 1.0) * vc.halfW
-        ay = vc.voy + (1.0 - ny1) * vc.halfH
-        az = da
-        bx = vc.vox + (nx2 + 1.0) * vc.halfW
-        by = vc.voy + (1.0 - ny2) * vc.halfH
-        bz = db
     end
     if minEdge > 1.25 then
         flushRun()
@@ -476,22 +494,22 @@ local function pushRunSeg(ax, ay, az, bx, by, bz, a0, a1, pb0, pb1, s0, s1)
         flushRun()
         runPts = runPts + 1
         runCurStart = runPts
-        runX[runPts] = ax
-        runY[runPts] = ay
-        runD[runPts] = az
-        runA[runPts] = a0
-        runPb[runPts] = pb0
-        runS[runPts] = s0
-        runDh[runPts] = dh1
+        runX[runPts] = sg.sx1
+        runY[runPts] = sg.sy1
+        runD[runPts] = sg.sd1
+        runA[runPts] = sg.a0
+        runPb[runPts] = sg.pb0
+        runS[runPts] = sg.s0
+        runDh[runPts] = sg.dh1
     end
     runPts = runPts + 1
-    runX[runPts] = bx
-    runY[runPts] = by
-    runD[runPts] = bz
-    runA[runPts] = a1
-    runPb[runPts] = pb1
-    runS[runPts] = s1
-    runDh[runPts] = dh2
+    runX[runPts] = sg.sx2
+    runY[runPts] = sg.sy2
+    runD[runPts] = sg.sd2
+    runA[runPts] = sg.a1
+    runPb[runPts] = sg.pb1
+    runS[runPts] = sg.s1
+    runDh[runPts] = sg.dh2
 
     if clipB then
         flushRun()
@@ -523,7 +541,74 @@ local projCtx = {
     hasWorldPulse = false, hasRibNear = false,
     ribNearLo = 0.0, ribNearHi = 0.0,
     masterOp = 1.0, backFade = 3.0,
+    subS = preallocArray(20),
+    subArc = preallocArray(20, true),
+    subPm = preallocArray(20),
+    subEnv = preallocArray(20),
 }
+
+-- Evaluates all active pulse waves over count (<= 16) subdivided interior coordinates
+-- (wave-outer loop keeps XMM pressure low and avoids calling evalPulseScalar inside
+-- subdivideNearSeg / subdivideMorphSeg projection loops).
+local function evalSubPulseCoords(count, D, ramp, bf, subS, subArc, outPm, outEnv)
+    for k = 1, count do
+        outPm[k] = 0.0
+        outEnv[k] = 0.0
+    end
+    local nw = pwCount
+    if nw <= 0 then return end
+    local hasRamp = ramp > 0.0
+    for w = 1, nw do
+        local wlWave = pwWorld[w]
+        local startC = pwStart[w]
+        local callStartC = wlWave and pwCallStart[w] or 0.0
+        local minEnvC = callStartC - bf
+        local reachC = pwReach[w]
+        local frontC = pwFront[w]
+        local invV = pwInvV[w]
+        local elapsed = pwElapsed[w]
+        local lead = pwLead[w]
+        local invLead = pwInvLead[w]
+        local farStart = pwFarStart[w]
+        local spawn = pwSpawn[w]
+        local rampEnd = startC + ramp
+        for k = 1, count do
+            local sv = subS[k]
+            if sv >= -bf then
+                local arc = subArc[k]
+                local wl = wlWave and (arc ~= nil)
+                local coord = wl and arc or sv
+                if (not wl or coord >= minEnvC) and coord <= reachC then
+                    local env = 0.0
+                    if coord <= frontC then
+                        local tHit = math_max(0.0, (coord - startC) * invV)
+                        local age = elapsed - tHit
+                        if age >= 0.0 and age < D then
+                            env = 1.0 - smoothstep(0.0, D, age)
+                        end
+                    else
+                        local ahead = coord - frontC
+                        if ahead < lead then
+                            local z = ahead * invLead
+                            env = math_exp(-(z * z))
+                        end
+                    end
+                    if env > 0.004 then
+                        local far = 1.0 - smoothstep(farStart, reachC, coord)
+                        local envF = env * far * spawn
+                        local val = 0.0
+                        if (not wl) or coord >= startC then
+                            local near = hasRamp and smoothstep(startC, rampEnd, coord) or 1.0
+                            val = envF * near
+                        end
+                        if envF > outEnv[k] then outEnv[k] = envF end
+                        if val > outPm[k] then outPm[k] = val end
+                    end
+                end
+            end
+        end
+    end
+end
 
 local function segOverlapsNearBand(sp0, sp1, zOff, nearLo, nearHi)
     local lo, hi
@@ -616,10 +701,23 @@ local function subdivideNearSeg(i)
     local ptsX, ptsY, ptsZ = pc.ptsX, pc.ptsY, pc.ptsZ
     local alphas, blends, samples = pc.alphas, pc.blends, pc.samples
     local sp0, sp1 = samples[i], samples[i2]
-    local px0, py0, pz0 = ptsX[i], ptsY[i], ptsZ[i]
-    local pa0, ppb0, ps0 = alphas[i], blends[i] or 0.0, sp0.s
     local subN = 8
     local invSub = 0.125
+    local subS, subArc, subPm, subEnv = pc.subS, pc.subArc, pc.subPm, pc.subEnv
+    if nsWantPulse then
+        local s0, s1 = sp0.s, sp1.s
+        local arc0, arc1 = sp0.arc, sp1.arc
+        local hasArc = (arc0 ~= nil and arc1 ~= nil)
+        for step = 1, subN - 1 do
+            local t = step * invSub
+            subS[step] = s0 + (s1 - s0) * t
+            subArc[step] = hasArc and (arc0 + (arc1 - arc0) * t) or nil
+        end
+        evalSubPulseCoords(subN - 1, nsD, nsRamp, nsBackFade, subS, subArc, subPm, subEnv)
+    end
+
+    local px0, py0, pz0 = ptsX[i], ptsY[i], ptsZ[i]
+    local pa0, ppb0, ps0 = alphas[i], blends[i] or 0.0, sp0.s
     for step = 1, subN do
         local px1, py1, pz1, pa1, ppb1, ps1
         if step == subN then
@@ -633,7 +731,7 @@ local function subdivideNearSeg(i)
             pz1 = az + (ptsZ[i2] - az) * t
             local s0, s1 = sp0.s, sp1.s
             ps1 = s0 + (s1 - s0) * t
-            local sm, pm, pmEnv, occV
+            local sm, occV
             do
                 local dNear
                 do
@@ -650,15 +748,11 @@ local function subdivideNearSeg(i)
                 end
                 local sm0, sm1 = nsSmRaw[i] or 0.0, nsSmRaw[i2] or 0.0
                 sm = (ps1 <= -nsBackFade) and 0.0 or ((sm0 + (sm1 - sm0) * t) * smoothstep(nsLo, nsHi, dNear))
-                pm, pmEnv = 0.0, 0.0
-                if nsWantPulse then
-                    local arc0, arc1 = sp0.arc, sp1.arc
-                    local arcV = (arc0 and arc1) and (arc0 + (arc1 - arc0) * t) or nil
-                    pm, pmEnv = evalPulseScalar(ps1, arcV, nsD, nsRamp, false, nsBackFade)
-                end
                 local occ0, occ1 = sSampleOcc[i] or 1.0, sSampleOcc[i2] or 1.0
                 occV = occ0 + (occ1 - occ0) * t
             end
+            local pm = nsWantPulse and subPm[step] or 0.0
+            local pmEnv = nsWantPulse and subEnv[step] or 0.0
             pa1, ppb1 = evalLayerAlpha(sm, pm, pmEnv, occV, nsMasterOp)
         end
         pushRunSeg(px0, py0, pz0, px1, py1, pz1, pa0, pa1, ppb0, ppb1, ps0, ps1)
@@ -775,9 +869,22 @@ local function subdivideMorphSeg(i, subN)
     local ptsX, ptsY, ptsZ = pc.ptsX, pc.ptsY, pc.ptsZ
     local alphas, blends, samples = pc.alphas, pc.blends, pc.samples
     local sp0, sp1 = samples[i], samples[i2]
+    local invSub = 1.0 / subN
+    local subS, subArc, subPm, subEnv = pc.subS, pc.subArc, pc.subPm, pc.subEnv
+    do
+        local s0, s1 = sp0.s, sp1.s
+        local arc0, arc1 = sp0.arc, sp1.arc
+        local hasArc = (arc0 ~= nil and arc1 ~= nil)
+        for step = 1, subN - 1 do
+            local t = step * invSub
+            subS[step] = s0 + (s1 - s0) * t
+            subArc[step] = hasArc and (arc0 + (arc1 - arc0) * t) or nil
+        end
+        evalSubPulseCoords(subN - 1, pc.pDRib, pc.pRampRib, pc.backFade, subS, subArc, subPm, subEnv)
+    end
+
     local px0, py0, pz0 = ptsX[i], ptsY[i], ptsZ[i]
     local pa0, ppb0, ps0 = alphas[i], blends[i] or 0.0, sp0.s
-    local invSub = 1.0 / subN
     for step = 1, subN do
         local px1, py1, pz1, pa1, ppb1, ps1
         if step == subN then
@@ -785,8 +892,7 @@ local function subdivideMorphSeg(i, subN)
             pa1, ppb1, ps1 = alphas[i2], blends[i2] or 0.0, sp1.s
         else
             local t = step * invSub
-            local s0, s1 = sp0.s, sp1.s
-            ps1 = s0 + (s1 - s0) * t
+            ps1 = subS[step]
             local sx = sp0.x + (sp1.x - sp0.x) * t
             local sy = sp0.y + (sp1.y - sp0.y) * t
             local sz = (sp0.z + pc.zOffset) + (sp1.z - sp0.z) * t
@@ -804,9 +910,7 @@ local function subdivideMorphSeg(i, subN)
                     end
                     sm = sm * smoothstep(pc.ribNearLo, pc.ribNearHi, dNear)
                 end
-                local arc0, arc1 = sp0.arc, sp1.arc
-                local arcV = (arc0 and arc1) and (arc0 + (arc1 - arc0) * t) or nil
-                local pm, pmEnv = evalPulseScalar(ps1, arcV, pc.pDRib, pc.pRampRib, false, pc.backFade)
+                local pm, pmEnv = subPm[step], subEnv[step]
                 local occ0, occ1 = sSampleOcc[i] or 1.0, sSampleOcc[i2] or 1.0
                 local occV = occ0 + (occ1 - occ0) * t
                 pa1, ppb1 = evalLayerAlpha(sm, pm, pmEnv, occV, pc.masterOp)
@@ -1762,6 +1866,8 @@ end
 -- evalPulseScalar / smoothstep side exits from Render.drawSplineBeam's 100+ locals).
 local maskCtx = {
     sdh = preallocArray(512),
+    tmpPm = preallocArray(512),
+    tmpEnv = preallocArray(512),
     needSdh = false,
     useSmoothOcc = true,
     activeOcc = nil,
@@ -1816,42 +1922,161 @@ local function fillSampleBase(samples, n)
     end
 end
 
-local function evalLayerMaskSamples(samples, n, outSmRaw, outA, outPb)
+local function evalLayerSteadyPass(samples, n, outSmRaw)
     local mc = maskCtx
-    local sdhArr = mc.sdh
-    local applyNear = mc.hasWorldPulse and mc.hasNear and mc.needSdh
-    local anyVis = false
+    if not mc.wantSteady then
+        for i = 1, n do
+            outSmRaw[i] = 0.0
+        end
+        return
+    end
+    local kind = mc.steadyKind
+    if kind == "steady_layers" then
+        local stH, stBand = mc.stH, mc.stBand
+        local stEndCap, stEndFade, stBackFade = mc.stEndCap, mc.stEndFade, mc.stBackFade
+        for i = 1, n do
+            outSmRaw[i] = evalSteadyScalar(samples[i].s, stH, stBand, stEndCap, stEndFade, stBackFade)
+        end
+    elseif kind == "turn" then
+        local td = mc.steadyMaskFn
+        for i = 1, n do
+            outSmRaw[i] = evalTurnScalar(samples[i].s, td)
+        end
+    elseif mc.steadyFn then
+        local fn = mc.steadyFn
+        for i = 1, n do
+            outSmRaw[i] = fn(samples[i])
+        end
+    else
+        for i = 1, n do
+            outSmRaw[i] = 0.0
+        end
+    end
+end
+
+-- Evaluates a single pulse wave across samples[1..n], accumulating max into outPm/outEnv.
+-- Keeping wave index as the outer loop prevents N-way unrolling inside evalLayerMaskSamples
+-- (which otherwise overflows x86-64's 16 XMM registers on 3+ overlapping waves).
+local function accumPulseWaveSamples(samples, n, w, D, ramp, bf, outPm, outEnv)
+    local wlWave = pwWorld[w]
+    local startC = pwStart[w]
+    local callStartC = wlWave and pwCallStart[w] or 0.0
+    local minEnvC = callStartC - bf
+    local reachC = pwReach[w]
+    local frontC = pwFront[w]
+    local invV = pwInvV[w]
+    local elapsed = pwElapsed[w]
+    local lead = pwLead[w]
+    local invLead = pwInvLead[w]
+    local farStart = pwFarStart[w]
+    local spawn = pwSpawn[w]
+    local hasRamp = ramp > 0.0
+    local rampEnd = startC + ramp
+
     for i = 1, n do
         local s = samples[i]
         local sv = s.s
-        local smRaw = 0.0
-        if mc.wantSteady then
-            if mc.steadyKind == "steady_layers" then
-                smRaw = evalSteadyScalar(sv, mc.stH, mc.stBand, mc.stEndCap, mc.stEndFade, mc.stBackFade)
-            elseif mc.steadyKind == "turn" then
-                smRaw = evalTurnScalar(sv, mc.steadyMaskFn)
-            elseif mc.steadyFn then
-                smRaw = mc.steadyFn(s)
+        if sv >= -bf then
+            local arc = s.arc
+            local wl = wlWave and (arc ~= nil)
+            local coord = wl and arc or sv
+            if (not wl or coord >= minEnvC) and coord <= reachC then
+                local env = 0.0
+                if coord <= frontC then
+                    local tHit = math_max(0.0, (coord - startC) * invV)
+                    local age = elapsed - tHit
+                    if age >= 0.0 and age < D then
+                        env = 1.0 - smoothstep(0.0, D, age)
+                    end
+                else
+                    local ahead = coord - frontC
+                    if ahead < lead then
+                        local z = ahead * invLead
+                        env = math_exp(-(z * z))
+                    end
+                end
+                if env > 0.004 then
+                    local far = 1.0 - smoothstep(farStart, reachC, coord)
+                    local envF = env * far * spawn
+                    local val = 0.0
+                    if (not wl) or coord >= startC then
+                        local near = hasRamp and smoothstep(startC, rampEnd, coord) or 1.0
+                        val = envF * near
+                    end
+                    if envF > outEnv[i] then outEnv[i] = envF end
+                    if val > outPm[i] then outPm[i] = val end
+                end
             end
         end
-        outSmRaw[i] = smRaw
-        local sm = smRaw
-        if applyNear and sm > 0.0 then
-            sm = sm * smoothstep(mc.nearLo, mc.nearHi, sdhArr[i])
+    end
+end
+
+local function evalLayerPulsePass(samples, n, outPm, outEnv)
+    local mc = maskCtx
+    for i = 1, n do
+        outPm[i] = 0.0
+        outEnv[i] = 0.0
+    end
+    if not mc.wantPulse then return false end
+    if mc.pulseKind == "pulse_layers" then
+        local nw = pwCount
+        if nw <= 0 then return false end
+        local D = mc.pD
+        local ramp = mc.pRamp
+        local bf = mc.pBackFade or 0.5
+        for w = 1, nw do
+            accumPulseWaveSamples(samples, n, w, D, ramp, bf, outPm, outEnv)
         end
-        local pm, pmEnv = 0.0, 0.0
-        if mc.wantPulse then
-            if mc.pulseKind == "pulse_layers" then
-                pm, pmEnv = evalPulseScalar(sv, s.arc, mc.pD, mc.pRamp, false, mc.pBackFade)
-            elseif mc.pulseFn then
-                pm = mc.pulseFn(s)
-                pmEnv = pm
+        return true
+    elseif mc.pulseFn then
+        local fn = mc.pulseFn
+        for i = 1, n do
+            local p = fn(samples[i])
+            outPm[i] = p
+            outEnv[i] = p
+        end
+        return true
+    end
+    return false
+end
+
+local function evalLayerMaskSamples(samples, n, outSmRaw, outA, outPb)
+    evalLayerSteadyPass(samples, n, outSmRaw)
+    local mc = maskCtx
+    local tmpPm = mc.tmpPm
+    local tmpEnv = mc.tmpEnv
+    local hasP = evalLayerPulsePass(samples, n, tmpPm, tmpEnv)
+    local sdhArr = mc.sdh
+    local applyNear = mc.hasWorldPulse and mc.hasNear and mc.needSdh
+    local nearLo, nearHi = mc.nearLo, mc.nearHi
+    local masterOp = mc.masterOp
+    local anyVis = false
+    if hasP then
+        for i = 1, n do
+            local sm = outSmRaw[i]
+            if applyNear and sm > 0.0 then
+                sm = sm * smoothstep(nearLo, nearHi, sdhArr[i])
             end
+            local a, pb = evalLayerAlpha(sm, tmpPm[i], tmpEnv[i], sSampleOcc[i], masterOp)
+            outA[i] = a
+            outPb[i] = pb
+            if a > 0.0 then anyVis = true end
         end
-        local a, pb = evalLayerAlpha(sm, pm, pmEnv, sSampleOcc[i], mc.masterOp)
-        outA[i] = a
-        outPb[i] = pb
-        if a > 0.0 then anyVis = true end
+    else
+        for i = 1, n do
+            local sm = outSmRaw[i]
+            if applyNear and sm > 0.0 then
+                sm = sm * smoothstep(nearLo, nearHi, sdhArr[i])
+            end
+            local a = 0.0
+            if sm > 0.008 then
+                local av = sm * masterOp * sSampleOcc[i]
+                if av > 0.008 then a = av end
+            end
+            outA[i] = a
+            outPb[i] = 0.0
+            if a > 0.0 then anyVis = true end
+        end
     end
     return anyVis
 end

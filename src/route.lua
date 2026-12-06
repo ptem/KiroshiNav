@@ -1312,7 +1312,79 @@ local function resolveSwimSampleZ(qx, qy, qz, swimBaseZ, prevSnappedZ, queries, 
     return waterZ, false
 end
 
-local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, queries, playerPos, snapMode, swimMode)
+local function scanCachedGroundRange(prevSamples, rLo, rHi, qx, qy, qz, prevSnappedZ, maxRise, maxDrop, maxLatSq, maxSegDz)
+    local bestD2 = maxLatSq + 1.0
+    local bestZ = nil
+    local bestRawD2 = 6.25 -- 2.5m^2 cursor-tracking leash
+    local bestRawJ = nil
+    for j = rLo, rHi do
+        local a = prevSamples[j]
+        local b = prevSamples[j + 1]
+        local vx = b.x - a.x
+        local vy = b.y - a.y
+        local l2 = vx * vx + vy * vy
+        local t = 0.0
+        if l2 > 1e-6 then
+            t = ((qx - a.x) * vx + (qy - a.y) * vy) / l2
+            if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
+        end
+        local dx = qx - (a.x + vx * t)
+        local dy = qy - (a.y + vy * t)
+        local d2 = dx * dx + dy * dy
+        if d2 < bestRawD2 then
+            bestRawD2 = d2
+            bestRawJ = j
+        end
+        if d2 <= maxLatSq and d2 < bestD2 then
+            local za = a.rawSnappedZ
+            local zb = b.rawSnappedZ
+            if za and zb and (not a.terrainFallback) and (not b.terrainFallback)
+                and math.abs(zb - za) <= maxSegDz then
+                local oldRawZ = (a.rawZ and b.rawZ) and (a.rawZ + (b.rawZ - a.rawZ) * t) or nil
+                if (not oldRawZ) or math.abs(qz - oldRawZ) <= 1.5 then
+                    local candZ = za + (zb - za) * t
+                    if (not prevSnappedZ) or (candZ <= (prevSnappedZ + maxRise) and candZ >= (prevSnappedZ - maxDrop)) then
+                        bestD2 = d2
+                        bestZ = candZ
+                    end
+                end
+            end
+        end
+    end
+    return bestZ, bestRawJ
+end
+
+-- Reuses clean Static ground-snap Z from an overlapping previous route via monotonic segment
+-- projection (handles longitudinal phase shift from uniform resampling without re-raycasting).
+-- Never reuses unsnapped, blocked (rawSnappedZ == nil), or terrainFallback samples, and rejects
+-- vertical deck swaps (rawZ delta > 1.5m), steep steps/curbs, or anchor discontinuities.
+local function findCachedGroundZ(prevSamples, prevN, cursor, locked, allowFullScan, qx, qy, qz, prevSnappedZ, maxRise, maxDrop, isDriving)
+    local maxLatSq = isDriving and (0.30 * 0.30) or (0.18 * 0.18)
+    local maxSegDz = isDriving and 0.45 or 0.15
+    local lo, hi
+    if locked then
+        lo = cursor - 2
+        if lo < 1 then lo = 1 end
+        hi = cursor + 18
+        if hi > prevN - 1 then hi = prevN - 1 end
+    else
+        lo = cursor - 24
+        if lo < 1 then lo = 1 end
+        hi = cursor + 48
+        if hi > prevN - 1 then hi = prevN - 1 end
+    end
+
+    local hitZ, rawJ = scanCachedGroundRange(prevSamples, lo, hi, qx, qy, qz, prevSnappedZ, maxRise, maxDrop, maxLatSq, maxSegDz)
+    if allowFullScan and (not rawJ) and (lo > 1 or hi < prevN - 1) then
+        hitZ, rawJ = scanCachedGroundRange(prevSamples, 1, prevN - 1, qx, qy, qz, prevSnappedZ, maxRise, maxDrop, maxLatSq, maxSegDz)
+    end
+    if rawJ then
+        return hitZ, rawJ, true
+    end
+    return hitZ, cursor, locked
+end
+
+local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, queries, playerPos, snapMode, swimMode, prevSamples, prevStartIdx)
     if #pts < 2 then return {}, 0.0, true end
 
     local isFlight = (snapMode == "flight")
@@ -1337,6 +1409,10 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
     local unstreamedRun = 0
     local hadSnapped = false
     local snapStopped = false
+    local prevN = ((not isFlight) and (not isSwim) and prevSamples) and #prevSamples or 0
+    local canReuse = prevN >= 2
+    local reuseCursor = canReuse and math.max(1, math.min(prevN - 1, (prevStartIdx or 1) - 6)) or 1
+    local reuseLocked = false
     if (not isFlight) and (not isSwim) and playerPos and nDense >= 1 then
         local pdx, pdy = dx[1] - playerPos.x, dy[1] - playerPos.y
         if (pdx * pdx + pdy * pdy) <= 4.5 * 4.5 and math.abs(dz[1] - playerPos.z) <= 2.5 then
@@ -1382,7 +1458,18 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
             local didProbe = (cumS <= initialSnapMax) and (not snapStopped)
             local snappedZ, didHit, blocked, fromTerrain
             if didProbe then
-                snappedZ, didHit, blocked, fromTerrain = World.snapGroundPoint(qx, qy, qz, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
+                local reusedZ = nil
+                if canReuse then
+                    reusedZ, reuseCursor, reuseLocked = findCachedGroundZ(
+                        prevSamples, prevN, reuseCursor, reuseLocked, (i == 1 and not reuseLocked),
+                        qx, qy, qz, prevSnappedZ, maxRise, maxDrop, isDriving
+                    )
+                end
+                if reusedZ ~= nil then
+                    snappedZ, didHit, blocked, fromTerrain = reusedZ, true, false, false
+                else
+                    snappedZ, didHit, blocked, fromTerrain = World.snapGroundPoint(qx, qy, qz, prevSnappedZ, maxRise, maxDrop, queries, maxDrift)
+                end
             else
                 snappedZ, didHit, blocked, fromTerrain = qz, false, false, false
             end
@@ -1416,24 +1503,25 @@ local function buildSpline(pts, ctrlStep, sampleStep, maxDist, isDriving, querie
                 end
             end
             local isUnsnapped = (not didHit) and (not blocked)
-            local needTerrainUpgrade = didHit and (fromTerrain == true) and (cumS > 45.0)
-            local terrainStage = nil
-            if needTerrainUpgrade then
-                terrainStage = (isDriving and cumS > 85.0) and 0 or 1
-            end
-            samples[i] = {
+            -- Keep the literal at <= 8 keys so LuaJIT allocates an 8-slot hash bucket (269 B vs 465 B);
+            -- attach rare terrain-upgrade / snap-fail metadata only when active.
+            local sample = {
                 x = qx,
                 y = qy,
                 z = didHit and snappedZ or qz,
                 rawZ = qz,
                 rawSnappedZ = didHit and snappedZ or nil,
                 unsnapped = isUnsnapped,
-                terrainFallback = needTerrainUpgrade,
-                terrainCheckStage = terrainStage,
-                snapFailS = (didProbe and isUnsnapped) and cumS or nil,
                 arc = cumS,
                 s = cumS,
             }
+            if didHit and (fromTerrain == true) and (cumS > 45.0) then
+                sample.terrainFallback = true
+                sample.terrainCheckStage = (isDriving and cumS > 85.0) and 0 or 1
+            elseif didProbe and isUnsnapped then
+                sample.snapFailS = cumS
+            end
+            samples[i] = sample
         end
         if cumS >= maxDist and i < nDense then
             hitMaxDist = true
@@ -2164,7 +2252,7 @@ local function flightReachTarget(cfg, profile)
     return math.min(2400.0, math.max(520.0, maxFar * fScale * 1.50, (profile.pulseReach or 166.0) * fScale * 1.35))
 end
 
-local function buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, swimMode)
+local function buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, swimMode, prevSamples, prevStartIdx)
     local isFlight = (snapMode == "flight")
     local isSwim = (snapMode == "swim")
     local queries = isFlight and nil or Game.GetSpatialQueriesSystem()
@@ -2221,7 +2309,7 @@ local function buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, s
         dev.beginGroundRebuild()
         dev.scopeBegin(dev.SLOT.route_spline)
     end
-    local samples, totalDist, reachedDest = buildSpline(simplified, ctrlStep, sampleStep, buildWindow, isDriving, queries, playerPos, snapMode, swimMode)
+    local samples, totalDist, reachedDest = buildSpline(simplified, ctrlStep, sampleStep, buildWindow, isDriving, queries, playerPos, snapMode, swimMode, prevSamples, prevStartIdx)
     if dev then dev.scopeEnd(dev.SLOT.route_spline) end
     if #samples < 2 then
         return nil
@@ -2823,7 +2911,12 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode, race
                 raw, err = Route.readRaw(cfg, nil)
                 if not raw or not raw.hasGpsPath then return nil, nil, false, err end
             end
-            local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving, snapMode, normSwim) or buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, normSwim)
+            local canReuseSnap = (not useOffRoad) and (not offRoadChanged) and (not flightChanged)
+            and (not modeChanged) and (not swimChanged) and (not cached.isOffRoad)
+            and (cached.snapMode == snapMode)
+        local reuseSamples = canReuseSnap and cached.samples or nil
+        local reuseStart = canReuseSnap and cached.lastPlayerIdx or nil
+        local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving, snapMode, normSwim) or buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, normSwim, reuseSamples, reuseStart)
             return fresh, "new_route", true, nil
         end
 
@@ -2848,7 +2941,12 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode, race
                 cached.isMovingTarget = true
                 cached.movingHoldSec = 3.5
             else
-                local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving, snapMode, normSwim) or buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, normSwim)
+                local canReuseSnap = (not useOffRoad) and (not offRoadChanged) and (not flightChanged)
+            and (not modeChanged) and (not swimChanged) and (not cached.isOffRoad)
+            and (cached.snapMode == snapMode)
+        local reuseSamples = canReuseSnap and cached.samples or nil
+        local reuseStart = canReuseSnap and cached.lastPlayerIdx or nil
+        local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving, snapMode, normSwim) or buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, normSwim, reuseSamples, reuseStart)
                 return fresh, "new_route", true, nil
             end
         end
@@ -2940,7 +3038,12 @@ function Route.sync(cfg, playerPos, isDriving, cached, forward2D, swimMode, race
             if not raw or not raw.hasGpsPath then return nil, nil, false, err end
             rawDest = useOffRoad and raw.mappinPos or raw.points[#raw.points]
         end
-        local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving, snapMode, normSwim) or buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, normSwim)
+        local canReuseSnap = (not useOffRoad) and (not offRoadChanged) and (not flightChanged)
+            and (not modeChanged) and (not swimChanged) and (not cached.isOffRoad)
+            and (cached.snapMode == snapMode)
+        local reuseSamples = canReuseSnap and cached.samples or nil
+        local reuseStart = canReuseSnap and cached.lastPlayerIdx or nil
+        local fresh = useOffRoad and buildOffRoad(raw, cfg, playerPos, isDriving, snapMode, normSwim) or buildFresh(raw, cfg, playerPos, isDriving, forward2D, snapMode, normSwim, reuseSamples, reuseStart)
         carryMovingState(fresh, cached, rawDest, raw.mappinPos)
         if not useOffRoad and not offRoadChanged and not flightChanged and not swimChanged then
             preserveLockedManeuvers(fresh, cached, isDriving)

@@ -373,8 +373,57 @@ local function triggerPulse(reason, isManual, visualOnly)
     return true
 end
 
+local function cacheBbFields(rawDef, names)
+    if not rawDef then return nil end
+    local out = {}
+    for i = 1, #names do
+        local k = names[i]
+        local ok, v = pcall(function() return rawDef[k] end)
+        if ok and v ~= nil then
+            out[k] = v
+        end
+    end
+    return out
+end
+
+local function cacheBlackboardDefs()
+    if defs ~= nil then return end
+    local okRaw, rawDefs = pcall(Game.GetAllBlackboardDefs)
+    if not (okRaw and rawDefs) then return end
+    local function getDef(name)
+        local ok, d = pcall(function() return rawDefs[name] end)
+        return ok and d or nil
+    end
+    local uiSys = getDef("UI_System")
+    local psm = getDef("PlayerStateMachine")
+    local ad = getDef("UI_AutodriveData")
+    local qs = getDef("UI_QuickSlotsData")
+    local cd = getDef("UI_ComDevice")
+    local veh = getDef("Vehicle")
+    defs = {
+        UI_SystemDef = uiSys,
+        UI_System = cacheBbFields(uiSys, { "IsInMenu" }),
+        PlayerStateMachine = cacheBbFields(psm, {
+            "Vehicle", "Swimming", "DisplayDeathMenu",
+            "IsControllingDevice", "IsControllingCamera",
+            "EntityIDVehicleRemoteControlled", "IsUIZoomDevice",
+            "IsInMinigame", "Vision", "SceneTier", "UpperBody",
+        }),
+        UI_AutodriveDataDef = ad,
+        UI_AutodriveData = cacheBbFields(ad, {
+            "AutoDriveEnabled", "FreeRoamEnabled",
+            "AutoDriveDelamain", "CinematicCameraActive",
+        }),
+        UI_QuickSlotsDataDef = qs,
+        UI_QuickSlotsData = cacheBbFields(qs, { "UIRadialContextRequest" }),
+        UI_ComDeviceDef = cd,
+        UI_ComDevice = cacheBbFields(cd, { "ContactsActive", "SmsMessengerActive" }),
+        Vehicle = cacheBbFields(veh, { "RPMValue" }),
+    }
+end
+
 local function initEnumsInner()
-    defs = Game.GetAllBlackboardDefs()
+    cacheBlackboardDefs()
     enumCache.visionDefault = EnumInt(gamePSMVision.Default)
     enumCache.upperAim = EnumInt(gamePSMUpperBodyStates.Aim)
     if gamePSMVehicle and gamePSMVehicle.Transition then
@@ -398,6 +447,9 @@ local function initEnumsInner()
 end
 
 local function initEnums()
+    if defs == nil then
+        cacheBlackboardDefs()
+    end
     if enumCache.ready then return end
     local ok = pcall(initEnumsInner)
     if not ok then
@@ -533,8 +585,10 @@ local function callIsBraindance(player)
 end
 
 local function callIsInMenu()
-    local ui = defs and defs.UI_System and getBbCached("bbUiSystem", defs.UI_System) or nil
-    return ui ~= nil and ui:GetBool(defs.UI_System.IsInMenu) == true
+    local uiSys = defs and defs.UI_System
+    if not (uiSys and uiSys.IsInMenu) then return false end
+    local ui = getBbCached("bbUiSystem", defs.UI_SystemDef)
+    return ui ~= nil and ui:GetBool(uiSys.IsInMenu) == true
 end
 
 -- Match only gameSaveLockReason.LoadingScreen (7, inkLoadingLayer active).
@@ -575,7 +629,7 @@ end
 local function callIsAutodrive()
     local ad = defs and defs.UI_AutodriveData
     if not ad then return false end
-    local bb = getBbCached("bbAutodrive", ad)
+    local bb = getBbCached("bbAutodrive", defs.UI_AutodriveDataDef)
     if not bb then return false end
     if ad.AutoDriveEnabled and bb:GetBool(ad.AutoDriveEnabled) then return true end
     if ad.FreeRoamEnabled and bb:GetBool(ad.FreeRoamEnabled) then return true end
@@ -586,21 +640,21 @@ end
 local function callIsCinematicCamera()
     local ad = defs and defs.UI_AutodriveData
     if not (ad and ad.CinematicCameraActive) then return false end
-    local bb = getBbCached("bbAutodrive", ad)
+    local bb = getBbCached("bbAutodrive", defs.UI_AutodriveDataDef)
     return bb ~= nil and bb:GetBool(ad.CinematicCameraActive) == true
 end
 
 local function callIsRadialWheelOpen()
     local qs = defs and defs.UI_QuickSlotsData
     if not (qs and qs.UIRadialContextRequest) then return false end
-    local bb = getBbCached("bbQuickSlots", qs)
+    local bb = getBbCached("bbQuickSlots", defs.UI_QuickSlotsDataDef)
     return bb ~= nil and bb:GetBool(qs.UIRadialContextRequest) == true
 end
 
 local function callIsPhoneOverlayOpen()
     local cd = defs and defs.UI_ComDevice
     if not cd then return false end
-    local bb = getBbCached("bbComDevice", cd)
+    local bb = getBbCached("bbComDevice", defs.UI_ComDeviceDef)
     if not bb then return false end
     if cd.ContactsActive and bb:GetBool(cd.ContactsActive) then return true end
     if cd.SmsMessengerActive and bb:GetBool(cd.SmsMessengerActive) then return true end

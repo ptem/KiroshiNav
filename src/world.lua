@@ -1079,8 +1079,14 @@ local function scanOcclusionSamples(samples, n, view, queries, camOrigin, dynOpt
             elseif ss > 140.0 then
                 step = 4
             end
-        elseif ctx.isDriving and ss > 65.0 then
-            step = 4
+        elseif ctx.isDriving then
+            if ss > 220.0 then
+                step = 8
+            elseif ss > 140.0 then
+                step = 6
+            elseif ss > 65.0 then
+                step = 4
+            end
         elseif not ctx.isDriving then
             if ss > 55.0 then
                 step = 8

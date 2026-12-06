@@ -3131,7 +3131,7 @@ do
     assert(r22c and #r22c.samples > 80, "22c pier-edge route build failed")
     for _, s in ipairs(r22c.samples) do
         if s.y >= 48.0 and s.y <= 110.0 then
-            assert(math.abs(s.z) < 0.05 and s.terrainFallback == false,
+            assert(s.rawSnappedZ ~= nil and math.abs(s.z) < 0.05 and (not s.terrainFallback),
                 string.format("pier deck after -1.2m edge dip must re-enter z=0.0 instead of riding under slab at y=%.1f, got z=%.2f",
                     s.y, s.z))
         end
@@ -3196,6 +3196,169 @@ do
     QueryFilter = origQF22
     mockSpatialQueries.SyncRaycastByQueryFilter = origSyncQF22
     print("[PASS] Underground pathing fixes (Static-first Terrain upgrade, unblocked below-drop, deck re-entry, low overhang, blocked lookback)")
+end
+
+-- 23. Cached Static ground-snap reuse across same-mode rebuilds, deck-swap rejection,
+--     terrainFallback non-reuse, and compact 8-key sample GC budget.
+do
+    local origRay23 = mockSpatialQueries.SyncRaycastByCollisionGroup
+    local origQF23 = QueryFilter
+    local origSyncQF23 = mockSpatialQueries.SyncRaycastByQueryFilter
+    local rays23 = 0
+
+    local function roadZ23(x, y)
+        return 10.0 + 4.0 * math.sin(x * 0.018) + 2.5 * math.cos(y * 0.024)
+    end
+
+    QueryFilter = nil
+    mockSpatialQueries.SyncRaycastByQueryFilter = nil
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" then
+            rays23 = rays23 + 1
+            local rz = roadZ23(from.x, from.y)
+            if from.z >= rz and to.z <= rz then
+                return true, { position = { x = from.x, y = from.y, z = rz }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+
+    local curvePts = {}
+    local cx, cy, ch = 0.0, 0.0, 0.0
+    for i = 1, 220 do
+        curvePts[i] = { x = cx, y = cy, z = roadZ23(cx, cy) + 0.3 }
+        if i >= 45 and i <= 65 then ch = ch + 0.05 end
+        if i >= 110 and i <= 140 then ch = ch - 0.04 end
+        cx = cx + math.cos(ch) * 3.5
+        cy = cy + math.sin(ch) * 3.5
+    end
+    mockQuestMappin.pos = { x = curvePts[#curvePts].x, y = curvePts[#curvePts].y, z = curvePts[#curvePts].z }
+    mockMMCC.questPoints = curvePts
+
+    rays23 = 0
+    local r23 = Route.sync(cfg, { x = curvePts[1].x, y = curvePts[1].y, z = curvePts[1].z }, true, nil, { x = 1.0, y = 0.0 })
+    assert(r23 and rays23 >= 130, "initial cold driving build must cast full ground rays, got " .. tostring(rays23))
+
+    -- 23a: Drive forward with refreshUnsnapped until natural needMoreWindow rebuild triggers;
+    --      segment-projected reuse must cut ground rays dramatically with < 0.02m Z error.
+    local cur23 = r23
+    local rebuildRays23 = nil
+    local maxReuseErr = 0.0
+    for step = 2, 100 do
+        local p = curvePts[step]
+        local pn = curvePts[step + 1]
+        local dl = math.sqrt((pn.x - p.x) ^ 2 + (pn.y - p.y) ^ 2)
+        local fwd = { x = (pn.x - p.x) / dl, y = (pn.y - p.y) / dl }
+        local trimmed = {}
+        for i = step, #curvePts do trimmed[#trimmed + 1] = curvePts[i] end
+        mockMMCC.questPoints = trimmed
+        Route.updatePlayerProgress(cur23, p)
+        Route.refreshUnsnapped(cur23, true)
+        rays23 = 0
+        local synced, _, reb = Route.sync(cfg, p, true, cur23, fwd)
+        if reb then
+            rebuildRays23 = rays23
+            for _, s in ipairs(synced.samples) do
+                if s.arc <= 165.0 and s.rawSnappedZ then
+                    local err = math.abs(s.rawSnappedZ - roadZ23(s.x, s.y))
+                    if err > maxReuseErr then maxReuseErr = err end
+                end
+            end
+            cur23 = synced
+            break
+        end
+        cur23 = synced
+    end
+    assert(rebuildRays23 ~= nil and rebuildRays23 <= 35,
+        "window-extension rebuild must reuse cached Static samples (expected <= 35 rays, got " .. tostring(rebuildRays23) .. ")")
+    assert(maxReuseErr < 0.02,
+        string.format("cached ground-snap reuse max Z error must stay < 0.02m, got %.4fm", maxReuseErr))
+
+    -- 23b: Vertical deck swap (+6.5m rawZ shift on same XY) must REJECT cached reuse and snap upper deck.
+    local deckUpper = false
+    mockSpatialQueries.SyncRaycastByCollisionGroup = function(_, from, to, group)
+        if group == "Static" then
+            rays23 = rays23 + 1
+            local dz = deckUpper and 6.5 or 0.0
+            if from.z >= dz and to.z <= dz then
+                return true, { position = { x = from.x, y = from.y, z = dz }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+    mockQuestMappin.pos = { x = 0.0, y = 160.0, z = 0.0 }
+    mockMMCC.questPoints = makeLine(0.0, { 0, 40, 80, 120, 160 })
+    local lowerR = Route.sync(cfg, { x = 0.0, y = 2.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    deckUpper = true
+    mockMMCC.questPoints = {
+        { x = 0.0, y = 10.0, z = 6.5 },
+        { x = 0.0, y = 80.0, z = 6.5 },
+        { x = 0.0, y = 160.0, z = 6.5 },
+    }
+    local upperR, upperReb = nil, false
+    rays23 = 0
+    for _ = 1, 4 do
+        upperR, _, upperReb = Route.sync(cfg, { x = 0.0, y = 10.0, z = 6.5 }, true, lowerR, { x = 0.0, y = 1.0 })
+    end
+    assert(upperReb == true and upperR and rays23 >= 80,
+        "6.5m vertical deck swap must reject cached lower deck and raycast upper deck (rays=" .. tostring(rays23) .. ")")
+    for _, s in ipairs(upperR.samples) do
+        if s.y >= 20.0 and s.y <= 120.0 then
+            assert(math.abs(s.z - 6.5) < 0.05,
+                string.format("vertical deck swap sample at y=%.1f must snap to z=6.5, got %.2f", s.y, s.z))
+        end
+    end
+
+    -- 23c: terrainFallback samples in cached route must NEVER be reused as Static on rebuild.
+    local fbRebuiltRays = 0
+    QueryFilter = {
+        ALL = function() return { mask1 = 0, mask2 = 0 } end,
+        AddGroup = function(f, grp)
+            if grp == "Static" then f.mask2 = f.mask2 + 4
+            elseif grp == "Terrain" then f.mask2 = f.mask2 + 128 end
+            return f
+        end,
+    }
+    local staticReady23 = false
+    mockSpatialQueries.SyncRaycastByQueryFilter = function(_, from, to, filter)
+        local m2 = filter and filter.mask2 or 0
+        if m2 == 4 then
+            fbRebuiltRays = fbRebuiltRays + 1
+            if (from.y < 60.0 or staticReady23) and from.z > 0.0 and to.z < 0.0 then
+                return true, { position = { x = from.x, y = from.y, z = 0.0 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        elseif m2 == 128 then
+            if from.z > -0.5 and to.z < -0.5 then
+                return true, { position = { x = from.x, y = from.y, z = -0.5 }, normal = { x = 0.0, y = 0.0, z = 1.0 } }
+            end
+        end
+        return false, nil
+    end
+    mockQuestMappin.pos = { x = 0.0, y = 160.0, z = 0.0 }
+    mockMMCC.questPoints = makeLine(0.0, { 0, 50, 100, 160 })
+    local fbCached = Route.sync(cfg, { x = 0.0, y = 2.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 })
+    assert(fbCached and fbCached.samples[80] and fbCached.samples[80].terrainFallback == true,
+        "expected terrainFallback=true beyond 60m before Static streams in")
+    -- Stream Static road in and force a same-destination rebuild via routeOptsChanged.
+    staticReady23 = true
+    cfg.pruneSpurs = false
+    fbRebuiltRays = 0
+    local fbFresh, _, fbReb = Route.sync(cfg, { x = 0.0, y = 2.0, z = 0.0 }, true, fbCached, { x = 0.0, y = 1.0 })
+    cfg.pruneSpurs = true
+    assert(fbReb == true and fbFresh, "expected rebuild on routeOptsChanged")
+    assert(fbRebuiltRays >= 70, "terrainFallback samples must be re-raycasted, not reused (rays=" .. tostring(fbRebuiltRays) .. ")")
+    for _, s in ipairs(fbFresh.samples) do
+        if s.y >= 65.0 and s.y <= 140.0 then
+            assert(math.abs(s.z) < 0.05 and (not s.terrainFallback),
+                string.format("rebuilt sample at y=%.1f must upgrade from Terrain(-0.5) to Static(0.0), got z=%.2f", s.y, s.z))
+        end
+    end
+
+    mockSpatialQueries.SyncRaycastByCollisionGroup = origRay23
+    QueryFilter = origQF23
+    mockSpatialQueries.SyncRaycastByQueryFilter = origSyncQF23
+    print(string.format("[PASS] Cached ground-snap reuse (rebuild rays=%d, maxErr=%.4fm, deck swap & terrainFallback guards)",
+        rebuildRays23, maxReuseErr))
 end
 
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")
