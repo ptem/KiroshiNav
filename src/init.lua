@@ -2607,4 +2607,41 @@ registerForEvent("onDraw", function()
     runDrawBody()
 end)
 
-return { perf = Perf }
+-- Public CET API accessible from external mods via GetMod("KiroshiNav").
+-- Accepts both dot calls (kn.triggerPulse()) and colon calls (kn:triggerPulse()).
+local publicApi = { perf = Perf }
+
+function publicApi.triggerPulse(a, b, c)
+    local reason, visualOnly = a, b
+    if a == publicApi then
+        reason, visualOnly = b, c
+    end
+    if type(reason) ~= "string" or reason == "" then
+        reason = "external"
+    end
+    return triggerPulse(reason, true, visualOnly == true)
+end
+
+function publicApi.isEnabled()
+    return cfg.enabled == true
+end
+
+function publicApi.setEnabled(a, b)
+    local enabled = (a == publicApi) and b or a
+    if type(enabled) ~= "boolean" then
+        return cfg.enabled == true
+    end
+    if cfg.enabled ~= enabled then
+        cfg.enabled = enabled
+        Config.save(CONFIG_PATH, cfg)
+    end
+    return cfg.enabled == true
+end
+
+function publicApi.toggleEnabled()
+    cfg.enabled = not cfg.enabled
+    Config.save(CONFIG_PATH, cfg)
+    return cfg.enabled == true
+end
+
+return publicApi

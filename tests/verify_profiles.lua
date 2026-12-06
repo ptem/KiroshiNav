@@ -605,9 +605,20 @@ _G.ImGui = setmetatable({
     __index = function() return function() end end
 })
 -- Run init.lua (test.sh isolates cwd in a temp dir so config.json/profiles.json stay clean).
-dofile(MOD_DIR .. "/init.lua")
+local modApi = dofile(MOD_DIR .. "/init.lua")
 assert(hooks.onInit and hooks.onOverlayOpen and hooks.onDraw and hooks.onOverlayClose)
+assert(type(modApi) == "table" and modApi.perf ~= nil, "init.lua must return public API table with perf")
+assert(type(modApi.triggerPulse) == "function" and type(modApi.toggleEnabled) == "function"
+    and type(modApi.setEnabled) == "function" and type(modApi.isEnabled) == "function",
+    "init.lua must expose triggerPulse, toggleEnabled, setEnabled, isEnabled")
 hooks.onInit()
+assert(modApi.isEnabled() == true, "mod should start enabled")
+assert(modApi.triggerPulse() == true, "dot-call triggerPulse() should succeed when enabled")
+assert(modApi:triggerPulse("controller_combo", true) == true, "colon-call triggerPulse() should succeed")
+assert(modApi.setEnabled(false) == false and modApi.isEnabled() == false, "dot-call setEnabled(false) should disable mod")
+assert(modApi.triggerPulse() == false, "triggerPulse() should return false while disabled")
+assert(modApi:setEnabled(true) == true and modApi:isEnabled() == true, "colon-call setEnabled(true) should re-enable mod")
+assert(modApi.toggleEnabled() == false and modApi:toggleEnabled() == true, "toggleEnabled should flip enabled state")
 hooks.onOverlayOpen()
 hooks.onDraw()
 hooks.onOverlayClose()
