@@ -517,12 +517,9 @@ local function pushRunSeg(ax, ay, az, bx, by, bz, a0, a1, pb0, pb1, s0, s1)
 end
 
 local function evalLayerAlpha(sm, pm, pmEnv, occ, masterOp)
-    local effVis = sm * (1.0 - pm) + pm
-    if effVis > 0.008 then
-        local a = effVis * masterOp * occ
-        if a > 0.008 then
-            return a, pmEnv
-        end
+    local a = (sm * (1.0 - pm) + pm) * masterOp * occ
+    if a > 0.008 then
+        return a, pmEnv
     end
     return 0.0, 0.0
 end
@@ -545,7 +542,28 @@ local projCtx = {
     subArc = preallocArray(20, true),
     subPm = preallocArray(20),
     subEnv = preallocArray(20),
+    subX = preallocArray(20),
+    subY = preallocArray(20),
+    subZ = preallocArray(20),
+    subA = preallocArray(20),
+    subPb = preallocArray(20),
+    subPs = preallocArray(20),
 }
+
+local function emitSubRunChain(subN, checkVis)
+    local pc = projCtx
+    local sx, sy, sz = pc.subX, pc.subY, pc.subZ
+    local sa, spb, sps = pc.subA, pc.subPb, pc.subPs
+    for k = 1, subN do
+        local k2 = k + 1
+        local a0, a1 = sa[k], sa[k2]
+        if (not checkVis) or a0 > 0.008 or a1 > 0.008 then
+            pushRunSeg(sx[k], sy[k], sz[k], sx[k2], sy[k2], sz[k2], a0, a1, spb[k], spb[k2], sps[k], sps[k2])
+        else
+            flushRun()
+        end
+    end
+end
 
 -- Evaluates all active pulse waves over count (<= 16) subdivided interior coordinates
 -- (wave-outer loop keeps XMM pressure low and avoids calling evalPulseScalar inside
@@ -716,57 +734,60 @@ local function subdivideNearSeg(i)
         evalSubPulseCoords(subN - 1, nsD, nsRamp, nsBackFade, subS, subArc, subPm, subEnv)
     end
 
-    local px0, py0, pz0 = ptsX[i], ptsY[i], ptsZ[i]
-    local pa0, ppb0, ps0 = alphas[i], blends[i] or 0.0, sp0.s
-    for step = 1, subN do
-        local px1, py1, pz1, pa1, ppb1, ps1
-        if step == subN then
-            px1, py1, pz1 = ptsX[i2], ptsY[i2], ptsZ[i2]
-            pa1, ppb1, ps1 = alphas[i2], blends[i2] or 0.0, sp1.s
-        else
-            local t = step * invSub
-            local ax, ay, az = ptsX[i], ptsY[i], ptsZ[i]
-            px1 = ax + (ptsX[i2] - ax) * t
-            py1 = ay + (ptsY[i2] - ay) * t
-            pz1 = az + (ptsZ[i2] - az) * t
-            local s0, s1 = sp0.s, sp1.s
-            ps1 = s0 + (s1 - s0) * t
-            local sm, occV
-            do
-                local dNear
-                do
-                    local sx = sp0.x + (sp1.x - sp0.x) * t
-                    local sy = sp0.y + (sp1.y - sp0.y) * t
-                    local ddx, ddy = sx - pc.refX, sy - pc.refY
-                    if curRefZ then
-                        local sz = (sp0.z + nsZOff) + (sp1.z - sp0.z) * t
-                        local ddz = sz - curRefZ
-                        dNear = math_sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
-                    else
-                        dNear = math_sqrt(ddx * ddx + ddy * ddy)
-                    end
-                end
-                local sm0, sm1 = nsSmRaw[i] or 0.0, nsSmRaw[i2] or 0.0
-                sm = (ps1 <= -nsBackFade) and 0.0 or ((sm0 + (sm1 - sm0) * t) * smoothstep(nsLo, nsHi, dNear))
-                local occ0, occ1 = sSampleOcc[i] or 1.0, sSampleOcc[i2] or 1.0
-                occV = occ0 + (occ1 - occ0) * t
+    local subX, subY, subZ = pc.subX, pc.subY, pc.subZ
+    local subA, subPb, subPs = pc.subA, pc.subPb, pc.subPs
+    subX[1], subY[1], subZ[1] = ptsX[i], ptsY[i], ptsZ[i]
+    subA[1], subPb[1], subPs[1] = alphas[i], blends[i] or 0.0, sp0.s
+    local lastK = subN + 1
+    subX[lastK], subY[lastK], subZ[lastK] = ptsX[i2], ptsY[i2], ptsZ[i2]
+    subA[lastK], subPb[lastK], subPs[lastK] = alphas[i2], blends[i2] or 0.0, sp1.s
+
+    local ax, ay, az = ptsX[i], ptsY[i], ptsZ[i]
+    local dx, dy, dz = ptsX[i2] - ax, ptsY[i2] - ay, ptsZ[i2] - az
+    local s0, ds = sp0.s, sp1.s - sp0.s
+    local sm0, dsm = nsSmRaw[i] or 0.0, (nsSmRaw[i2] or 0.0) - (nsSmRaw[i] or 0.0)
+    local occ0, docc = sSampleOcc[i] or 1.0, (sSampleOcc[i2] or 1.0) - (sSampleOcc[i] or 1.0)
+    for step = 1, subN - 1 do
+        local t = step * invSub
+        local k = step + 1
+        subX[k] = ax + dx * t
+        subY[k] = ay + dy * t
+        subZ[k] = az + dz * t
+        local ps1 = s0 + ds * t
+        subPs[k] = ps1
+        local dNear
+        do
+            local ddx = (sp0.x + (sp1.x - sp0.x) * t) - pc.refX
+            local ddy = (sp0.y + (sp1.y - sp0.y) * t) - pc.refY
+            if curRefZ then
+                local ddz = ((sp0.z + nsZOff) + (sp1.z - sp0.z) * t) - curRefZ
+                dNear = math_sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
+            else
+                dNear = math_sqrt(ddx * ddx + ddy * ddy)
             end
-            local pm = nsWantPulse and subPm[step] or 0.0
-            local pmEnv = nsWantPulse and subEnv[step] or 0.0
-            pa1, ppb1 = evalLayerAlpha(sm, pm, pmEnv, occV, nsMasterOp)
         end
-        pushRunSeg(px0, py0, pz0, px1, py1, pz1, pa0, pa1, ppb0, ppb1, ps0, ps1)
-        px0, py0, pz0, pa0, ppb0, ps0 = px1, py1, pz1, pa1, ppb1, ps1
+        local sm = (ps1 <= -nsBackFade) and 0.0 or ((sm0 + dsm * t) * smoothstep(nsLo, nsHi, dNear))
+        local pm = nsWantPulse and subPm[step] or 0.0
+        local pmEnv = nsWantPulse and subEnv[step] or 0.0
+        local av = (sm * (1.0 - pm) + pm) * nsMasterOp * (occ0 + docc * t)
+        if av > 0.008 then
+            subA[k] = av
+            subPb[k] = pmEnv
+        else
+            subA[k] = 0.0
+            subPb[k] = 0.0
+        end
     end
+    emitSubRunChain(subN, false)
 end
 
-local function runLayerProjectionLoop(n)
+local function runLayerProjectionLoop(iLo, iHi)
     local pc = projCtx
     local alphas = pc.alphas
     local ptsX = pc.ptsX
     local occEdges = pc.occEdges
     local samples = pc.samples
-    for i = 1, n - 1 do
+    for i = iLo, iHi - 1 do
         if alphas[i] > 0.008 or alphas[i + 1] > 0.008 then
             if ptsX[i] and ptsX[i + 1] then
                 local tEdge = occEdges and occEdges[i] or nil
@@ -788,7 +809,7 @@ local function runLayerProjectionLoop(n)
 end
 
 -- Projects 3D sample arrays (ptsX, ptsY, ptsZ) into flat run arrays runX..runDh / runStarts / runEnds.
-local function projectLayerRuns(view, ptsX, ptsY, ptsZ, alphas, blends, hardOcc, occEdges, ghostMult, samples, n, refX, refY)
+local function projectLayerRuns(view, ptsX, ptsY, ptsZ, alphas, blends, hardOcc, occEdges, ghostMult, samples, iLo, iHi, refX, refY)
     runCount = 0
     runPts = 0
     runCurStart = 0
@@ -797,7 +818,7 @@ local function projectLayerRuns(view, ptsX, ptsY, ptsZ, alphas, blends, hardOcc,
     pc.alphas, pc.blends = alphas, blends
     pc.hardOcc, pc.occEdges, pc.ghostMult = hardOcc, occEdges, ghostMult
     pc.samples, pc.refX, pc.refY = samples, refX, refY
-    runLayerProjectionLoop(n)
+    runLayerProjectionLoop(iLo, iHi)
     return runCount
 end
 
@@ -883,69 +904,70 @@ local function subdivideMorphSeg(i, subN)
         evalSubPulseCoords(subN - 1, pc.pDRib, pc.pRampRib, pc.backFade, subS, subArc, subPm, subEnv)
     end
 
-    local px0, py0, pz0 = ptsX[i], ptsY[i], ptsZ[i]
-    local pa0, ppb0, ps0 = alphas[i], blends[i] or 0.0, sp0.s
-    for step = 1, subN do
-        local px1, py1, pz1, pa1, ppb1, ps1
-        if step == subN then
-            px1, py1, pz1 = ptsX[i2], ptsY[i2], ptsZ[i2]
-            pa1, ppb1, ps1 = alphas[i2], blends[i2] or 0.0, sp1.s
-        else
-            local t = step * invSub
-            ps1 = subS[step]
-            local sx = sp0.x + (sp1.x - sp0.x) * t
-            local sy = sp0.y + (sp1.y - sp0.y) * t
-            local sz = (sp0.z + pc.zOffset) + (sp1.z - sp0.z) * t
-            do
-                local smR0, smR1 = sRibSmRaw[i] or 0.0, sRibSmRaw[i2] or 0.0
-                local sm = (ps1 <= -pc.backFade) and 0.0 or (smR0 + (smR1 - smR0) * t)
-                if pc.hasWorldPulse and pc.hasRibNear and sm > 0.0 then
-                    local ddx, ddy = sx - pc.refX, sy - pc.refY
-                    local dNear
-                    if curRefZ then
-                        local ddz = sz - curRefZ
-                        dNear = math_sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
-                    else
-                        dNear = math_sqrt(ddx * ddx + ddy * ddy)
-                    end
-                    sm = sm * smoothstep(pc.ribNearLo, pc.ribNearHi, dNear)
-                end
-                local pm, pmEnv = subPm[step], subEnv[step]
-                local occ0, occ1 = sSampleOcc[i] or 1.0, sSampleOcc[i2] or 1.0
-                local occV = occ0 + (occ1 - occ0) * t
-                pa1, ppb1 = evalLayerAlpha(sm, pm, pmEnv, occV, pc.masterOp)
-                if pa1 <= 0.008 then
-                    ppb1 = (pmEnv > 0.0) and pmEnv or ((alphas[i2] > alphas[i]) and (blends[i2] or 0.0) or (blends[i] or 0.0))
-                end
+    local subX, subY, subZ = pc.subX, pc.subY, pc.subZ
+    local subA, subPb, subPs = pc.subA, pc.subPb, pc.subPs
+    subX[1], subY[1], subZ[1] = ptsX[i], ptsY[i], ptsZ[i]
+    subA[1], subPb[1], subPs[1] = alphas[i], blends[i] or 0.0, sp0.s
+    local lastK = subN + 1
+    subX[lastK], subY[lastK], subZ[lastK] = ptsX[i2], ptsY[i2], ptsZ[i2]
+    subA[lastK], subPb[lastK], subPs[lastK] = alphas[i2], blends[i2] or 0.0, sp1.s
+
+    local fallbackPb = (alphas[i2] > alphas[i]) and (blends[i2] or 0.0) or (blends[i] or 0.0)
+    local smR0, dsmR = sRibSmRaw[i] or 0.0, (sRibSmRaw[i2] or 0.0) - (sRibSmRaw[i] or 0.0)
+    local occ0, docc = sSampleOcc[i] or 1.0, (sSampleOcc[i2] or 1.0) - (sSampleOcc[i] or 1.0)
+    local nx0, ny0 = sRibNx[i] or 1.0, sRibNy[i] or 0.0
+    local dnx, dny = (sRibNx[i2] or nx0) - nx0, (sRibNy[i2] or ny0) - ny0
+    local applyNear = pc.hasWorldPulse and pc.hasRibNear
+
+    for step = 1, subN - 1 do
+        local t = step * invSub
+        local k = step + 1
+        local ps1 = subS[step]
+        local sx = sp0.x + (sp1.x - sp0.x) * t
+        local sy = sp0.y + (sp1.y - sp0.y) * t
+        local sz = (sp0.z + pc.zOffset) + (sp1.z - sp0.z) * t
+        local sm = (ps1 <= -pc.backFade) and 0.0 or (smR0 + dsmR * t)
+        if applyNear and sm > 0.0 then
+            local ddx, ddy = sx - pc.refX, sy - pc.refY
+            local dNear
+            if curRefZ then
+                local ddz = sz - curRefZ
+                dNear = math_sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
+            else
+                dNear = math_sqrt(ddx * ddx + ddy * ddy)
             end
-            do
-                local nx0, ny0 = sRibNx[i] or 1.0, sRibNy[i] or 0.0
-                local nx1, ny1 = sRibNx[i2] or nx0, sRibNy[i2] or ny0
-                local rnx = nx0 + (nx1 - nx0) * t
-                local rny = ny0 + (ny1 - ny0) * t
-                local rnl = math_sqrt(rnx * rnx + rny * rny)
-                if rnl > 1e-4 then rnx, rny = rnx / rnl, rny / rnl else rnx, rny = nx0, ny0 end
-                local rad = pc.sRibR + pc.radSpan * ppb1
-                px1 = sx + pc.sideSign * rnx * rad
-                py1 = sy + pc.sideSign * rny * rad
-                pz1 = sz
-            end
+            sm = sm * smoothstep(pc.ribNearLo, pc.ribNearHi, dNear)
         end
-        if pa0 > 0.008 or pa1 > 0.008 then
-            pushRunSeg(px0, py0, pz0, px1, py1, pz1, pa0, pa1, ppb0, ppb1, ps0, ps1)
+        local pm, pmEnv = subPm[step], subEnv[step]
+        local av = (sm * (1.0 - pm) + pm) * pc.masterOp * (occ0 + docc * t)
+        local pa1, ppb1
+        if av > 0.008 then
+            pa1, ppb1 = av, pmEnv
         else
-            flushRun()
+            pa1 = 0.0
+            ppb1 = (pmEnv > 0.0) and pmEnv or fallbackPb
         end
-        px0, py0, pz0, pa0, ppb0, ps0 = px1, py1, pz1, pa1, ppb1, ps1
+        local rnx = nx0 + dnx * t
+        local rny = ny0 + dny * t
+        local rnl = math_sqrt(rnx * rnx + rny * rny)
+        if rnl > 1e-4 then rnx, rny = rnx / rnl, rny / rnl else rnx, rny = nx0, ny0 end
+        local rad = pc.sRibR + pc.radSpan * ppb1
+        subX[k] = sx + pc.sideSign * rnx * rad
+        subY[k] = sy + pc.sideSign * rny * rad
+        subZ[k] = sz
+        subA[k] = pa1
+        subPb[k] = ppb1
+        subPs[k] = ps1
     end
+    emitSubRunChain(subN, true)
 end
 
-local function runMorphProjectionLoop(n)
+local function runMorphProjectionLoop(iLo, iHi)
     local pc = projCtx
     local alphas = pc.alphas
     local ptsX = pc.ptsX
     local occEdges = pc.occEdges
-    for i = 1, n - 1 do
+    for i = iLo, iHi - 1 do
         if alphas[i] > 0.008 or alphas[i + 1] > 0.008 then
             if ptsX[i] and ptsX[i + 1] then
                 local tEdge = occEdges and occEdges[i] or nil
@@ -973,7 +995,7 @@ end
 -- glides smoothly across sparse route vertices instead of stutter-stepping per sample.
 local function projectMorphingRibbonRuns(
     view, sideSign, ptsX, ptsY, ptsZ, alphas, blends, hardOcc, occEdges, ghostMult,
-    samples, n, refX, refY, zOffset, sRibR, pRibR, pDRib, pRampRib,
+    samples, iLo, iHi, refX, refY, zOffset, sRibR, pRibR, pDRib, pRampRib,
     hasWorldPulse, hasRibNear, ribNearLo, ribNearHi, masterOp, isDriving, backFade
 )
     runCount = 0
@@ -995,7 +1017,7 @@ local function projectMorphingRibbonRuns(
     pc.hasWorldPulse, pc.hasRibNear = hasWorldPulse, hasRibNear
     pc.ribNearLo, pc.ribNearHi = ribNearLo, ribNearHi
     pc.masterOp, pc.backFade = masterOp, backFade
-    runMorphProjectionLoop(n)
+    runMorphProjectionLoop(iLo, iHi)
     return runCount
 end
 
@@ -1291,18 +1313,19 @@ local function coalescePolyline(pStart, pEnd)
                 prevAlong = dist2 * inv
                 hasDir = true
             end
-            if dist2 > 1024.0 then
+            if dist2 > 6400.0 then
                 keep = true
             elseif hasDir then
+                local perpCap = 0.22 + math_min(0.14, math_max(0.0, (polyD[write] - 20.0) * 0.005))
                 local along = dx * ux + dy * uy
                 local perp = dx * uy - dy * ux
-                if along < prevAlong or math_abs(perp) > 0.22 then
+                if along < prevAlong or math_abs(perp) > perpCap then
                     keep = true
                 else
                     local nx, ny = polyX[i + 1] - ax, polyY[i + 1] - ay
                     local nAlong = nx * ux + ny * uy
                     local nPerp = nx * uy - ny * ux
-                    if nAlong < along or math_abs(nPerp) > 0.22 then
+                    if nAlong < along or math_abs(nPerp) > perpCap then
                         keep = true
                     else
                         prevAlong = along
@@ -1324,7 +1347,9 @@ local function coalescePolyline(pStart, pEnd)
                     keep = true
                 else
                     local ad = polyD[write]
-                    local dCap = (ad > 1.2 and ad or 1.2) * 0.12
+                    -- Past 25-65m perspective width hits its minimum pixel floor; relax depth splits branchlessly.
+                    local dFrac = math_min(0.32, 0.12 + math_max(0.0, (ad - 25.0) * 0.005))
+                    local dCap = (ad > 1.2 and ad or 1.2) * dFrac
                     if math_abs(polyD[i] - ad) > dCap or math_abs(polyD[i + 1] - ad) > dCap then
                         keep = true
                     end
@@ -1631,11 +1656,77 @@ local function emitFilamentPoly(list, pStart, n, maxW, r, g, b)
     end
 end
 
+-- Populates stHw[1..n] and stA[1..n] for shell strip L with branchless 5->3->1 energy-conserving LOD.
+-- Splitting per-L loops keeps each inner loop branch-free so LuaJIT emits straight-line traces.
+local function fillShellStripBuffers(L, n, wFrac, aWeight, wA1, wA2, wA4, wA5)
+    local halfWFrac = wFrac * 0.5
+    if L == 2 or L == 4 then
+        for i = 1, n do
+            local bw = shBaseHw[i]
+            local hw = bw * halfWFrac
+            stHw[i] = hw >= 0.05 and hw or 0.0
+            local a = math_min(0.22, math_max(0.0, shBaseA[i] * aWeight))
+            local u5 = math_min(1.0, math_max(0.0, (bw - 10.0) * 0.2))
+            stA[i] = a * (u5 * u5 * (3.0 - 2.0 * u5))
+        end
+    elseif L == 1 then
+        for i = 1, n do
+            local bw = shBaseHw[i]
+            local hw = bw * halfWFrac
+            stHw[i] = hw >= 0.05 and hw or 0.0
+            local ba = shBaseA[i]
+            local a = math_min(0.22, math_max(0.0, ba * aWeight))
+            local u5 = math_min(1.0, math_max(0.0, (bw - 10.0) * 0.2))
+            local k5 = 1.0 - (u5 * u5 * (3.0 - 2.0 * u5))
+            local a2 = math_min(0.22, math_max(0.0, ba * wA2))
+            a = 1.0 - (1.0 - a) * (1.0 - k5 * a2 * 0.30)
+            local u3 = math_min(1.0, math_max(0.0, (bw - 3.5) * (1.0 / 3.0)))
+            stA[i] = a * (u3 * u3 * (3.0 - 2.0 * u3))
+        end
+    elseif L == 5 then
+        for i = 1, n do
+            local bw = shBaseHw[i]
+            local hw = bw * halfWFrac
+            stHw[i] = hw >= 0.05 and hw or 0.0
+            local ba = shBaseA[i]
+            local a = math_min(0.22, math_max(0.0, ba * aWeight))
+            local u5 = math_min(1.0, math_max(0.0, (bw - 10.0) * 0.2))
+            local k5 = 1.0 - (u5 * u5 * (3.0 - 2.0 * u5))
+            local a4 = math_min(0.22, math_max(0.0, ba * wA4))
+            a = 1.0 - (1.0 - a) * (1.0 - k5 * a4 * 0.50)
+            local u3 = math_min(1.0, math_max(0.0, (bw - 3.5) * (1.0 / 3.0)))
+            stA[i] = a * (u3 * u3 * (3.0 - 2.0 * u3))
+        end
+    else -- L == 3 (always kept; absorbs 2 & 4 over 10..15px, then 1 & 5 over 3.5..6.5px)
+        for i = 1, n do
+            local bw = shBaseHw[i]
+            local ba = shBaseA[i]
+            local a = math_min(0.22, math_max(0.0, ba * aWeight))
+            local u5 = math_min(1.0, math_max(0.0, (bw - 10.0) * 0.2))
+            local k5 = 1.0 - (u5 * u5 * (3.0 - 2.0 * u5))
+            local a2 = math_min(0.22, math_max(0.0, ba * wA2))
+            local a4 = math_min(0.22, math_max(0.0, ba * wA4))
+            a = 1.0 - (1.0 - a) * (1.0 - k5 * a2 * 0.70) * (1.0 - k5 * a4 * 0.50)
+            local u3 = math_min(1.0, math_max(0.0, (bw - 3.5) * (1.0 / 3.0)))
+            local k3 = 1.0 - (u3 * u3 * (3.0 - 2.0 * u3))
+            local a1 = math_min(0.22, math_max(0.0, ba * wA1))
+            local a1Eff = 1.0 - (1.0 - a1) * (1.0 - a2 * 0.30)
+            local a5 = math_min(0.22, math_max(0.0, ba * wA5))
+            local a5Eff = 1.0 - (1.0 - a5) * (1.0 - a4 * 0.50)
+            stA[i] = 1.0 - (1.0 - a) * (1.0 - k3 * a1Eff * 0.50) * (1.0 - k3 * a5Eff * 0.65)
+            local hw = bw * (wFrac + 0.16 * k3) * 0.5
+            stHw[i] = hw >= 0.05 and hw or 0.0
+        end
+    end
+end
+
 local function drawShellPolys(list, polyCount, r, g, b, sShellW, pShellW, sShellL, pShellL, refPx, shellMinPx, shellMaxPx)
     local sr, sg, sb = brightenRGB(r, g, b, 0.04)
     local maxCapBase = shellMaxPx * 1.8
+    local wA1 = SHELL_AWEIGHT[1]
     local wA2 = SHELL_AWEIGHT[2]
     local wA4 = SHELL_AWEIGHT[4]
+    local wA5 = SHELL_AWEIGHT[5]
 
     for p = 1, polyCount do
         local pStart = polyStarts[p]
@@ -1671,44 +1762,14 @@ local function drawShellPolys(list, polyCount, r, g, b, sShellW, pShellW, sShell
             end
         end
 
-        -- Smoothly fold intermediate strips 2 & 4 into {1, 3, 5} over 10..15 px (conserves radial energy within ~2%).
+        -- Smoothly fold intermediate strips 2 & 4 into {1, 3, 5} over 10..15 px, then fold outer
+        -- strips 1 & 5 into center strip 3 over 3.5..6.5 px (conserves radial energy within ~2%).
         if anyVis then
             for L = 1, SHELL_COUNT do
-                if not ((L == 2 or L == 4) and maxBaseW <= 10.0) then
-                    local wFrac = SHELL_WFRAC[L]
-                    local aWeight = SHELL_AWEIGHT[L]
-                    for i = 1, n do
-                        local bw = shBaseHw[i]
-                        local hw = bw * wFrac * 0.5
-                        stHw[i] = hw >= 0.05 and hw or 0.0
-                        local ba = shBaseA[i]
-                        local a = ba * aWeight
-                        if a < 0.0 then a = 0.0 elseif a > 0.22 then a = 0.22 end
-                        if bw < 15.0 and a > 0.0 then
-                            local t5 = smoothstep(10.0, 15.0, bw)
-                            if L == 2 or L == 4 then
-                                a = a * t5
-                            else
-                                local k = 1.0 - t5
-                                if L == 1 then
-                                    local a2 = ba * wA2
-                                    if a2 > 0.22 then a2 = 0.22 end
-                                    a = 1.0 - (1.0 - a) * (1.0 - k * a2 * 0.30)
-                                elseif L == 3 then
-                                    local a2 = ba * wA2
-                                    if a2 > 0.22 then a2 = 0.22 end
-                                    local a4 = ba * wA4
-                                    if a4 > 0.22 then a4 = 0.22 end
-                                    a = 1.0 - (1.0 - a) * (1.0 - k * a2 * 0.70) * (1.0 - k * a4 * 0.50)
-                                else
-                                    local a4 = ba * wA4
-                                    if a4 > 0.22 then a4 = 0.22 end
-                                    a = 1.0 - (1.0 - a) * (1.0 - k * a4 * 0.50)
-                                end
-                            end
-                        end
-                        stA[i] = a
-                    end
+                local skipStrip = ((L == 2 or L == 4) and maxBaseW <= 10.0)
+                    or ((L == 1 or L == 5) and maxBaseW <= 3.5)
+                if not skipStrip then
+                    fillShellStripBuffers(L, n, SHELL_WFRAC[L], SHELL_AWEIGHT[L], wA1, wA2, wA4, wA5)
                     emitMiteredStrip(list, pStart, n, sr, sg, sb)
                 end
             end
@@ -1830,7 +1891,11 @@ local function drawRibbonPolys(list, polyCount, r, g, b, sRibW, pRibW, sRibL, pR
                 if cw > maxCoreW then maxCoreW = cw end
                 local gw = cw > 0.1 and (cw * 1.2) or 0.0 -- half-width of (cw * 2.4)
                 local glowHw = gw >= 0.05 and gw or 0.0
-                local glowA = clamp(a * 0.11 * lParam, 0.0, 0.20)
+                local glowA = math_min(0.20, math_max(0.0, a * 0.11 * lParam))
+                -- Drop only visually imperceptible far ribbon halos (<0.5px overhang or <=4/255 alpha), branchless.
+                local uCw = math_min(1.0, math_max(0.0, (cw - 0.65) * (1.0 / 0.30)))
+                local uGa = math_min(1.0, math_max(0.0, (glowA - 0.010) * (1.0 / 0.012)))
+                glowA = glowA * (uCw * uCw * (3.0 - 2.0 * uCw)) * (uGa * uGa * (3.0 - 2.0 * uGa))
                 stHw[i] = glowHw
                 stA[i] = glowA
                 if glowHw > maxGlowHw then maxGlowHw = glowHw end
@@ -1886,7 +1951,7 @@ local maskCtx = {
     pD = 1.2, pRamp = 0.0, pulseFn = nil,
 }
 
-local function fillSampleBase(samples, n)
+local function fillSampleBase(samples, iLo, iHi)
     local mc = maskCtx
     local useSmoothOcc = mc.useSmoothOcc
     local activeOcc = mc.activeOcc
@@ -1897,7 +1962,7 @@ local function fillSampleBase(samples, n)
     local needSdh = mc.needSdh
     local refX, refY = mc.refX, mc.refY
     local sdhArr = mc.sdh
-    for i = 1, n do
+    for i = iLo, iHi do
         local s = samples[i]
         local occ = useSmoothOcc and 1.0 or ((activeOcc and activeOcc[i]) and ghostMult or 1.0)
         if wipeDir ~= 0 then
@@ -1922,10 +1987,10 @@ local function fillSampleBase(samples, n)
     end
 end
 
-local function evalLayerSteadyPass(samples, n, outSmRaw)
+local function evalLayerSteadyPass(samples, iLo, iHi, outSmRaw)
     local mc = maskCtx
     if not mc.wantSteady then
-        for i = 1, n do
+        for i = iLo, iHi do
             outSmRaw[i] = 0.0
         end
         return
@@ -1934,30 +1999,30 @@ local function evalLayerSteadyPass(samples, n, outSmRaw)
     if kind == "steady_layers" then
         local stH, stBand = mc.stH, mc.stBand
         local stEndCap, stEndFade, stBackFade = mc.stEndCap, mc.stEndFade, mc.stBackFade
-        for i = 1, n do
+        for i = iLo, iHi do
             outSmRaw[i] = evalSteadyScalar(samples[i].s, stH, stBand, stEndCap, stEndFade, stBackFade)
         end
     elseif kind == "turn" then
         local td = mc.steadyMaskFn
-        for i = 1, n do
+        for i = iLo, iHi do
             outSmRaw[i] = evalTurnScalar(samples[i].s, td)
         end
     elseif mc.steadyFn then
         local fn = mc.steadyFn
-        for i = 1, n do
+        for i = iLo, iHi do
             outSmRaw[i] = fn(samples[i])
         end
     else
-        for i = 1, n do
+        for i = iLo, iHi do
             outSmRaw[i] = 0.0
         end
     end
 end
 
--- Evaluates a single pulse wave across samples[1..n], accumulating max into outPm/outEnv.
+-- Evaluates a single pulse wave across samples[iLo..iHi], accumulating max into outPm/outEnv.
 -- Keeping wave index as the outer loop prevents N-way unrolling inside evalLayerMaskSamples
 -- (which otherwise overflows x86-64's 16 XMM registers on 3+ overlapping waves).
-local function accumPulseWaveSamples(samples, n, w, D, ramp, bf, outPm, outEnv)
+local function accumPulseWaveSamples(samples, iLo, iHi, w, D, ramp, bf, outPm, outEnv)
     local wlWave = pwWorld[w]
     local startC = pwStart[w]
     local callStartC = wlWave and pwCallStart[w] or 0.0
@@ -1973,7 +2038,7 @@ local function accumPulseWaveSamples(samples, n, w, D, ramp, bf, outPm, outEnv)
     local hasRamp = ramp > 0.0
     local rampEnd = startC + ramp
 
-    for i = 1, n do
+    for i = iLo, iHi do
         local s = samples[i]
         local sv = s.s
         if sv >= -bf then
@@ -2011,9 +2076,9 @@ local function accumPulseWaveSamples(samples, n, w, D, ramp, bf, outPm, outEnv)
     end
 end
 
-local function evalLayerPulsePass(samples, n, outPm, outEnv)
+local function evalLayerPulsePass(samples, iLo, iHi, outPm, outEnv)
     local mc = maskCtx
-    for i = 1, n do
+    for i = iLo, iHi do
         outPm[i] = 0.0
         outEnv[i] = 0.0
     end
@@ -2025,12 +2090,12 @@ local function evalLayerPulsePass(samples, n, outPm, outEnv)
         local ramp = mc.pRamp
         local bf = mc.pBackFade or 0.5
         for w = 1, nw do
-            accumPulseWaveSamples(samples, n, w, D, ramp, bf, outPm, outEnv)
+            accumPulseWaveSamples(samples, iLo, iHi, w, D, ramp, bf, outPm, outEnv)
         end
         return true
     elseif mc.pulseFn then
         local fn = mc.pulseFn
-        for i = 1, n do
+        for i = iLo, iHi do
             local p = fn(samples[i])
             outPm[i] = p
             outEnv[i] = p
@@ -2040,19 +2105,19 @@ local function evalLayerPulsePass(samples, n, outPm, outEnv)
     return false
 end
 
-local function evalLayerMaskSamples(samples, n, outSmRaw, outA, outPb)
-    evalLayerSteadyPass(samples, n, outSmRaw)
+local function evalLayerMaskSamples(samples, iLo, iHi, outSmRaw, outA, outPb)
+    evalLayerSteadyPass(samples, iLo, iHi, outSmRaw)
     local mc = maskCtx
     local tmpPm = mc.tmpPm
     local tmpEnv = mc.tmpEnv
-    local hasP = evalLayerPulsePass(samples, n, tmpPm, tmpEnv)
+    local hasP = evalLayerPulsePass(samples, iLo, iHi, tmpPm, tmpEnv)
     local sdhArr = mc.sdh
     local applyNear = mc.hasWorldPulse and mc.hasNear and mc.needSdh
     local nearLo, nearHi = mc.nearLo, mc.nearHi
     local masterOp = mc.masterOp
     local anyVis = false
     if hasP then
-        for i = 1, n do
+        for i = iLo, iHi do
             local sm = outSmRaw[i]
             if applyNear and sm > 0.0 then
                 sm = sm * smoothstep(nearLo, nearHi, sdhArr[i])
@@ -2063,7 +2128,7 @@ local function evalLayerMaskSamples(samples, n, outSmRaw, outA, outPb)
             if a > 0.0 then anyVis = true end
         end
     else
-        for i = 1, n do
+        for i = iLo, iHi do
             local sm = outSmRaw[i]
             if applyNear and sm > 0.0 then
                 sm = sm * smoothstep(nearLo, nearHi, sdhArr[i])
@@ -2081,9 +2146,9 @@ local function evalLayerMaskSamples(samples, n, outSmRaw, outA, outPb)
     return anyVis
 end
 
-local function copyCenterMaskToShell(n)
+local function copyCenterMaskToShell(iLo, iHi)
     local anyShell = false
-    for i = 1, n do
+    for i = iLo, iHi do
         local a = sCoreA[i]
         sShellSmRaw[i] = sCoreSmRaw[i]
         sShellA[i] = a
@@ -2093,9 +2158,9 @@ local function copyCenterMaskToShell(n)
     return anyShell
 end
 
-local function buildRibbonSides(samples, n, occEdges, sRibR, pRibR)
+local function buildRibbonSides(samples, n, iLo, iHi, occEdges, sRibR, pRibR)
     local radSpan = pRibR - sRibR
-    for i = 1, n do
+    for i = iLo, iHi do
         local ra = sRibA[i]
         local onOccEdge = occEdges ~= nil and (occEdges[i] ~= nil or occEdges[i - 1] ~= nil)
         if ra > 0.0 or onOccEdge then
@@ -2113,6 +2178,68 @@ local function buildRibbonSides(samples, n, occEdges, sRibR, pRibR)
             sRx[i] = nil
         end
     end
+end
+
+-- Narrows [1..n] to the smallest monotonic sample span overlapping active steady/pulse descriptors
+-- (padded by 2 samples on each end so fade transitions and ribbon boundaries stay exact).
+local function computeActiveSampleWindow(samples, n, anySteady, anyPulse, steadyKind, steadyMaskFn, pulseKind, pBackFade, stBackFade, stEndCap, maxStH)
+    if n < 8 or samples[1].s > samples[n].s then
+        return 1, n
+    end
+    if anySteady and steadyKind ~= "steady_layers" and steadyKind ~= "turn" then
+        return 1, n
+    end
+    if anyPulse and pulseKind ~= "pulse_layers" then
+        return 1, n
+    end
+
+    local minS, maxS = 1e9, -1e9
+    if anySteady then
+        if steadyKind == "steady_layers" then
+            if -stBackFade < minS then minS = -stBackFade end
+            local hi = math_min(maxStH, stEndCap)
+            if hi > maxS then maxS = hi end
+        elseif steadyKind == "turn" then
+            if steadyMaskFn.sStart < minS then minS = steadyMaskFn.sStart end
+            if steadyMaskFn.sEnd > maxS then maxS = steadyMaskFn.sEnd end
+        end
+    end
+    if anyPulse and pwCount > 0 then
+        local hasArc = (samples[1].arc ~= nil)
+        local pArc = hasArc and (samples[1].arc - samples[1].s) or 0.0
+        for w = 1, pwCount do
+            local wMin, wMax
+            if pwWorld[w] and hasArc then
+                wMin = math_max(-pBackFade, math_min(pwStart[w], pwCallStart[w] - pBackFade) - pArc)
+                wMax = math_min(pwReach[w], pwFront[w] + pwLead[w]) - pArc
+            else
+                wMin = -pBackFade
+                wMax = math_min(pwReach[w], pwFront[w] + pwLead[w])
+            end
+            if wMin < minS then minS = wMin end
+            if wMax > maxS then maxS = wMax end
+        end
+    end
+    if minS > maxS or samples[n].s < minS or samples[1].s > maxS then
+        return 0, 0
+    end
+
+    -- Lower bound: first index with samples[i].s >= minS, padded -2.
+    local lo, hi = 1, n
+    while lo < hi do
+        local mid = math_floor((lo + hi) * 0.5)
+        if samples[mid].s < minS then lo = mid + 1 else hi = mid end
+    end
+    local iLo = math_max(1, lo - 2)
+
+    -- Upper bound: last index with samples[i].s <= maxS, padded +2.
+    lo, hi = iLo, n
+    while lo < hi do
+        local mid = math_floor((lo + hi + 1) * 0.5)
+        if samples[mid].s > maxS then hi = mid - 1 else lo = mid end
+    end
+    local iHi = math_min(n, lo + 2)
+    return iLo, iHi
 end
 
 -- Draws Core (center line), Shell (concentric glow strips), and Ribbon (twin outer rails),
@@ -2314,7 +2441,19 @@ function Render.drawSplineBeam(list, view, samples, opts)
     mc.pBackFade = pBackFade
     mc.hasWorldPulse = hasWorldPulse
 
-    fillSampleBase(samples, n)
+    local iLo, iHi = computeActiveSampleWindow(
+        samples, n,
+        wantCoreSteady or wantShellSteady or wantRibbonSteady,
+        wantCorePulse or wantShellPulse or wantRibbonPulse,
+        steadyKind, steadyMaskFn, pulseKind, pBackFade, stBackFade, stEndCap,
+        math_max(wantCoreSteady and stCoreH or 0.0, math_max(wantShellSteady and stShellH or 0.0, wantRibbonSteady and stRibH or 0.0))
+    )
+    if iLo <= 0 or iHi <= iLo then
+        if dev then dev.scopeEnd(dev.SLOT.beam_mask) end
+        return
+    end
+
+    fillSampleBase(samples, iLo, iHi)
 
     if wantCore then
         mc.wantSteady = wantCoreSteady
@@ -2328,12 +2467,12 @@ function Render.drawSplineBeam(list, view, samples, opts)
         mc.pD = pDCore
         mc.pRamp = pRampCore
         mc.pulseFn = corePulseFn
-        anyCore = evalLayerMaskSamples(samples, n, sCoreSmRaw, sCoreA, sCorePb)
+        anyCore = evalLayerMaskSamples(samples, iLo, iHi, sCoreSmRaw, sCoreA, sCorePb)
     end
 
     if wantShell then
         if sameCenterMask then
-            anyShell = copyCenterMaskToShell(n)
+            anyShell = copyCenterMaskToShell(iLo, iHi)
         else
             mc.wantSteady = wantShellSteady
             mc.wantPulse = wantShellPulse
@@ -2346,7 +2485,7 @@ function Render.drawSplineBeam(list, view, samples, opts)
             mc.pD = pDShell
             mc.pRamp = pRampShell
             mc.pulseFn = shellPulseFn
-            anyShell = evalLayerMaskSamples(samples, n, sShellSmRaw, sShellA, sShellPb)
+            anyShell = evalLayerMaskSamples(samples, iLo, iHi, sShellSmRaw, sShellA, sShellPb)
         end
     end
 
@@ -2362,8 +2501,8 @@ function Render.drawSplineBeam(list, view, samples, opts)
         mc.pD = pDRib
         mc.pRamp = pRampRib
         mc.pulseFn = ribPulseFn
-        anyRib = evalLayerMaskSamples(samples, n, sRibSmRaw, sRibA, sRibPb)
-        buildRibbonSides(samples, n, occEdges, sRibR, pRibR)
+        anyRib = evalLayerMaskSamples(samples, iLo, iHi, sRibSmRaw, sRibA, sRibPb)
+        buildRibbonSides(samples, n, iLo, iHi, occEdges, sRibR, pRibR)
     end
 
     if dev then dev.scopeEnd(dev.SLOT.beam_mask) end
@@ -2372,10 +2511,10 @@ function Render.drawSplineBeam(list, view, samples, opts)
     -- Populate 1-sample boundary ribbon coordinates around every fade-in/out edge so
     -- segments transitioning 0 -> visible never drop and pop at spline vertex spacing.
     if anyRib then
-        for i = 1, n do
+        for i = iLo, iHi do
             if sLx[i] == nil then
-                local prevVis = (i > 1 and sRibA[i - 1] > 0.008)
-                local nextVis = (i < n and sRibA[i + 1] > 0.008)
+                local prevVis = (i > iLo and sRibA[i - 1] > 0.008)
+                local nextVis = (i < iHi and sRibA[i + 1] > 0.008)
                 if prevVis or nextVis then
                     local s = samples[i]
                     local rx, ry = sideVector(samples, n, i)
@@ -2424,7 +2563,7 @@ function Render.drawSplineBeam(list, view, samples, opts)
             nsWantPulse = wantShellPulse
         end
         if dev then dev.scopeBegin(dev.SLOT.beam_proj) end
-        local rc = projectLayerRuns(view, sCx, sCy, sCz, sShellA, sShellPb, hardOcc, occEdges, ghostMult, samples, n, refX, refY)
+        local rc = projectLayerRuns(view, sCx, sCy, sCz, sShellA, sShellPb, hardOcc, occEdges, ghostMult, samples, iLo, iHi, refX, refY)
         if dev then dev.scopeEnd(dev.SLOT.beam_proj) end
         if rc > 0 then
             if dev then dev.scopeBegin(dev.SLOT.beam_dense) end
@@ -2455,7 +2594,7 @@ function Render.drawSplineBeam(list, view, samples, opts)
                 nsWantPulse = wantCorePulse
             end
             if dev then dev.scopeBegin(dev.SLOT.beam_proj) end
-            local rc = projectLayerRuns(view, sCx, sCy, sCz, sCoreA, sCorePb, hardOcc, occEdges, ghostMult, samples, n, refX, refY)
+            local rc = projectLayerRuns(view, sCx, sCy, sCz, sCoreA, sCorePb, hardOcc, occEdges, ghostMult, samples, iLo, iHi, refX, refY)
             if dev then dev.scopeEnd(dev.SLOT.beam_proj) end
             if rc > 0 then
                 if dev then dev.scopeBegin(dev.SLOT.beam_dense) end
@@ -2493,9 +2632,9 @@ function Render.drawSplineBeam(list, view, samples, opts)
         if dev then dev.scopeBegin(dev.SLOT.beam_proj) end
         local rcL = morphRib
             and projectMorphingRibbonRuns(view, -1.0, sLx, sLy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult,
-                samples, n, refX, refY, zOffset, sRibR, pRibR, pDRib, pRampRib,
+                samples, iLo, iHi, refX, refY, zOffset, sRibR, pRibR, pDRib, pRampRib,
                 hasWorldPulse, hasRibNear, ribNearLo, ribNearHi, masterOp, isDriving, pBackFade)
-            or projectLayerRuns(view, sLx, sLy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult, samples, n, refX, refY)
+            or projectLayerRuns(view, sLx, sLy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult, samples, iLo, iHi, refX, refY)
         if dev then dev.scopeEnd(dev.SLOT.beam_proj) end
         if rcL > 0 then
             if dev then dev.scopeBegin(dev.SLOT.beam_dense) end
@@ -2510,9 +2649,9 @@ function Render.drawSplineBeam(list, view, samples, opts)
         if dev then dev.scopeBegin(dev.SLOT.beam_proj) end
         local rcR = morphRib
             and projectMorphingRibbonRuns(view, 1.0, sRx, sRy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult,
-                samples, n, refX, refY, zOffset, sRibR, pRibR, pDRib, pRampRib,
+                samples, iLo, iHi, refX, refY, zOffset, sRibR, pRibR, pDRib, pRampRib,
                 hasWorldPulse, hasRibNear, ribNearLo, ribNearHi, masterOp, isDriving, pBackFade)
-            or projectLayerRuns(view, sRx, sRy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult, samples, n, refX, refY)
+            or projectLayerRuns(view, sRx, sRy, sCz, sRibA, sRibPb, hardOcc, occEdges, ghostMult, samples, iLo, iHi, refX, refY)
         if dev then dev.scopeEnd(dev.SLOT.beam_proj) end
         if rcR > 0 then
             if dev then dev.scopeBegin(dev.SLOT.beam_dense) end
