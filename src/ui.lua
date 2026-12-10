@@ -2225,6 +2225,16 @@ function UI.draw(ctx)
         if ctx.lastError then
             ImGui.TextColored(1.0, 0.35, 0.35, 1.0, "Error: " .. tostring(ctx.lastError))
         end
+        if ctx.bridgeWarning then
+            local warnText = "Warning: " .. tostring(ctx.bridgeWarning)
+            if ImGui.TextWrapped then
+                ImGui.PushStyleColor(ImGuiCol.Text, 1.0, 0.80, 0.25, 1.0)
+                ImGui.TextWrapped(warnText)
+                ImGui.PopStyleColor()
+            else
+                ImGui.TextColored(1.0, 0.80, 0.25, 1.0, warnText)
+            end
+        end
 
         if showTelemetry then
             ImGui.Separator()

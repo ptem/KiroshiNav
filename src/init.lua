@@ -2626,6 +2626,7 @@ local function runDrawBody()
         uiDrawCtx.currentRoute = currentRoute
         uiDrawCtx.routeRebuilds = routeRebuilds
         uiDrawCtx.lastError = lastError
+        uiDrawCtx.bridgeWarning = Route.getBridgeWarning()
         uiDrawCtx.runtimeSec = runtimeSec
         uiDrawCtx.configPath = CONFIG_PATH
         uiDrawCtx.profilesPath = PROFILES_PATH

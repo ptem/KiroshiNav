@@ -92,11 +92,37 @@ local mockQuestMappin = {
     pos = { x = 0.0, y = 235.0, z = 0.0 },
 }
 
+local function mockBridgeInfo(pin)
+    if not pin then
+        return { hasPin = false }
+    end
+    local v = pin.GetVariant and pin:GetVariant() or nil
+    local ws = nil
+    if v and MappinUtils and MappinUtils.GetMappinsGroup then
+        local g = MappinUtils.GetMappinsGroup(v)
+        if g and g.WidgetState then ws = g:WidgetState() end
+    end
+    local p = pin.GetWorldPosition and pin:GetWorldPosition() or nil
+    return {
+        hasPin = true,
+        variant = v,
+        widgetState = ws,
+        posX = p and p.x or nil,
+        posY = p and p.y or nil,
+        posZ = p and p.z or nil,
+    }
+end
+
 local mockMMCC = {
     questPoints = nil,
     poiPoints = nil,
     GetQuestMappin = function() return mockQuestMappin end,
     GetPOIMappin = function() return nil end,
+    KiroshiNav_HasQuestMappin = function(self) return self:GetQuestMappin() ~= nil end,
+    KiroshiNav_HasPOIMappin = function(self) return self:GetPOIMappin() ~= nil end,
+    KiroshiNav_GetMappinInfo = function(self, isPoi)
+        return mockBridgeInfo(isPoi and self:GetPOIMappin() or self:GetQuestMappin())
+    end,
 }
 
 local mockIWN = {
@@ -3397,6 +3423,12 @@ do
                 return function() return proxyPin end
             elseif k == "GetPOIMappin" then
                 return function() return nil end
+            elseif k == "KiroshiNav_HasQuestMappin" then
+                return function() return true end
+            elseif k == "KiroshiNav_HasPOIMappin" then
+                return function() return false end
+            elseif k == "KiroshiNav_GetMappinInfo" then
+                return function(_, isPoi) return mockBridgeInfo(isPoi and nil or proxyPin) end
             end
             return nil
         end,
@@ -3513,6 +3545,121 @@ do
     _G.ImGui = origImGui24
     print(string.format("[PASS] Adaptive raw GPS throttling (cruise=%d/6 ticks) & 2-quad chevron default (quad2=%d vs solid=%d fill ops)",
         cruiseReads, nChev24 * 3, solidFillOps))
+end
+
+-- 25. Redscript value-struct bridge: zero strong GetQuestMappin/GetPOIMappin calls + missing-bridge fallback warning.
+do
+    local origIwnInst = InWorldNavigation.GetInstance
+    Route.resetBridgeState()
+
+    local strongQuestCalls, strongPoiCalls, infoCalls = 0, 0, 0
+    local activeQuest = {
+        hasPin = true,
+        variant = "gamedataMappinVariant : GangWatchVariant (34)",
+        widgetState = "Gigs",
+        posX = 0.0, posY = 180.0, posZ = 2.0,
+    }
+    local activePoi = {
+        hasPin = true,
+        variant = "gamedataMappinVariant : CustomPositionVariant (16)",
+        widgetState = "None",
+        posX = 40.0, posY = 220.0, posZ = 0.0,
+    }
+    local hasQ, hasP = true, false
+    local qPts25 = makeLine(0.0, { 0, 60, 120, 180 })
+    local pPts25 = makeLine(40.0, { 0, 70, 140, 220 })
+
+    local bridgeMMCC = {
+        questPoints = qPts25,
+        poiPoints = pPts25,
+        GetQuestMappin = function()
+            strongQuestCalls = strongQuestCalls + 1
+            return mockQuestMappin
+        end,
+        GetPOIMappin = function()
+            strongPoiCalls = strongPoiCalls + 1
+            return mockQuestMappin
+        end,
+        KiroshiNav_HasQuestMappin = function() return hasQ end,
+        KiroshiNav_HasPOIMappin = function() return hasP end,
+        KiroshiNav_GetMappinInfo = function(_, isPoi)
+            infoCalls = infoCalls + 1
+            if isPoi then
+                return hasP and activePoi or { hasPin = false }
+            end
+            return hasQ and activeQuest or { hasPin = false }
+        end,
+    }
+    InWorldNavigation.GetInstance = function()
+        return { mmcc = bridgeMMCC, questState = "Quest", poiState = "Gigs" }
+    end
+
+    -- 25a: Quest read via bridge classifies NCPD correctly and never touches strong getters.
+    local cfg25 = Config.deepCopy(Config.DEFAULTS)
+    local rawQ, errQ = Route.readRaw(cfg25)
+    assert(rawQ and not errQ, "bridge readRaw failed: " .. tostring(errQ))
+    assert(Route.isBridgeActive() == true and Route.getBridgeWarning() == nil,
+        "bridge must report active with nil warning")
+    assert(rawQ.kind == "quest" and rawQ.state == "ncpd",
+        string.format("expected quest/ncpd via bridge, got %s/%s", tostring(rawQ.kind), tostring(rawQ.state)))
+    assert(rawQ.mappinPos and math.abs(rawQ.mappinPos.y - 180.0) < 0.01 and math.abs(rawQ.mappinPos.z - 2.0) < 0.01,
+        "bridge mappinPos mismatch")
+    assert(strongQuestCalls == 0 and strongPoiCalls == 0,
+        string.format("strong getters must never be called when bridge exists (q=%d p=%d)", strongQuestCalls, strongPoiCalls))
+    assert(infoCalls == 1, "expected exactly 1 KiroshiNav_GetMappinInfo call, got " .. tostring(infoCalls))
+
+    -- 25b: POI prioritization via bridge classifies custom waypoint without strong getters.
+    hasP = true
+    cfg25.prioritizePoi = true
+    local rawP, errP = Route.readRaw(cfg25)
+    assert(rawP and not errP and rawP.kind == "poi" and rawP.state == "waypoint",
+        string.format("expected poi/waypoint via bridge, got %s/%s", tostring(rawP and rawP.kind), tostring(rawP and rawP.state)))
+    assert(rawP.mappinPos and math.abs(rawP.mappinPos.x - 40.0) < 0.01 and math.abs(rawP.mappinPos.y - 220.0) < 0.01,
+        "bridge POI mappinPos mismatch")
+    assert(strongQuestCalls == 0 and strongPoiCalls == 0,
+        "strong getters must remain 0 on POI bridge read")
+
+    -- 25c: Street Race Track Mode detour check uses KiroshiNav_HasQuestMappin (0 strong calls).
+    local raceSyncCtx = { active = true, dt = 0.15, maxCheckpoints = 10, speed = 20.0 }
+    Route.sync(cfg25, { x = 0.0, y = 5.0, z = 0.0 }, true, nil, { x = 0.0, y = 1.0 }, nil, raceSyncCtx)
+    assert(strongQuestCalls == 0 and strongPoiCalls == 0,
+        string.format("race track quest check must use bridge, got strong q=%d p=%d", strongQuestCalls, strongPoiCalls))
+
+    -- 25d: Missing Redscript bridge degrades cleanly to legacy getters and sets a 7-bit ASCII warning.
+    local legacyMMCC = {
+        questPoints = qPts25,
+        poiPoints = nil,
+        GetQuestMappin = function()
+            strongQuestCalls = strongQuestCalls + 1
+            return mockQuestMappin
+        end,
+        GetPOIMappin = function()
+            strongPoiCalls = strongPoiCalls + 1
+            return nil
+        end,
+    }
+    InWorldNavigation.GetInstance = function()
+        return { mmcc = legacyMMCC, questState = "Quest", poiState = "Gigs" }
+    end
+    local rawLegacy, errLegacy = Route.readRaw(cfg25)
+    assert(rawLegacy and not errLegacy, "legacy fallback must still return a route without error")
+    assert(Route.isBridgeActive() == false, "missing bridge must report inactive")
+    local warnMsg = Route.getBridgeWarning()
+    assert(type(warnMsg) == "string" and #warnMsg > 20 and not warnMsg:find("[\128-\255]"),
+        "missing bridge warning must be a non-empty 7-bit ASCII string")
+    assert(strongQuestCalls > 0, "legacy fallback must call GetQuestMappin when bridge is absent")
+
+    -- Restoring the bridge clears the warning state.
+    InWorldNavigation.GetInstance = function()
+        return { mmcc = bridgeMMCC, questState = "Quest", poiState = "Gigs" }
+    end
+    Route.readRaw(cfg25)
+    assert(Route.isBridgeActive() == true and Route.getBridgeWarning() == nil,
+        "restoring bridge must clear bridgeWarning")
+
+    InWorldNavigation.GetInstance = origIwnInst
+    Route.resetBridgeState()
+    print("[PASS] Redscript value-struct bridge (0 strong-handle calls) & missing-bridge warning fallback")
 end
 
 print("\nAll route sync, geometry, ground snap, and mount transition checks passed")

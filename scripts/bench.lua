@@ -67,6 +67,20 @@ _G.InWorldNavigation = {
                 questPoints = {},
                 GetPOIMappin = function() return mockMappin end,
                 GetQuestMappin = function() return nil end,
+                KiroshiNav_HasPOIMappin = function() return true end,
+                KiroshiNav_HasQuestMappin = function() return false end,
+                KiroshiNav_GetMappinInfo = function(_, isPoi)
+                    if not isPoi then return { hasPin = false } end
+                    local last = rawRoutePts[#rawRoutePts]
+                    return {
+                        hasPin = true,
+                        variant = "CustomPositionVariant",
+                        widgetState = "None",
+                        posX = last and last.x or 0,
+                        posY = last and last.y or 0,
+                        posZ = last and last.z or 0,
+                    }
+                end,
             },
         }
     end,

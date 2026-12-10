@@ -659,9 +659,32 @@ local mockMappin = {
     end,
 }
 
+local mockBridgePoiInfo = {
+    hasPin = true,
+    variant = "CustomPositionVariant",
+    widgetState = "None",
+    posX = 0, posY = 100, posZ = 0,
+}
+local mockBridgeEmptyInfo = { hasPin = false }
+
 local mmccProxy = setmetatable({
     GetPOIMappin = function() M.sol_total = M.sol_total + 1; return sim.hasRoute and mockMappin or nil end,
     GetQuestMappin = function() M.sol_total = M.sol_total + 1; return nil end,
+    KiroshiNav_HasPOIMappin = function() M.sol_total = M.sol_total + 1; return sim.hasRoute == true end,
+    KiroshiNav_HasQuestMappin = function() M.sol_total = M.sol_total + 1; return false end,
+    KiroshiNav_GetMappinInfo = function(_, isPoi)
+        M.sol_total = M.sol_total + 1
+        if isPoi and sim.hasRoute then
+            local last = sim.rawPts[#sim.rawPts]
+            if last then
+                mockBridgePoiInfo.posX, mockBridgePoiInfo.posY, mockBridgePoiInfo.posZ = last.x, last.y, last.z
+            else
+                mockBridgePoiInfo.posX, mockBridgePoiInfo.posY, mockBridgePoiInfo.posZ = 0, 100, 0
+            end
+            return mockBridgePoiInfo
+        end
+        return mockBridgeEmptyInfo
+    end,
 }, {
     __index = function(_, k)
         if k == "poiPoints" then
