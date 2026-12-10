@@ -89,14 +89,14 @@ else
     echo "  OK: zero shell/FFI/network/loadlib calls in packaged Lua"
 fi
 
-# Non-ASCII check on packaged Lua
-NON_ASCII="$(find "${TMP_DIR}" -type f -name '*.lua' -exec grep -Pn '[^\x00-\x7F]' {} + 2>/dev/null || true)"
+# Non-ASCII check on packaged Lua and Redscript files
+NON_ASCII="$(find "${TMP_DIR}" -type f \( -name '*.lua' -o -name '*.reds' \) -exec grep -Pn '[^\x00-\x7F]' {} + 2>/dev/null || true)"
 if [[ -n "${NON_ASCII}" ]]; then
-    echo "  FAIL: non-7-bit-ASCII character(s) found in packaged Lua:"
+    echo "  FAIL: non-7-bit-ASCII character(s) found in packaged Lua/Redscript:"
     printf '%s\n' "${NON_ASCII}" | sed "s|${TMP_DIR}/||g; s/^/    /"
     FAIL=1
 else
-    echo "  OK: all packaged Lua files are 7-bit ASCII"
+    echo "  OK: all packaged Lua and Redscript files are 7-bit ASCII"
 fi
 
 # PE inspection if any DLL is intentionally packaged

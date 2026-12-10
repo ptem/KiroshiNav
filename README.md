@@ -17,7 +17,9 @@ In-world Kiroshi Optics AR navigation and 3D spatial AudioXL audio cues for Cybe
 
 ## Requirements
 
-- **Required:** [Cyber Engine Tweaks (CET)](https://github.com/maximegmd/CyberEngineTweaks)
+- **Required:**
+  - [Cyber Engine Tweaks (CET)](https://github.com/maximegmd/CyberEngineTweaks)
+  - [In-World Navigation](https://github.com/jackhumbert/in_world_navigation) 0.2.4+ (requires [RED4ext](https://github.com/WopsS/RED4ext) and [redscript](https://github.com/jac3km4/redscript))
 - **Optional:**
   - [Native Settings UI](https://www.nexusmods.com/cyberpunk2077/mods/3518) — native pause-menu settings (`Mods -> KiroshiNav`) with full controller navigation
   - [Codeware](https://github.com/psiberx/cp2077-codeware) — controller/keyboard bindings inside Native Settings UI (`Tap`, `Hold`, `Modifier + Button`, analog triggers) and hiding vanilla street-race chevrons
@@ -25,9 +27,10 @@ In-world Kiroshi Optics AR navigation and 3D spatial AudioXL audio cues for Cybe
 
 ## Manual Install
 
-Copy the two asset directories into your Cyberpunk 2077 game folder:
+Copy the three asset directories into your Cyberpunk 2077 game folder (a full game restart is required for the Redscript bridge to compile):
 
 - `src/*` -> `Cyberpunk 2077/bin/x64/plugins/cyber_engine_tweaks/mods/KiroshiNav/`
+- `r6/scripts/KiroshiNav/*` -> `Cyberpunk 2077/r6/scripts/KiroshiNav/`
 - `audioxl/*` -> `Cyberpunk 2077/red4ext/plugins/AudioXL/sounds/KiroshiNav/`
 
 `config.json` and `profiles.json` are generated at runtime from `Config.DEFAULTS` in `src/config.lua` and `src/profiles.lua`.
@@ -49,10 +52,11 @@ end
 ## Repository Layout
 
 ```text
-src/        CET Lua mod modules (deployed to bin/x64/plugins/cyber_engine_tweaks/mods/KiroshiNav/)
-audioxl/    AudioXL sound manifest and oscillator WAV (deployed to red4ext/plugins/AudioXL/sounds/KiroshiNav/)
-tests/      LuaJIT 2.1 verification suites (profiles/audio/UI, route/geometry/occlusion, Native Settings & input)
-scripts/    Local test, deploy, and release packaging scripts
+src/                     CET Lua mod modules (deployed to bin/x64/plugins/cyber_engine_tweaks/mods/KiroshiNav/)
+r6/scripts/KiroshiNav/   Redscript mappin bridge (deployed to r6/scripts/KiroshiNav/)
+audioxl/                 AudioXL sound manifest and oscillator WAV (deployed to red4ext/plugins/AudioXL/sounds/KiroshiNav/)
+tests/                   LuaJIT 2.1 verification suites (profiles/audio/UI, route/geometry/occlusion, Native Settings & input)
+scripts/                 Local test, deploy, and release packaging scripts
 ```
 
 ## Development & Tests

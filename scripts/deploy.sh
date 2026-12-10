@@ -4,6 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CYBERPUNK_DIR="${CYBERPUNK_DIR:-/mnt/b/SteamLibrary/steamapps/common/Cyberpunk 2077}"
 MOD_DIR="${CYBERPUNK_DIR}/bin/x64/plugins/cyber_engine_tweaks/mods/KiroshiNav"
+REDS_DIR="${CYBERPUNK_DIR}/r6/scripts/KiroshiNav"
 AXL_DIR="${CYBERPUNK_DIR}/red4ext/plugins/AudioXL/sounds/KiroshiNav"
 DEV_DLL_DIR="${CYBERPUNK_DIR}/red4ext/plugins/KiroshiNavProf"
 
@@ -20,8 +21,8 @@ for arg in "$@"; do
         --clean-dev)  CLEAN_DEV=1 ;;
         -h|--help)
             echo "usage: $0 [--no-test] [--with-audio] [--dev] [--clean-dev]"
-            echo "  Copies src/*.lua into the live CET KiroshiNav mod directory without touching"
-            echo "  runtime files (config.json, profiles.json, db.sqlite3, logs, CSV traces)."
+            echo "  Copies src/*.lua and r6/scripts/KiroshiNav/*.reds into the live Cyberpunk 2077"
+            echo "  directories without touching runtime files (config.json, profiles.json, db.sqlite3, logs, CSV traces)."
             echo "  --dev       Also deploy local-only dev/ profiler, DebugDraw inspector, and KNProf.dll."
             echo "  --clean-dev Remove local-only dev Lua files and KNProf.dll from the game directory."
             echo "  Override target root with CYBERPUNK_DIR=/path/to/Cyberpunk 2077."
@@ -59,6 +60,27 @@ if [[ "${changed}" -eq 0 ]]; then
 else
     echo "Synced ${changed} Lua file(s) to ${MOD_DIR}"
     echo "Hot-reload in-game via CET overlay -> Reload All Mods."
+fi
+
+if [[ -d "${REPO_ROOT}/r6/scripts/KiroshiNav" ]]; then
+    mkdir -p "${REDS_DIR}"
+    reds_changed=0
+    for src in "${REPO_ROOT}"/r6/scripts/KiroshiNav/*.reds; do
+        [[ -e "${src}" ]] || continue
+        base="$(basename "${src}")"
+        dst="${REDS_DIR}/${base}"
+        if [[ ! -f "${dst}" ]] || ! cmp -s "${src}" "${dst}"; then
+            cp -f "${src}" "${dst}"
+            echo "  updated redscript: ${base}"
+            reds_changed=$((reds_changed + 1))
+        fi
+    done
+    if [[ "${reds_changed}" -eq 0 ]]; then
+        echo "Redscript bridge already up to date in ${REDS_DIR}"
+    else
+        echo "Synced ${reds_changed} Redscript file(s) to ${REDS_DIR}"
+        echo "Note: Redscript bridge changes require a full Cyberpunk 2077 restart."
+    fi
 fi
 
 if [[ "${SYNC_AUDIO}" -eq 1 ]]; then

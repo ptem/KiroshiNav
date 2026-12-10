@@ -49,10 +49,12 @@ STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
 
 MOD_STAGE="${STAGE_DIR}/bin/x64/plugins/cyber_engine_tweaks/mods/KiroshiNav"
+REDS_STAGE="${STAGE_DIR}/r6/scripts/KiroshiNav"
 AXL_STAGE="${STAGE_DIR}/red4ext/plugins/AudioXL/sounds/KiroshiNav"
-mkdir -p "${MOD_STAGE}" "${AXL_STAGE}" "${DIST_DIR}"
+mkdir -p "${MOD_STAGE}" "${REDS_STAGE}" "${AXL_STAGE}" "${DIST_DIR}"
 
 cp "${REPO_ROOT}"/src/*.lua "${MOD_STAGE}/"
+cp "${REPO_ROOT}"/r6/scripts/KiroshiNav/*.reds "${REDS_STAGE}/"
 cp "${REPO_ROOT}/audioxl/sounds.json" "${REPO_ROOT}/audioxl/chip_osc.wav" "${AXL_STAGE}/"
 
 # Guard: never ship local-only dev profiling/debug modules in release archives.
@@ -64,7 +66,7 @@ for forbidden in kn_dev.lua kn_prof.lua kn_geom_debug.lua kn_repro.lua json_util
 done
 
 rm -f "${OUT_ZIP}"
-(cd "${STAGE_DIR}" && zip -r -9 -q "${OUT_ZIP}" bin red4ext)
+(cd "${STAGE_DIR}" && zip -r -9 -q "${OUT_ZIP}" bin red4ext r6)
 
 echo "Built ${OUT_ZIP}:"
 unzip -l "${OUT_ZIP}" 2>/dev/null || zipinfo "${OUT_ZIP}"
