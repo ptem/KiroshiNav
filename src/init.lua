@@ -1057,7 +1057,7 @@ local function checkPsmHardHide(psm, mounted)
 end
 
 local function checkOverlayHide()
-    if defs and defs.UI_QuickSlotsData then
+    if cfg.hideOnRadialWheel and defs and defs.UI_QuickSlotsData then
         local okRad, radOpen = pcall(callIsRadialWheelOpen)
         if not okRad then
             sysCache.bbQuickSlots = nil
@@ -1066,7 +1066,7 @@ local function checkOverlayHide()
             return "radial_wheel"
         end
     end
-    if defs and defs.UI_ComDevice then
+    if cfg.hideOnPhone and defs and defs.UI_ComDevice then
         if (runtimeSec - slowCtx.phoneAt) >= 0.06 or state.reason == "phone" then
             slowCtx.phoneAt = runtimeSec
             local okPh, phOpen = pcall(callIsPhoneOverlayOpen)
@@ -1081,6 +1081,8 @@ local function checkOverlayHide()
         if slowCtx.phoneOpen then
             return "phone"
         end
+    elseif slowCtx.phoneOpen then
+        slowCtx.phoneOpen = false
     end
     return nil
 end

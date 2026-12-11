@@ -54,6 +54,8 @@ local AUTOHIDE_DEFS = {
     { "hideInAutodrive",      "Hide in Autodrive",             "Hide navigation during Autodrive, Free Roam, or Delamain Taxi rides." },
     { "hideAsPassenger",      "Hide as Passenger",             "Hide navigation when riding as a passenger." },
     { "hideOnMetro",          "Hide on Metro",                 "Hide navigation on the NCART metro." },
+    { "hideOnPhone",          "Hide on Phone",                 "Hide navigation when the phone contacts or SMS overlay is open. Turn off for mods like Walk and Talk." },
+    { "hideOnRadialWheel",    "Hide on Radial Wheel",          "Hide navigation while the weapon/quickslot radial wheel is open." },
     { "hideWhenVehicleOff",   "(EVS) Hide When Vehicle Off",   "Hide driving navigation until vehicle power/ignition turns on (Enhanced Vehicle System)." },
     { "hideWithoutRadarLens", "(IC) Hide Without Radar Lens",  "Hide navigation when Immersive Cyberware is installed and the Kiroshi Radar lens is unequipped." },
 }

@@ -604,7 +604,7 @@ local function drawSetupTab(ctx, cfg, DEF)
 
     ImGui.Separator()
     if sectionHeader("Auto-Hide Contexts:", "setup_hide", cfg, DEF, {
-        "hideInCombat", "hideInAds", "hideInDialogue", "hideIndoors", "hideInAutodrive", "hideAsPassenger", "hideOnMetro", "hideWhenVehicleOff", "hideWithoutRadarLens"
+        "hideInCombat", "hideInAds", "hideInDialogue", "hideIndoors", "hideInAutodrive", "hideAsPassenger", "hideOnMetro", "hideOnPhone", "hideOnRadialWheel", "hideWhenVehicleOff", "hideWithoutRadarLens"
     }, "Reset all auto-hide checkboxes.") then changed = true end
 
     v, c = ImGui.Checkbox("Combat", cfg.hideInCombat); if c then cfg.hideInCombat = v; changed = true end
@@ -627,6 +627,12 @@ local function drawSetupTab(ctx, cfg, DEF)
     ImGui.SameLine()
     v, c = ImGui.Checkbox("Metro", cfg.hideOnMetro); if c then cfg.hideOnMetro = v; changed = true end
     tip("Hide navigation on the NCART metro.", DEF.hideOnMetro)
+
+    v, c = ImGui.Checkbox("Phone", cfg.hideOnPhone); if c then cfg.hideOnPhone = v; changed = true end
+    tip("Hide navigation when the phone contacts or SMS overlay is open. Turn off for mods like Walk and Talk.", DEF.hideOnPhone)
+    ImGui.SameLine()
+    v, c = ImGui.Checkbox("Radial Wheel", cfg.hideOnRadialWheel); if c then cfg.hideOnRadialWheel = v; changed = true end
+    tip("Hide navigation while the weapon/quickslot radial wheel is open.", DEF.hideOnRadialWheel)
 
     v, c = ImGui.Checkbox("(Enhanced Vehicle System) Vehicle Off", cfg.hideWhenVehicleOff)
     if c then cfg.hideWhenVehicleOff = v; changed = true end

@@ -770,11 +770,14 @@ do
         "mounted vehicle with EntityIDVehicleRemoteControlled set (quest) must stay visible")
     mockBlackboardState.remoteVehicleHash = 0
 
-    -- Smooth overlay hides: radial wheel (every frame) and phone contacts/SMS (throttled 0.06s).
+    -- Smooth overlay hides: radial wheel (every frame) and phone contacts/SMS (throttled 0.06s),
+    -- plus optional disable toggles (hideOnPhone, hideOnRadialWheel).
+    assert(Config.DEFAULTS.hideOnPhone == true, "hideOnPhone must default to true")
+    assert(Config.DEFAULTS.hideOnRadialWheel == true, "hideOnRadialWheel must default to true")
     local overlayCases = {
-        { field = "radialWheel", reason = "radial_wheel", dt = 0.016 },
-        { field = "contactsActive", reason = "phone", dt = 0.07 },
-        { field = "smsActive", reason = "phone", dt = 0.07 },
+        { field = "radialWheel", reason = "radial_wheel", dt = 0.016, cfgKey = "hideOnRadialWheel" },
+        { field = "contactsActive", reason = "phone", dt = 0.07, cfgKey = "hideOnPhone" },
+        { field = "smsActive", reason = "phone", dt = 0.07, cfgKey = "hideOnPhone" },
     }
     for _, oc in ipairs(overlayCases) do
         mockBlackboardState[oc.field] = true
@@ -782,7 +785,20 @@ do
         events.onDraw()
         assert(lastUIState.visible == false and lastUIState.reason == oc.reason and lastUIState.hardHide == false,
             "overlay hide failed for " .. oc.field .. " (reason=" .. tostring(lastUIState.reason) .. ")")
+        -- Disabling the toggle while the overlay is active must restore visibility immediately.
+        lastUICfg[oc.cfgKey] = false
+        events.onUpdate(0.016)
+        events.onDraw()
+        assert(lastUIState.visible == true and lastUIState.reason == "ok",
+            oc.cfgKey .. "=false must keep navigation visible for " .. oc.field
+                .. " (reason=" .. tostring(lastUIState.reason) .. ")")
         mockBlackboardState[oc.field] = false
+        lastUICfg[oc.cfgKey] = true
+        -- Re-enabling after overlay closes must not leave stale phoneOpen state behind.
+        events.onUpdate(0.016)
+        events.onDraw()
+        assert(lastUIState.visible == true and lastUIState.reason == "ok",
+            "re-enabling " .. oc.cfgKey .. " while overlay is closed must stay visible")
     end
 
     -- Patch 2.3 Autodrive Free Roam and Delamain Taxi under hideInAutodrive (throttled 0.10s).

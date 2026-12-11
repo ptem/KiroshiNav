@@ -377,15 +377,15 @@ do
     check(ns.subOrder[6] == "/kiroshinav/route", "sub 6 is route")
     check(ns.subOrder[7] == "/kiroshinav/tuning", "sub 7 is tuning")
 
-    -- Static layout counts (including per-section Reset button): 11 + 6 + 7 + 10 + 14 + 12 + 8 = 68 rows
+    -- Static layout counts (including per-section Reset button): 11 + 6 + 7 + 12 + 14 + 12 + 8 = 70 rows
     check(#ns.subs["/kiroshinav/general"].options == 11, "general has 11 options")
     check(#ns.subs["/kiroshinav/perf"].options == 6, "perf has 6 options")
     check(#ns.subs["/kiroshinav/controls"].options == 7, "controls has 7 options")
-    check(#ns.subs["/kiroshinav/autohide"].options == 10, "autohide has 10 options")
+    check(#ns.subs["/kiroshinav/autohide"].options == 12, "autohide has 12 options")
     check(#ns.subs["/kiroshinav/pulse"].options == 14, "pulse has 14 options")
     check(#ns.subs["/kiroshinav/route"].options == 12, "route has 12 options")
     check(#ns.subs["/kiroshinav/tuning"].options == 8, "tuning has 8 options")
-    check(ns.totalOptions() == 68, "static menu has 68 rows, got " .. tostring(ns.totalOptions()))
+    check(ns.totalOptions() == 70, "static menu has 70 rows, got " .. tostring(ns.totalOptions()))
 
     -- Custom profile appears in Driving Style selector
     local drvStyleOpt = ns.findOption("/kiroshinav/general", "Driving Style")
@@ -449,8 +449,14 @@ do
 
     -- Subcategory options mutate cfg and sync cleanly back from CET edits
     local hideCombat = ns.findOption("/kiroshinav/autohide", "Hide in Combat")
+    local hidePhone = ns.findOption("/kiroshinav/autohide", "Hide on Phone")
+    local hideRadial = ns.findOption("/kiroshinav/autohide", "Hide on Radial Wheel")
+    check(hidePhone ~= nil and hideRadial ~= nil, "phone and radial wheel autohide switches registered")
     ns.trigger(hideCombat, true)
+    ns.trigger(hidePhone, false)
+    ns.trigger(hideRadial, false)
     check(cfg.hideInCombat == true, "autohide switch mutates cfg")
+    check(cfg.hideOnPhone == false and cfg.hideOnRadialWheel == false, "phone and radial autohide switches mutate cfg")
 
     local tmrSwitch = ns.findOption("/kiroshinav/pulse", "Timer-Based Pulse")
     ns.trigger(tmrSwitch, true)
@@ -466,12 +472,14 @@ do
 
     -- External CET edits sync to all subcategories via syncFromConfig
     cfg.hideInCombat = false
+    cfg.hideOnPhone = true
+    cfg.hideOnRadialWheel = true
     cfg.pulse.intermittentEnabled = false
     cfg.raceMode = "track"
     cfg.followMinimapColor = true
     cfg.daylightBoost = 0.40
     NativeSettings.syncFromConfig(cfg, store)
-    check(hideCombat.value == false, "syncFromConfig updates autohide")
+    check(hideCombat.value == false and hidePhone.value == true and hideRadial.value == true, "syncFromConfig updates autohide")
     check(tmrSwitch.value == false, "syncFromConfig updates pulse")
     check(raceOpt.value == 1, "syncFromConfig updates route")
     check(colorOpt.value == true, "syncFromConfig updates tuning")
@@ -486,6 +494,8 @@ do
     cfg.opacity = 0.42
     cfg.occlusionMode = "off"
     cfg.hideInCombat = true
+    cfg.hideOnPhone = false
+    cfg.hideOnRadialWheel = false
     cfg.pulse.intermittentEnabled = true
     cfg.raceMode = "hide"
     cfg.uTurnLuminosity = 0.30
@@ -500,7 +510,9 @@ do
         "Reset Controller & Controls unbinds all inputs and syncs widgets")
 
     ns.findOption("/kiroshinav/autohide", "Reset Auto-Hide Contexts").cb()
-    check(cfg.hideInCombat == Config.DEFAULTS.hideInCombat and hideCombat.value == Config.DEFAULTS.hideInCombat,
+    check(cfg.hideInCombat == Config.DEFAULTS.hideInCombat and hideCombat.value == Config.DEFAULTS.hideInCombat
+        and cfg.hideOnPhone == Config.DEFAULTS.hideOnPhone and hidePhone.value == Config.DEFAULTS.hideOnPhone
+        and cfg.hideOnRadialWheel == Config.DEFAULTS.hideOnRadialWheel and hideRadial.value == Config.DEFAULTS.hideOnRadialWheel,
         "Reset Auto-Hide Contexts resets autohide")
 
     ns.findOption("/kiroshinav/pulse", "Reset Pulse Triggers").cb()
