@@ -396,11 +396,43 @@ void KNProf_SlotResetAll(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, vo
     }
 }
 
+RED4ext::CGlobalFunction* createGlobalFunction(const char* name, void* fn)
+{
+    RED4ext::Memory::RTTIFunctionAllocator allocator;
+    auto* memory = allocator.Alloc<RED4ext::CGlobalFunction>();
+    if (!memory)
+    {
+        return nullptr;
+    }
+
+    auto fullName = RED4ext::CNamePool::Add(name);
+    auto shortName = fullName;
+
+    // CP2077 2.51 dropped CGlobalFunction_ctor (0xFA6B24D0) from the address map.
+    // Construct via CBaseFunction_ctor (0xD6550B7D), CGlobalFunction vftable (0xD8D00C4E),
+    // and the global native handler table (count 0xF4D5130C, table 0x39532858).
+    using BaseCtor_t = RED4ext::CBaseFunction* (*)(RED4ext::CBaseFunction*, RED4ext::CName, RED4ext::CName, uint32_t);
+    static RED4ext::UniversalRelocFunc<BaseCtor_t> baseCtor(0xD6550B7Du);
+    static const uintptr_t vftable = RED4ext::UniversalRelocBase::Resolve(0xD8D00C4Eu);
+    static auto* handlerCount = reinterpret_cast<uint32_t*>(RED4ext::UniversalRelocBase::Resolve(0xF4D5130Cu));
+    static auto* handlerTable = reinterpret_cast<void**>(RED4ext::UniversalRelocBase::Resolve(0x39532858u));
+
+    baseCtor(memory, fullName, shortName, 0x3u);
+    *reinterpret_cast<uintptr_t*>(memory) = vftable;
+
+    const uint32_t idx = (*handlerCount) + 0xFFu;
+    (*handlerCount)++;
+    handlerTable[idx] = fn;
+    memory->regIndex = idx;
+
+    return memory;
+}
+
 template<typename RetPtr>
 void regZeroArg(RED4ext::CRTTISystem* rtti, const char* name, RED4ext::ScriptingFunction_t<RetPtr> fn,
                 const char* retType)
 {
-    auto* f = RED4ext::CGlobalFunction::Create(name, name, fn);
+    auto* f = createGlobalFunction(name, reinterpret_cast<void*>(fn));
     if (!f)
     {
         return;
@@ -420,7 +452,7 @@ template<typename RetPtr>
 void regSlotArg(RED4ext::CRTTISystem* rtti, const char* name, RED4ext::ScriptingFunction_t<RetPtr> fn,
                 const char* retType)
 {
-    auto* f = RED4ext::CGlobalFunction::Create(name, name, fn);
+    auto* f = createGlobalFunction(name, reinterpret_cast<void*>(fn));
     if (!f)
     {
         return;
@@ -507,8 +539,8 @@ RED4EXT_C_EXPORT void RED4EXT_CALL Query(RED4ext::v1::PluginInfo* aInfo)
 {
     aInfo->name = L"KiroshiNavProf";
     aInfo->author = L"KiroshiNav Local Dev";
-    aInfo->version = RED4EXT_V1_SEMVER(0, 1, 0);
-    aInfo->runtime = RED4EXT_V1_RUNTIME_VERSION_2_50;
+    aInfo->version = RED4EXT_V1_SEMVER(0, 1, 2);
+    aInfo->runtime = RED4EXT_V1_FILEVER(3, 0, 88, 65183); // CP2077 2.51
     aInfo->sdk = RED4EXT_V1_SDK_VERSION_CURRENT;
 }
 

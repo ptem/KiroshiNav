@@ -463,47 +463,45 @@ local function setJitAttach(want)
 end
 
 function M.probeEnvironment()
-    -- 1. Probe KNProf.dll native functions.
+    -- 1. Probe KNProf.dll native functions (pcall the index itself; CET throws on missing Game.* globals).
     if not native.probed then
         native.probed = true
-        if Game and Game.KNProf_Ping then
-            local ok, v = pcall(function() return Game.KNProf_Ping() end)
-            if ok and v == 1 then
-                native.available = true
-                local okF, f = pcall(function() return Game.KNProf_QpcFreq() end)
-                native.qpcFreqHz = (okF and type(f) == "number") and f or 0.0
+        local ok, v = pcall(function() return Game and Game.KNProf_Ping() end)
+        if ok and v == 1 then
+            native.available = true
+            local okF, f = pcall(function() return Game.KNProf_QpcFreq() end)
+            native.qpcFreqHz = (okF and type(f) == "number") and f or 0.0
 
-                -- Calibrate Sol2 -> RED4 RTTI bridge latency and GC bytes.
-                local nNoop = 2000
-                collectgarbage("collect")
-                local gc0 = collectgarbage("count")
-                local t0 = Game.KNProf_NowUs()
-                local c0 = Game.KNProf_Cycles()
-                for _ = 1, nNoop do
-                    Game.KNProf_Noop()
-                end
-                local t1 = Game.KNProf_NowUs()
-                local c1 = Game.KNProf_Cycles()
-                local gc1 = collectgarbage("count")
-                local dtUs = math.max(1.0, t1 - t0)
-                native.noopUs = dtUs / nNoop
-                native.noopGcB = math.max(0.0, (gc1 - gc0) * 1024.0 / nNoop)
-                if c1 > c0 and dtUs > 10.0 then
-                    native.cyclesPerUs = (c1 - c0) / dtUs
-                end
-
-                -- Calibrate ScopeBegin + ScopeEnd pair overhead.
-                local nPair = 500
-                Game.KNProf_SlotResetAll()
-                local st0 = Game.KNProf_NowUs()
-                for _ = 1, nPair do
-                    Game.KNProf_ScopeBegin(63)
-                    Game.KNProf_ScopeEnd(63)
-                end
-                local st1 = Game.KNProf_NowUs()
-                native.scopePairUs = math.max(0.0, (st1 - st0) / nPair)
-                Game.KNProf_SlotResetAll()
+            -- Calibrate Sol2 -> RED4 RTTI bridge latency and GC bytes.
+            local nNoop = 2000
+            collectgarbage("collect")
+            local gc0 = collectgarbage("count")
+            local t0 = Game.KNProf_NowUs()
+            local c0 = Game.KNProf_Cycles()
+            for _ = 1, nNoop do
+                Game.KNProf_Noop()
             end
+            local t1 = Game.KNProf_NowUs()
+            local c1 = Game.KNProf_Cycles()
+            local gc1 = collectgarbage("count")
+            local dtUs = math.max(1.0, t1 - t0)
+            native.noopUs = dtUs / nNoop
+            native.noopGcB = math.max(0.0, (gc1 - gc0) * 1024.0 / nNoop)
+            if c1 > c0 and dtUs > 10.0 then
+                native.cyclesPerUs = (c1 - c0) / dtUs
+            end
+
+            -- Calibrate ScopeBegin + ScopeEnd pair overhead.
+            local nPair = 500
+            Game.KNProf_SlotResetAll()
+            local st0 = Game.KNProf_NowUs()
+            for _ = 1, nPair do
+                Game.KNProf_ScopeBegin(63)
+                Game.KNProf_ScopeEnd(63)
+            end
+            local st1 = Game.KNProf_NowUs()
+            native.scopePairUs = math.max(0.0, (st1 - st0) / nPair)
+            Game.KNProf_SlotResetAll()
         end
     end
 
