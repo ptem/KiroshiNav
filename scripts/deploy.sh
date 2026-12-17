@@ -21,7 +21,7 @@ for arg in "$@"; do
         --clean-dev)  CLEAN_DEV=1 ;;
         -h|--help)
             echo "usage: $0 [--no-test] [--with-audio] [--dev] [--clean-dev]"
-            echo "  Copies src/*.lua and r6/scripts/KiroshiNav/*.reds into the live Cyberpunk 2077"
+            echo "  Copies src/*.lua into the live Cyberpunk 2077 CET mod directory without touching"
             echo "  directories without touching runtime files (config.json, profiles.json, db.sqlite3, logs, CSV traces)."
             echo "  --dev       Also deploy local-only dev/ profiler, DebugDraw inspector, and KNProf.dll."
             echo "  --clean-dev Remove local-only dev Lua files and KNProf.dll from the game directory."
@@ -62,25 +62,10 @@ else
     echo "Hot-reload in-game via CET overlay -> Reload All Mods."
 fi
 
-if [[ -d "${REPO_ROOT}/r6/scripts/KiroshiNav" ]]; then
-    mkdir -p "${REDS_DIR}"
-    reds_changed=0
-    for src in "${REPO_ROOT}"/r6/scripts/KiroshiNav/*.reds; do
-        [[ -e "${src}" ]] || continue
-        base="$(basename "${src}")"
-        dst="${REDS_DIR}/${base}"
-        if [[ ! -f "${dst}" ]] || ! cmp -s "${src}" "${dst}"; then
-            cp -f "${src}" "${dst}"
-            echo "  updated redscript: ${base}"
-            reds_changed=$((reds_changed + 1))
-        fi
-    done
-    if [[ "${reds_changed}" -eq 0 ]]; then
-        echo "Redscript bridge already up to date in ${REDS_DIR}"
-    else
-        echo "Synced ${reds_changed} Redscript file(s) to ${REDS_DIR}"
-        echo "Note: Redscript bridge changes require a full Cyberpunk 2077 restart."
-    fi
+if [[ -f "${REDS_DIR}/KiroshiNavBridge.reds" ]]; then
+    rm -f "${REDS_DIR}/KiroshiNavBridge.reds"
+    rmdir "${REDS_DIR}" 2>/dev/null || true
+    echo "  removed obsolete redscript: KiroshiNavBridge.reds (superseded by In-World Navigation 0.2.6+)"
 fi
 
 if [[ "${SYNC_AUDIO}" -eq 1 ]]; then

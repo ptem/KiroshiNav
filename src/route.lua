@@ -249,45 +249,39 @@ local function readFlightRoute(skipPointsRev)
     return nil, nil, nil, isFlying
 end
 
-local BRIDGE_WARNING_MSG = "Redscript bridge not loaded (r6/scripts/KiroshiNav/KiroshiNavBridge.reds). Restart Cyberpunk 2077 after updating and ensure In-World Navigation 0.2.4+ is installed."
-local bridgeMissing = false
-local bridgeWarnedLog = false
+local IWN_WARNING_MSG = "In-World Navigation 0.2.6+ is required to prevent duplicate mission markers. Please update In-World Navigation."
+local iwnOutdated = false
+local iwnWarnedLog = false
 
-local function hasRedscriptBridge(mmcc)
-    return mmcc.KiroshiNav_HasQuestMappin ~= nil
-        and mmcc.KiroshiNav_HasPOIMappin ~= nil
-        and mmcc.KiroshiNav_GetMappinInfo ~= nil
+local function hasWeakMappinApi(mmcc)
+    return mmcc.hasQuestMappin ~= nil and mmcc.hasPoiMappin ~= nil
 end
 
-local function noteBridgeState(active)
-    if active then
-        bridgeMissing = false
+local function noteIwnApiState(hasWeakApi)
+    if hasWeakApi then
+        iwnOutdated = false
     else
-        bridgeMissing = true
-        if not bridgeWarnedLog then
-            bridgeWarnedLog = true
+        iwnOutdated = true
+        if not iwnWarnedLog then
+            iwnWarnedLog = true
             if print then
-                print("[KiroshiNav] Warning: " .. BRIDGE_WARNING_MSG)
+                print("[KiroshiNav] Warning: " .. IWN_WARNING_MSG)
             end
         end
     end
 end
 
-function Route.isBridgeActive()
-    return not bridgeMissing
+function Route.isIwnWeakApiActive()
+    return not iwnOutdated
 end
 
-function Route.getBridgeWarning()
-    return bridgeMissing and BRIDGE_WARNING_MSG or nil
+function Route.getIwnWarning()
+    return iwnOutdated and IWN_WARNING_MSG or nil
 end
 
-function Route.resetBridgeState()
-    bridgeMissing = false
-    bridgeWarnedLog = false
-end
-
-local function callGetMappinInfo(mmcc, isPoi)
-    return mmcc:KiroshiNav_GetMappinInfo(isPoi)
+function Route.resetIwnWarningState()
+    iwnOutdated = false
+    iwnWarnedLog = false
 end
 
 local function callHasQuestMappin()
@@ -296,11 +290,7 @@ local function callHasQuestMappin()
     if not IsDefined(iwn) then return false end
     local mmcc = iwn.mmcc
     if not IsDefined(mmcc) then return false end
-    if hasRedscriptBridge(mmcc) then
-        noteBridgeState(true)
-        return mmcc:KiroshiNav_HasQuestMappin() == true
-    end
-    noteBridgeState(false)
+    noteIwnApiState(hasWeakMappinApi(mmcc))
     return IsDefined(mmcc:GetQuestMappin())
 end
 
@@ -315,27 +305,14 @@ local function readRawInner(cfg, skipFlightRev, questOnly, skipRawKind)
     local mmcc = iwn.mmcc
     if not IsDefined(mmcc) then return nil end
 
-    local useBridge = hasRedscriptBridge(mmcc)
-    noteBridgeState(useBridge)
+    noteIwnApiState(hasWeakMappinApi(mmcc))
 
-    local poiMappin, questMappin = nil, nil
-    local hasPoiPin, hasQuestPin = false, false
-    if useBridge then
-        if not questOnly then
-            hasPoiPin = (mmcc:KiroshiNav_HasPOIMappin() == true)
-        end
-        hasQuestPin = (mmcc:KiroshiNav_HasQuestMappin() == true)
-    else
-        if not questOnly then
-            poiMappin = mmcc:GetPOIMappin()
-        end
-        questMappin = mmcc:GetQuestMappin()
-        hasPoiPin = IsDefined(poiMappin)
-        hasQuestPin = IsDefined(questMappin)
-    end
+    local poiMappin = (not questOnly) and mmcc:GetPOIMappin() or nil
+    local questMappin = mmcc:GetQuestMappin()
+    local hasPoiPin = IsDefined(poiMappin)
+    local hasQuestPin = IsDefined(questMappin)
 
     local chosenPts, kind, mappin, fallback
-    local hasChosenPin = false
     local isFlight = false
     local reuseFlightCached = false
     local reuseRawCached = false
@@ -356,7 +333,6 @@ local function readRawInner(cfg, skipFlightRev, questOnly, skipRawKind)
                     or (not hasQuestPin and (hasPoiPin or flTarget == 1))
                 ))
             kind = usePoi and "poi" or "quest"
-            hasChosenPin = usePoi and hasPoiPin or hasQuestPin
             mappin = usePoi and (hasPoiPin and poiMappin or nil) or (hasQuestPin and questMappin or nil)
             fallback = usePoi
                 and (hasPoiPin and iwn.poiState and NameToString(iwn.poiState) or "POI")
@@ -376,13 +352,11 @@ local function readRawInner(cfg, skipFlightRev, questOnly, skipRawKind)
                 if hasPoiPin and skipRawKind == "poi" then
                     reuseRawCached = true
                     kind = "poi"
-                    hasChosenPin = true
                     mappin = poiMappin
                     fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
                 elseif (not hasPoiPin) and hasQuestPin and skipRawKind == "quest" then
                     reuseRawCached = true
                     kind = "quest"
-                    hasChosenPin = true
                     mappin = questMappin
                     fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
                 end
@@ -390,13 +364,11 @@ local function readRawInner(cfg, skipFlightRev, questOnly, skipRawKind)
                 if hasQuestPin and skipRawKind == "quest" then
                     reuseRawCached = true
                     kind = "quest"
-                    hasChosenPin = true
                     mappin = questMappin
                     fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
                 elseif (not hasQuestPin) and hasPoiPin and skipRawKind == "poi" then
                     reuseRawCached = true
                     kind = "poi"
-                    hasChosenPin = true
                     mappin = poiMappin
                     fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
                 end
@@ -416,7 +388,6 @@ local function readRawInner(cfg, skipFlightRev, questOnly, skipRawKind)
             if hasPoiPath then
                 chosenPts = poiPts
                 kind = "poi"
-                hasChosenPin = true
                 mappin = poiMappin
                 fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
             elseif hasQuestPin then
@@ -425,26 +396,22 @@ local function readRawInner(cfg, skipFlightRev, questOnly, skipRawKind)
                 if hasQuestPath then
                     chosenPts = questPts
                     kind = "quest"
-                    hasChosenPin = true
                     mappin = questMappin
                     fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
                 elseif hasPoiPin then
                     chosenPts = poiPts
                     kind = "poi"
-                    hasChosenPin = true
                     mappin = poiMappin
                     fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
                 else
                     chosenPts = questPts
                     kind = "quest"
-                    hasChosenPin = true
                     mappin = questMappin
                     fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
                 end
             elseif hasPoiPin then
                 chosenPts = poiPts
                 kind = "poi"
-                hasChosenPin = true
                 mappin = poiMappin
                 fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
             else
@@ -458,7 +425,6 @@ local function readRawInner(cfg, skipFlightRev, questOnly, skipRawKind)
             if hasQuestPath then
                 chosenPts = questPts
                 kind = "quest"
-                hasChosenPin = true
                 mappin = questMappin
                 fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
             elseif hasPoiPin then
@@ -467,26 +433,22 @@ local function readRawInner(cfg, skipFlightRev, questOnly, skipRawKind)
                 if hasPoiPath then
                     chosenPts = poiPts
                     kind = "poi"
-                    hasChosenPin = true
                     mappin = poiMappin
                     fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
                 elseif hasQuestPin then
                     chosenPts = questPts
                     kind = "quest"
-                    hasChosenPin = true
                     mappin = questMappin
                     fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
                 else
                     chosenPts = poiPts
                     kind = "poi"
-                    hasChosenPin = true
                     mappin = poiMappin
                     fallback = iwn.poiState and NameToString(iwn.poiState) or "POI"
                 end
             elseif hasQuestPin then
                 chosenPts = questPts
                 kind = "quest"
-                hasChosenPin = true
                 mappin = questMappin
                 fallback = iwn.questState and NameToString(iwn.questState) or "Quest"
             else
@@ -520,35 +482,12 @@ local function readRawInner(cfg, skipFlightRev, questOnly, skipRawKind)
         lastRawPtsCount = nPts
     end
 
-    local category, rawVariant, rawWidgetState
+    local category, rawVariant, rawWidgetState = resolveMappinCategory(mappin, fallback, kind)
     local mappinPos = nil
-    if useBridge then
-        local rv, ws = "", ""
-        if hasChosenPin then
-            local okInfo, info = pcall(callGetMappinInfo, mmcc, kind == "poi")
-            if okInfo and info and info.hasPin then
-                if info.variant ~= nil then
-                    rv = tostring(info.variant)
-                end
-                if info.widgetState ~= nil then
-                    local w = NameToString and NameToString(info.widgetState) or tostring(info.widgetState)
-                    if w and w ~= "" and w ~= "None" then
-                        ws = w
-                    end
-                end
-                if type(info.posX) == "number" and type(info.posY) == "number" and type(info.posZ) == "number" then
-                    mappinPos = { x = info.posX, y = info.posY, z = info.posZ }
-                end
-            end
-        end
-        category, rawVariant, rawWidgetState = classifyMappin(rv, ws, fallback, kind)
-    else
-        category, rawVariant, rawWidgetState = resolveMappinCategory(mappin, fallback, kind)
-        if IsDefined(mappin) then
-            local okPos, mp = pcall(readMappinWorldPos, mappin)
-            if okPos and mp then
-                mappinPos = { x = mp.x, y = mp.y, z = mp.z }
-            end
+    if IsDefined(mappin) then
+        local okPos, mp = pcall(readMappinWorldPos, mappin)
+        if okPos and mp then
+            mappinPos = { x = mp.x, y = mp.y, z = mp.z }
         end
     end
 
